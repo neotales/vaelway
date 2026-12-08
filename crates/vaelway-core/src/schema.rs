@@ -12,6 +12,7 @@ pub fn vaelway_config_json_schema() -> Value {
     insert_defs(&mut defs, schema_defs_resilience_and_security());
     insert_defs(&mut defs, schema_defs_tcp());
     insert_defs(&mut defs, schema_defs_tls());
+    defs.insert("AcmeDnsConfig".into(), schema_dns());
     insert_defs(&mut defs, schema_defs_admin_and_observability());
 
     json!({
@@ -491,7 +492,8 @@ fn schema_defs_tls() -> Value {
                 "directory_url": { "type": "string", "default": "https://acme-v02.api.letsencrypt.org/directory" },
                 "email": { "type": ["string", "null"], "default": null },
                 "agree_tos": { "type": "boolean", "default": false },
-                "challenge": { "type": "string", "enum": ["http-01", "tls-alpn-01"], "default": "http-01" },
+                "challenge": { "type": "string", "enum": ["http-01", "tls-alpn-01", "dns-01"], "default": "http-01" },
+                "dns": { "oneOf": [{ "$ref": "#/$defs/AcmeDnsConfig" }, { "type": "null" }], "default": null },
                 "domains": { "type": "array", "items": { "type": "string" }, "default": [] },
                 "renew_before_days": { "type": "integer", "minimum": 1, "default": 30 },
                 "check_interval": { "$ref": "#/$defs/ConfigDuration", "default": "6h" },
@@ -501,6 +503,84 @@ fn schema_defs_tls() -> Value {
             }
         }
     })
+}
+
+fn schema_dns() -> Value {
+    let variants = [
+        (
+            "cloudflare",
+            vec!["api_token"],
+            vec!["api_token"],
+            vec!["zone_id", "api_base_url"],
+        ),
+        (
+            "porkbun",
+            vec!["api_key", "secret_api_key"],
+            vec!["api_key", "secret_api_key"],
+            vec!["zone", "api_base_url"],
+        ),
+        (
+            "route53",
+            vec!["access_key_id", "secret_access_key", "session_token"],
+            vec!["access_key_id", "secret_access_key"],
+            vec!["hosted_zone_id", "region", "api_base_url"],
+        ),
+        (
+            "azure_dns",
+            vec!["client_secret", "access_token"],
+            vec!["subscription_id", "resource_group", "zone_name"],
+            vec![
+                "subscription_id",
+                "resource_group",
+                "zone_name",
+                "tenant_id",
+                "client_id",
+                "api_base_url",
+                "token_base_url",
+            ],
+        ),
+        (
+            "google_cloud_dns",
+            vec!["service_account_json", "access_token"],
+            vec!["project", "managed_zone"],
+            vec![
+                "project",
+                "managed_zone",
+                "service_account_file",
+                "api_base_url",
+                "token_url",
+            ],
+        ),
+    ];
+    let providers: Vec<_> = variants.into_iter().map(|(provider, secrets, required, strings)| {
+        let mut properties = Map::new();
+        properties.insert("provider".into(), json!({"const":provider}));
+        properties.insert("propagation_delay".into(), json!({"$ref":"#/$defs/ConfigDuration","default":"5s"}));
+        properties.insert("ttl".into(), json!({"type":"integer","minimum":0,"maximum":4_294_967_295_u64,"default":60,"description":"TXT TTL; Porkbun automatically enforces minimum 600 seconds."}));
+        for name in secrets {
+            properties.insert(name.into(), if required.contains(&name) { json!({"type":"string","minLength":1,"format":"password"}) } else { json!({"type":["string","null"],"minLength":1,"format":"password","default":null}) });
+        }
+        for name in strings {
+            properties.insert(name.into(), if required.contains(&name) { json!({"type":"string","minLength":1}) } else if name == "region" { json!({"type":"string","default":"us-east-1"}) } else { json!({"type":["string","null"],"default":null}) });
+        }
+        let mut required: Vec<_> = required.into_iter().collect();
+        required.push("provider");
+        let mut schema = json!({"type":"object","additionalProperties":false,"required":required,"properties":properties});
+        if provider == "azure_dns" {
+            schema["anyOf"] = json!([
+                {"required":["access_token"],"properties":{"access_token":{"type":"string","minLength":1}}},
+                {"required":["tenant_id","client_id","client_secret"],"properties":{"tenant_id":{"type":"string","minLength":1},"client_id":{"type":"string","minLength":1},"client_secret":{"type":"string","minLength":1}}}
+            ]);
+        } else if provider == "google_cloud_dns" {
+            schema["anyOf"] = json!([
+                {"required":["access_token"],"properties":{"access_token":{"type":"string","minLength":1}}},
+                {"required":["service_account_json"],"properties":{"service_account_json":{"type":"string","minLength":1}}},
+                {"required":["service_account_file"],"properties":{"service_account_file":{"type":"string","minLength":1}}}
+            ]);
+        }
+        schema
+    }).collect();
+    json!({"description":"DNS-01 provider credentials (always redacted in API responses), TTL and propagation delay. Explicit zones are recommended for multi-label public suffixes.","oneOf":providers})
 }
 
 fn schema_defs_admin_and_observability() -> Value {

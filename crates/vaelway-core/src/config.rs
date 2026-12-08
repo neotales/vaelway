@@ -11,6 +11,10 @@ use crate::VaelwayError;
 pub use crate::error::ValidationIssue;
 use crate::types::{ConfigByteSize, ConfigDuration, REDACTED_SENTINEL, SecretString};
 
+#[path = "dns_config.rs"]
+mod dns_config;
+pub use dns_config::{AcmeDnsConfig, DnsProviderConfig};
+
 /// Top-level declarative configuration for Vaelway.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -66,6 +70,9 @@ impl Default for VaelwayConfig {
 impl VaelwayConfig {
     /// Resolves redaction markers against live credentials, never against public snapshots.
     pub fn preserve_redacted_secrets_from(&mut self, live: &VaelwayConfig) {
+        if let (Some(dns), Some(original)) = (&mut self.acme.dns, &live.acme.dns) {
+            dns.provider.preserve_secrets(&original.provider);
+        }
         if !self.admin.bearer_tokens.is_empty()
             && self
                 .admin
@@ -136,6 +143,17 @@ impl VaelwayConfig {
         validate_tcp_services(&self.tcp_services, &self.listeners, &mut issues);
         validate_admin_and_dashboard(&self.admin, &self.dashboard, &mut issues);
         validate_tls_and_acme(&self.tls, &self.acme, &mut issues);
+        if let Some(dns) = &self.acme.dns {
+            issues
+                .extend(dns.provider.validate(
+                    self.acme.enabled && self.acme.challenge == AcmeChallengeType::Dns01,
+                ));
+        } else if self.acme.enabled && self.acme.challenge == AcmeChallengeType::Dns01 {
+            issues.push(ValidationIssue::new(
+                "acme.dns",
+                "DNS-01 requires a DNS provider",
+            ));
+        }
         validate_observability(&self.observability, &mut issues);
 
         if issues.is_empty() {
@@ -972,8 +990,10 @@ pub struct AcmeConfig {
     pub email: Option<String>,
     /// Explicit acceptance of the ACME CA Terms of Service.
     pub agree_tos: bool,
-    /// Preferred ACME challenge type (`http-01` or `tls-alpn-01`).
+    /// Preferred ACME challenge type (`http-01`, `tls-alpn-01`, or `dns-01`).
     pub challenge: AcmeChallengeType,
+    /// DNS-01 provider credentials and propagation policy.
+    pub dns: Option<AcmeDnsConfig>,
     /// Explicit list of domains to manage certificates for.
     pub domains: Vec<String>,
     /// Renew certificates when fewer than this many days remain.
@@ -996,6 +1016,7 @@ impl Default for AcmeConfig {
             email: None,
             agree_tos: false,
             challenge: AcmeChallengeType::Http01,
+            dns: None,
             domains: Vec::new(),
             renew_before_days: 30,
             check_interval: ConfigDuration::from_secs(6 * 3_600),
@@ -1017,6 +1038,9 @@ pub enum AcmeChallengeType {
     /// TLS-ALPN-01 challenge (RFC 8737) negotiated via ALPN `acme-tls/1`.
     #[serde(rename = "tls-alpn-01", alias = "tls-alpn01", alias = "tls_alpn01")]
     TlsAlpn01,
+    /// DNS TXT challenge supporting wildcard certificates (RFC 8555 §8.4).
+    #[serde(rename = "dns-01", alias = "dns01")]
+    Dns01,
 }
 
 /// Control-plane Admin REST API configuration.

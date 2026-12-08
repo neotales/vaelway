@@ -1,4 +1,4 @@
-//! Pure-Rust RFC 8555 ACME client, HTTP-01 / TLS-ALPN-01 challenge handling, and renewal manager.
+//! Pure-Rust RFC 8555 ACME client, HTTP-01 / TLS-ALPN-01 / DNS-01 challenges, and renewal.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -28,6 +28,10 @@ use vaelway_core::traits::{
 use zeroize::Zeroizing;
 
 use crate::dev_ca::{DevCa, build_sans};
+use crate::dns::{
+    Dns01PresentHandle, Dns01Provider, Dns01Record, build_dns01_provider, dns01_fqdn,
+    dns01_txt_value,
+};
 use crate::resolver::{DynamicCertResolver, build_upstream_tls_config_with_provider};
 use crate::store::{
     AgeEncryptionConfig, cert_matches_domain, parse_cert_metadata, write_atomic_file,
@@ -107,6 +111,34 @@ impl Drop for Http01ChallengeGuard {
 pub struct TlsAlpn01ChallengeGuard {
     resolver: Arc<DynamicCertResolver>,
     domain: String,
+}
+
+struct DnsCleanupGuard {
+    provider: Arc<dyn Dns01Provider>,
+    handle: Option<Dns01PresentHandle>,
+}
+
+impl DnsCleanupGuard {
+    async fn cleanup(&mut self) -> Result<(), VaelwayError> {
+        if let Some(handle) = &self.handle {
+            self.provider.cleanup(handle).await?;
+            self.handle = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DnsCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let provider = self.provider.clone();
+            tokio::spawn(async move {
+                if let Err(error) = provider.cleanup(&handle).await {
+                    tracing::error!(%error, "DNS-01 cancellation cleanup failed");
+                }
+            });
+        }
+    }
 }
 
 impl Drop for TlsAlpn01ChallengeGuard {
@@ -235,8 +267,9 @@ struct ChallengeObject {
     error: Option<serde_json::Value>,
 }
 
-/// Pure-Rust RFC 8555 ACME client supporting ES256 JWS, HTTP-01, and TLS-ALPN-01.
+/// Pure-Rust RFC 8555 ACME client supporting ES256 JWS, HTTP-01, TLS-ALPN-01, and DNS-01.
 pub struct AcmeClient {
+    dns: Option<Arc<dyn Dns01Provider>>,
     config: AcmeConfig,
     http: reqwest::Client,
     signing_key: SigningKey,
@@ -291,6 +324,8 @@ impl AcmeClient {
 
         let http = reqwest::Client::builder()
             .tls_backend_preconfigured((*tls_cfg).clone())
+            // Provider POST bodies can contain credentials; never replay them to redirects.
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(StdDuration::from_secs(30))
             .build()
             .map_err(|err| {
@@ -299,6 +334,17 @@ impl AcmeClient {
 
         let signing_key = load_or_create_account_key(account_dir.as_ref(), age)?;
         let (jwk, thumbprint) = compute_jwk_and_thumbprint(&signing_key);
+        let dns = if config.challenge == AcmeChallengeType::Dns01 {
+            Some(build_dns01_provider(
+                config
+                    .dns
+                    .as_ref()
+                    .ok_or_else(|| VaelwayError::Acme("DNS-01 requires acme.dns".into()))?,
+                http.clone(),
+            )?)
+        } else {
+            None
+        };
 
         Ok(Self {
             config,
@@ -311,6 +357,7 @@ impl AcmeClient {
             account_url: Mutex::new(None),
             challenges,
             resolver,
+            dns,
         })
     }
 
@@ -505,6 +552,7 @@ impl AcmeClient {
         let source = match self.config.challenge {
             AcmeChallengeType::Http01 => CertSource::AcmeHttp01,
             AcmeChallengeType::TlsAlpn01 => CertSource::AcmeTlsAlpn01,
+            AcmeChallengeType::Dns01 => CertSource::AcmeDns01,
         };
         let primary_id = domains[0].clone();
         let metadata = parse_cert_metadata(primary_id, &cert_chain_pem, source, false)?;
@@ -530,6 +578,7 @@ impl AcmeClient {
         let expected_type = match self.config.challenge {
             AcmeChallengeType::Http01 => "http-01",
             AcmeChallengeType::TlsAlpn01 => "tls-alpn-01",
+            AcmeChallengeType::Dns01 => "dns-01",
         };
 
         let chall = authz
@@ -544,6 +593,53 @@ impl AcmeClient {
             })?;
 
         let key_auth = format!("{}.{}", chall.token, self.thumbprint);
+        if self.config.challenge == AcmeChallengeType::Dns01 {
+            let provider = self
+                .dns
+                .clone()
+                .ok_or_else(|| VaelwayError::Acme("DNS provider missing".into()))?;
+            let dns = self
+                .config
+                .dns
+                .as_ref()
+                .ok_or_else(|| VaelwayError::Acme("DNS configuration missing".into()))?;
+            let record = Dns01Record {
+                fqdn: dns01_fqdn(&authz.identifier.value),
+                domain: authz
+                    .identifier
+                    .value
+                    .trim_start_matches("*.")
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase(),
+                value: dns01_txt_value(&key_auth),
+                ttl: dns.ttl,
+            };
+            // Let present finish even if runtime reload cancels issuance. The returned guard
+            // cleans up when the detached task's unclaimed result is dropped.
+            let mut guard = tokio::spawn(async move {
+                let handle = provider.present(&record).await?;
+                Ok::<_, VaelwayError>(DnsCleanupGuard {
+                    provider,
+                    handle: Some(handle),
+                })
+            })
+            .await
+            .map_err(|_| VaelwayError::Acme("DNS presentation task failed".into()))??;
+            let result = async {
+                tokio::time::sleep(dns.propagation_delay.as_duration()).await;
+                self.validate_challenge(authz_url, kid, chall, &authz.identifier.value)
+                    .await
+            }
+            .await;
+            let cleanup = guard.cleanup().await;
+            return match (result, cleanup) {
+                (Err(issue), Err(cleanup)) => Err(VaelwayError::Acme(format!(
+                    "{issue}; DNS cleanup also failed: {cleanup}"
+                ))),
+                (Err(issue), _) => Err(issue),
+                (Ok(()), cleanup) => cleanup,
+            };
+        }
 
         let _http_guard: Option<Http01ChallengeGuard>;
         let _alpn_guard: Option<TlsAlpn01ChallengeGuard>;
@@ -570,8 +666,20 @@ impl AcmeClient {
                     domain: authz.identifier.value.clone(),
                 });
             }
+            AcmeChallengeType::Dns01 => unreachable!("DNS-01 handled above"),
         }
 
+        self.validate_challenge(authz_url, kid, chall, &authz.identifier.value)
+            .await
+    }
+
+    async fn validate_challenge(
+        &self,
+        authz_url: &str,
+        kid: &str,
+        chall: &ChallengeObject,
+        domain: &str,
+    ) -> Result<(), VaelwayError> {
         let _trigger = self
             .signed_post_raw(&chall.url, Some(&serde_json::json!({})), false, Some(kid))
             .await?;
@@ -596,15 +704,13 @@ impl AcmeClient {
                         .find_map(|c| c.error.as_ref())
                         .map_or_else(|| polled.status.clone(), ToString::to_string);
                     return Err(VaelwayError::Acme(format!(
-                        "ACME authorization failed for '{}': {detail}",
-                        authz.identifier.value
+                        "ACME authorization failed for '{domain}': {detail}"
                     )));
                 }
                 _ => {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(VaelwayError::Acme(format!(
-                            "timed out waiting for ACME authorization '{}'",
-                            authz.identifier.value
+                            "timed out waiting for ACME authorization '{domain}'"
                         )));
                     }
                     tokio::time::sleep(backoff).await;
@@ -883,7 +989,7 @@ impl AcmeAdminController for AcmeManager {
             record_cert_expiry_metric(cert);
             let is_acme = matches!(
                 cert.source,
-                CertSource::AcmeHttp01 | CertSource::AcmeTlsAlpn01
+                CertSource::AcmeHttp01 | CertSource::AcmeTlsAlpn01 | CertSource::AcmeDns01
             );
             let is_due = force || cert.not_after <= threshold;
             if is_acme && is_due {

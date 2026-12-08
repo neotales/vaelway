@@ -27,6 +27,44 @@ use vaelway_tls::FileCertificateStore;
 const BIN: &str = env!("CARGO_BIN_EXE_vaelway");
 const TOKEN: &str = "wu9-private-token";
 
+#[test]
+fn doctor_dns01_checks_service_account_file_without_mutation() {
+    let dir = TempDir::new().unwrap();
+    let account = dir.path().join("service-account.json");
+    let state = dir.path().join("uncreated-state");
+    let config = serde_json::json!({
+        "state_dir":state,
+        "tls":{"store":{"type":"memory"}},
+        "acme":{
+            "enabled":true,"email":"ops@example.com","agree_tos":true,"challenge":"dns-01",
+            "dns":{"provider":"google_cloud_dns","project":"p","managed_zone":"z","service_account_file":account}
+        }
+    });
+    fs::write(dir.path().join("dns.json"), config.to_string()).unwrap();
+    let absent = parsed(&cli(dir.path(), &["doctor", "-c", "dns.json", "--json"]), 1);
+    assert!(
+        absent["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["check"] == "acme.dns" && check["status"] == "fail")
+    );
+    assert!(!account.exists());
+    assert!(!state.exists());
+    let contents = br#"{"client_email":"test@example.com","private_key":"fixture"}"#;
+    fs::write(&account, contents).unwrap();
+    let present = parsed(&cli(dir.path(), &["doctor", "-c", "dns.json", "--json"]), 0);
+    assert!(
+        present["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["check"] == "acme.dns" && check["status"] == "pass")
+    );
+    assert_eq!(fs::read(account).unwrap(), contents);
+    assert!(!state.exists());
+}
+
 fn cli(dir: &Path, args: &[&str]) -> Output {
     Command::new(BIN)
         .current_dir(dir)

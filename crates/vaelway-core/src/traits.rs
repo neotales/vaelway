@@ -95,6 +95,8 @@ pub enum CertSource {
     AcmeHttp01,
     /// Certificate issued via ACME TLS-ALPN-01 challenge.
     AcmeTlsAlpn01,
+    /// Certificate issued via ACME DNS-01 challenge.
+    AcmeDns01,
     /// Static PEM file configured by the operator.
     Static,
     /// Manually imported certificate bundle.

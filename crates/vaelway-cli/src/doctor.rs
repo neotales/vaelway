@@ -54,6 +54,36 @@ pub(crate) async fn run(source: &Source, upstreams: bool) -> Value {
 
 #[allow(clippy::too_many_lines)] // Operational checks are deliberately presented in report order.
 async fn inspect(config: &VaelwayConfig, upstreams: bool, checks: &mut Vec<Value>) {
+    if config.acme.enabled
+        && config.acme.challenge == vaelway_core::config::AcmeChallengeType::Dns01
+    {
+        let file = config
+            .acme
+            .dns
+            .as_ref()
+            .and_then(|dns| match &dns.provider {
+                vaelway_core::config::DnsProviderConfig::GoogleCloudDns {
+                    service_account_file,
+                    ..
+                } => service_account_file.as_ref(),
+                _ => None,
+            });
+        let ready = file.is_none_or(|path| path.is_file() && std::fs::File::open(path).is_ok());
+        checks.push(check(
+            "acme.dns",
+            if ready { "pass" } else { "fail" },
+            if ready {
+                "DNS-01 provider configuration ready (credentials not network-tested)"
+            } else {
+                "Service account file is absent or unreadable"
+            },
+            if ready {
+                ""
+            } else {
+                "Set acme.dns.service_account_file to a readable service account JSON file."
+            },
+        ));
+    }
     checks.push(match writable(&config.state_dir) {
         Ok(()) => check("state_dir", "pass", config.state_dir.display(), ""),
         Err(error) => check(

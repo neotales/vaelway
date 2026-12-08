@@ -153,6 +153,10 @@ struct MockAuthz {
 }
 
 struct MockAcmeState {
+    dns_records: Mutex<HashMap<String, (String, String)>>,
+    dns_presented: Mutex<Vec<(String, String)>>,
+    dns_fail: AtomicBool,
+    dns_trigger_fail: AtomicBool,
     base_url: String,
     ca_cert_pem: String,
     ca_cert_der: Vec<u8>,
@@ -509,7 +513,9 @@ async fn handle_new_order(State(state): State<Arc<MockAcmeState>>, body: Bytes) 
     for (idx, ident) in req.identifiers.iter().enumerate() {
         let aid = format!("{order_id}-{idx}");
         let token = format!("tok-{aid}");
-        let chall_type = if state.tls_alpn_addr.is_some() {
+        let chall_type = if state.tls_alpn_addr.is_none() && state.http_challenge_addr.is_none() {
+            "dns-01"
+        } else if state.tls_alpn_addr.is_some() {
             "tls-alpn-01"
         } else {
             "http-01"
@@ -562,12 +568,18 @@ async fn handle_authz(
     }
 
     let authz = state.authzs.lock().unwrap().get(&aid).cloned().unwrap();
+    let wildcard = authz.identifier.value.starts_with("*.");
+    let mut identifier = authz.identifier.clone();
+    if authz.challenge_type == "dns-01" {
+        identifier.value = identifier.value.trim_start_matches("*.").into();
+    }
     let headers = with_nonce_header(&state.issue_nonce());
     (
         StatusCode::OK,
         headers,
         Json(serde_json::json!({
-            "identifier": authz.identifier,
+            "identifier": identifier,
+            "wildcard": wildcard,
             "status": authz.status,
             "challenges": [{
                 "type": authz.challenge_type,
@@ -598,8 +610,26 @@ async fn handle_challenge(
         .clone()
         .expect("thumbprint recorded");
     let expected_key_auth = format!("{}.{}", authz.token, thumbprint);
+    if authz.challenge_type == "dns-01" && state.dns_trigger_fail.load(Ordering::SeqCst) {
+        return acme_error_response(
+            StatusCode::BAD_REQUEST,
+            "urn:ietf:params:acme:error:unauthorized",
+            "forced challenge trigger failure",
+            &state.issue_nonce(),
+        );
+    }
 
-    let validated = if authz.challenge_type == "http-01" {
+    let validated = if authz.challenge_type == "dns-01" {
+        let fqdn = vaelway_tls::dns::dns01_fqdn(&authz.identifier.value);
+        let expected = vaelway_tls::dns::dns01_txt_value(&expected_key_auth);
+        state
+            .dns_records
+            .lock()
+            .unwrap()
+            .values()
+            .any(|(name, value)| name == &fqdn && value == &expected)
+            && !state.dns_fail.load(Ordering::SeqCst)
+    } else if authz.challenge_type == "http-01" {
         let addr = state.http_challenge_addr.expect("http addr configured");
         let url = format!("http://{addr}/.well-known/acme-challenge/{}", authz.token);
         let tls_cfg = vaelway_tls::build_upstream_tls_config_with_provider(
@@ -1084,6 +1114,10 @@ async fn start_mock_acme_server(
     let base_url = format!("https://127.0.0.1:{}", bound_addr.port());
 
     let state = Arc::new(MockAcmeState {
+        dns_records: Mutex::new(HashMap::new()),
+        dns_presented: Mutex::new(Vec::new()),
+        dns_fail: AtomicBool::new(false),
+        dns_trigger_fail: AtomicBool::new(false),
         base_url,
         ca_cert_pem: ca_built.certificate.pem,
         ca_cert_der: ca_built.certificate.der,
@@ -1113,6 +1147,15 @@ async fn start_mock_acme_server(
         .route("/chall/{id}", post(handle_challenge))
         .route("/finalize/{id}", post(handle_finalize))
         .route("/cert/{id}", post(handle_cert_download))
+        .route(
+            "/zones",
+            get(|| async { Json(serde_json::json!({"success":true,"result":[{"id":"zone"}]})) }),
+        )
+        .route("/zones/zone/dns_records", post(handle_dns_create))
+        .route(
+            "/zones/zone/dns_records/{id}",
+            axum::routing::delete(handle_dns_delete),
+        )
         .with_state(Arc::clone(&state));
 
     let task = tokio::spawn(async move {
@@ -1120,6 +1163,159 @@ async fn start_mock_acme_server(
     });
 
     (state, ca_pem_path, task)
+}
+
+async fn handle_dns_create(
+    State(state): State<Arc<MockAcmeState>>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    assert_eq!(headers["authorization"], "Bearer dns-token");
+    assert_eq!(body["type"], "TXT");
+    let fqdn = body["name"].as_str().unwrap().to_owned();
+    let value = body["content"].as_str().unwrap().to_owned();
+    let id = state.serial_seq.fetch_add(1, Ordering::SeqCst).to_string();
+    state
+        .dns_records
+        .lock()
+        .unwrap()
+        .insert(id.clone(), (fqdn.clone(), value.clone()));
+    state.dns_presented.lock().unwrap().push((fqdn, value));
+    Json(serde_json::json!({"success":true,"result":{"id":id}}))
+}
+
+async fn handle_dns_delete(
+    State(state): State<Arc<MockAcmeState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<serde_json::Value> {
+    assert!(state.dns_records.lock().unwrap().remove(&id).is_some());
+    Json(serde_json::json!({"success":true}))
+}
+
+#[tokio::test]
+async fn acme_dns01_wildcard_apex_persists_hot_swaps_verifies_tls_and_cleans_up() {
+    let provider = test_ring_provider();
+    let tmp = TempDir::new().unwrap();
+    let (state, ca, task) =
+        start_mock_acme_server(tmp.path(), None, None, 90, provider.clone()).await;
+    let resolver = Arc::new(DynamicCertResolver::new_ring());
+    let (addr, tls_task) = spawn_vaelway_tls_server(&resolver, false).await;
+    let store: Arc<dyn CertificateStore> =
+        Arc::new(FileCertificateStore::open(tmp.path().join("certs")).unwrap());
+    let cfg = dns_config(&state, ca);
+    let client = Arc::new(
+        AcmeClient::new(
+            cfg.clone(),
+            tmp.path().join("acme"),
+            Arc::new(AcmeChallengeRegistry::new()),
+            resolver.clone(),
+        )
+        .unwrap(),
+    );
+    let manager = AcmeManager::new(cfg, Some(client), store.clone(), resolver, None);
+    let cert = manager
+        .issue_domains(vec!["*.example.com".into(), "example.com".into()])
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(cert.source, vaelway_core::traits::CertSource::AcmeDns01);
+    assert!(cert.domains.contains(&"*.example.com".into()));
+    assert!(cert.domains.contains(&"example.com".into()));
+    let presented = state.dns_presented.lock().unwrap().clone();
+    assert_eq!(presented.len(), 2);
+    assert_eq!(presented[0].0, "_acme-challenge.example.com");
+    assert_eq!(presented[1].0, "_acme-challenge.example.com");
+    assert_ne!(presented[0].1, presented[1].1);
+    assert!(state.dns_records.lock().unwrap().is_empty());
+    assert!(store.get("www.example.com").await.unwrap().is_some());
+    verify_https_handshake(
+        addr,
+        "www.example.com",
+        &state.ca_cert_pem,
+        provider.clone(),
+    )
+    .await;
+    verify_https_handshake(addr, "example.com", &state.ca_cert_pem, provider).await;
+    // DNS-issued certificates participate in forced renewal.
+    assert_eq!(manager.renew_all_due(true).await.unwrap().len(), 1);
+    assert!(state.dns_records.lock().unwrap().is_empty());
+    tls_task.abort();
+    task.abort();
+}
+
+fn dns_config(state: &MockAcmeState, ca: std::path::PathBuf) -> AcmeConfig {
+    AcmeConfig {
+        enabled:true,agree_tos:true,challenge:AcmeChallengeType::Dns01,
+        directory_url:format!("{}/directory",state.base_url),custom_ca_pem:Some(ca),
+        dns:Some(serde_json::from_value(serde_json::json!({"provider":"cloudflare","api_token":"dns-token","api_base_url":state.base_url,"propagation_delay":"0ms"})).unwrap()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn acme_dns01_cleans_up_on_invalid_authorization_and_trigger_error() {
+    let tmp = TempDir::new().unwrap();
+    let (state, ca, task) =
+        start_mock_acme_server(tmp.path(), None, None, 90, test_ring_provider()).await;
+    let cfg = dns_config(&state, ca);
+    let client = AcmeClient::new(
+        cfg,
+        tmp.path().join("acme"),
+        Arc::new(AcmeChallengeRegistry::new()),
+        Arc::new(DynamicCertResolver::new_ring()),
+    )
+    .unwrap();
+    for trigger_failure in [false, true] {
+        state.dns_fail.store(!trigger_failure, Ordering::SeqCst);
+        state
+            .dns_trigger_fail
+            .store(trigger_failure, Ordering::SeqCst);
+        assert!(
+            client
+                .issue_certificate(&["*.example.com".into(), "example.com".into()])
+                .await
+                .is_err()
+        );
+        assert!(state.dns_records.lock().unwrap().is_empty());
+    }
+    assert_eq!(state.dns_presented.lock().unwrap().len(), 2);
+    task.abort();
+}
+
+#[tokio::test]
+async fn acme_dns01_cleans_up_when_issuance_is_cancelled_during_propagation() {
+    let tmp = TempDir::new().unwrap();
+    let (state, ca, task) =
+        start_mock_acme_server(tmp.path(), None, None, 90, test_ring_provider()).await;
+    let mut cfg = dns_config(&state, ca);
+    cfg.dns.as_mut().unwrap().propagation_delay =
+        vaelway_core::types::ConfigDuration::from_secs(60);
+    let client = AcmeClient::new(
+        cfg,
+        tmp.path().join("acme"),
+        Arc::new(AcmeChallengeRegistry::new()),
+        Arc::new(DynamicCertResolver::new_ring()),
+    )
+    .unwrap();
+    let issuance =
+        tokio::spawn(async move { client.issue_certificate(&["example.com".into()]).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.dns_presented.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    issuance.abort();
+    assert!(issuance.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !state.dns_records.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
 }
 
 #[derive(Debug)]
