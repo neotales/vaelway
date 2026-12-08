@@ -20,5 +20,4 @@ serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
-uuid.workspace = true
 zeroize.workspace = true
