@@ -1,0 +1,193 @@
+//! Non-destructive prerequisite checks with remediation for every unhealthy result.
+
+use std::fs::{self, OpenOptions};
+use std::net::TcpListener;
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use vaelway_config::ConfigLoader;
+use vaelway_core::config::VaelwayConfig;
+use vaelway_tls::open_certificate_store;
+
+use crate::cli::Source;
+
+#[allow(clippy::needless_pass_by_value)] // Accept owned formatted diagnostics and borrowed paths alike.
+fn check(check: &str, status: &str, message: impl ToString, hint: &str) -> Value {
+    json!({"check": check, "status": status, "message": message.to_string(), "hint": hint})
+}
+
+pub(crate) async fn run(source: &Source, upstreams: bool) -> Value {
+    let mut checks = Vec::new();
+    match ConfigLoader::load(&source.options()) {
+        Err(error) => checks.push(check(
+            "config",
+            "fail",
+            error,
+            "Run vaelway validate --print-resolved and fix the reported field paths.",
+        )),
+        Ok(loaded) => {
+            checks.push(check("config", "pass", "Configuration is valid", ""));
+            inspect(&loaded.config, upstreams, &mut checks).await;
+        }
+    }
+    json!({"ok": !checks.iter().any(|item| item["status"] == "fail"), "checks": checks})
+}
+
+#[allow(clippy::too_many_lines)] // Operational checks are deliberately presented in report order.
+async fn inspect(config: &VaelwayConfig, upstreams: bool, checks: &mut Vec<Value>) {
+    checks.push(match writable(&config.state_dir) {
+        Ok(()) => check("state_dir", "pass", config.state_dir.display(), ""),
+        Err(error) => check(
+            "state_dir",
+            "fail",
+            error,
+            "Create the state directory and grant the Vaelway user write/search permission.",
+        ),
+    });
+    // Avoid creating an absent certificate store merely to inspect it.
+    let absent = matches!(&config.tls.store, vaelway_core::config::CertStoreConfig::File { dir, .. } if !dir.exists());
+    if absent {
+        checks.push(check(
+            "certificates",
+            "pass",
+            "0 certificates (store not yet created)",
+            "",
+        ));
+    } else {
+        match open_certificate_store(&config.tls.store) {
+            Err(error) => checks.push(check("certificates", "fail", error, "Check store permissions, certificate metadata and configured age identity.")),
+            Ok(store) => match store.list().await {
+                Err(error) => checks.push(check("certificates", "fail", error, "Repair unreadable certificate metadata or restore the certificate store backup.")),
+                Ok(certs) => {
+                    checks.push(check("certificates", "pass", format!("{} certificates", certs.len()), ""));
+                    for cert in certs {
+                        let days = (cert.not_after - OffsetDateTime::now_utc()).whole_days();
+                        if days < 30 {
+                            checks.push(check(
+                                &format!("certificate.{}", cert.id),
+                                if cert.not_after <= OffsetDateTime::now_utc() { "fail" } else { "warn" },
+                                format!("{days} days remaining"),
+                                "Run vaelway cert renew (ACME) or replace the configured certificate before expiry.",
+                            ));
+                        }
+                    }
+                }
+            },
+        }
+    }
+    let addresses = config
+        .listeners
+        .iter()
+        .map(|(name, listener)| (name.as_str(), listener.bind))
+        .chain(config.admin.enabled.then_some(("admin", config.admin.bind)));
+    for (name, address) in addresses {
+        checks.push(match TcpListener::bind(address) {
+            Ok(_probe) => check(&format!("listener.{name}"), "pass", format!("{address} available"), ""),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => check(&format!("listener.{name}"), "warn", format!("{address} in use (possibly running Vaelway)"), "If Vaelway is running, check vaelway status; otherwise stop the conflicting process or change the bind address."),
+            Err(error) => check(&format!("listener.{name}"), "fail", error, "Choose an available local bind address/port and check bind permissions."),
+        });
+    }
+    if config.docker.enabled {
+        let endpoint = &config.docker.endpoint;
+        let reachable = if let Some(path) = endpoint.strip_prefix("unix://") {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::net::UnixStream::connect(path),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok())
+        } else {
+            let url = endpoint.replacen("tcp://", "http://", 1);
+            match reqwest::Url::parse(&url) {
+                Ok(url) => {
+                    if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default())
+                    {
+                        connects(&format!("{host}:{port}")).await
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => false,
+            }
+        };
+        checks.push(check("docker", if reachable { "pass" } else { "warn" }, format!("{endpoint}: {}", if reachable { "reachable" } else { "unreachable" }), if reachable { "" } else { "Start Docker and grant socket access, or correct docker.endpoint; static routes still work." }));
+    }
+    if upstreams {
+        let mut addresses = std::collections::BTreeSet::new();
+        for service in config.services.values() {
+            for upstream in service
+                .upstreams
+                .iter()
+                .chain(service.slots.values().flat_map(|slot| &slot.upstreams))
+            {
+                addresses.insert(&upstream.address);
+            }
+        }
+        for service in config.tcp_services.values() {
+            addresses.extend(service.upstreams.iter().map(|upstream| &upstream.address));
+        }
+        for address in addresses {
+            let reachable = connects(address).await;
+            checks.push(check(
+                &format!("upstream.{address}"),
+                if reachable { "pass" } else { "fail" },
+                if reachable {
+                    "TCP reachable"
+                } else {
+                    "TCP connection failed"
+                },
+                if reachable {
+                    ""
+                } else {
+                    "Start the upstream and check DNS, port, firewall and network reachability."
+                },
+            ));
+        }
+    }
+}
+
+async fn connects(address: &str) -> bool {
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect(address),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok())
+}
+
+fn writable(path: &Path) -> std::io::Result<()> {
+    // Probe the closest existing ancestor, without creating the configured state directory.
+    let mut parent = path;
+    while !parent.exists() {
+        parent = parent
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+    }
+    let probe = parent.join(format!(".vaelway-doctor-{}", std::process::id()));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    drop(file);
+    fs::remove_file(probe)
+}
+
+pub(crate) fn print_table(report: &Value) {
+    println!("{:<6} {:<28} MESSAGE / REMEDIATION", "STATE", "CHECK");
+    if let Some(checks) = report["checks"].as_array() {
+        for check in checks {
+            println!(
+                "{:<6} {:<28} {}",
+                check["status"].as_str().unwrap_or("fail").to_uppercase(),
+                check["check"].as_str().unwrap_or(""),
+                check["message"].as_str().unwrap_or("")
+            );
+            if let Some(hint) = check["hint"].as_str().filter(|hint| !hint.is_empty()) {
+                println!("       Fix: {hint}");
+            }
+        }
+    }
+}

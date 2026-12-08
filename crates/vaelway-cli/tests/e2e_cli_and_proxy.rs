@@ -1,0 +1,785 @@
+//! Compiled CLI and combined control/data-plane end-to-end coverage; loopback only.
+#![allow(deprecated)] // The workspace explicitly mandates the ring crypto provider.
+
+mod support;
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{Router, routing::get};
+use rustls_pki_types::ServerName;
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
+use vaelway_core::config::{
+    CertStoreConfig, ListenerConfig, ListenerProtocol, LogRotation, TcpServiceConfig, TcpTlsMode,
+    UpstreamConfig, VaelwayConfig,
+};
+use vaelway_core::traits::CertificateStore;
+use vaelway_runtime::{RuntimeOptions, VaelwayRuntime};
+use vaelway_tls::FileCertificateStore;
+
+const BIN: &str = env!("CARGO_BIN_EXE_vaelway");
+const TOKEN: &str = "wu9-private-token";
+
+fn cli(dir: &Path, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .current_dir(dir)
+        .env_remove("VAELWAY_ADMIN_URL")
+        .env_remove("VAELWAY_ADMIN_TOKEN")
+        .args(args)
+        .output()
+        .expect("execute compiled vaelway")
+}
+
+fn parsed(output: &Output, code: i32) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("stdout is exactly one JSON document")
+}
+
+#[test]
+fn offline_init_validate_all_formats_schemas_and_local_certificate() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = TempDir::new().unwrap();
+    for format in ["ucl", "toml", "yaml", "json"] {
+        let path = format!("vaelway.{format}");
+        for dev_ca in [false, true] {
+            let mut args = vec!["init", "--format", format, "-o", &path, "--json", "--force"];
+            if dev_ca {
+                args.extend(["--with-dev-ca", "--state-dir", "local-state"]);
+            }
+            assert_eq!(parsed(&cli(dir.path(), &args), 0)["ok"], true);
+            let report = parsed(
+                &cli(
+                    dir.path(),
+                    &["validate", "-c", &path, "--print-resolved", "--json"],
+                ),
+                0,
+            );
+            assert_eq!(report["ok"], true);
+            if dev_ca {
+                assert_eq!(report["config"]["tls"]["dev_ca"]["enabled"], true);
+                assert_eq!(report["config"]["state_dir"], "local-state");
+                assert!(
+                    dir.path()
+                        .join("local-state/certs/localhost.crt.pem")
+                        .exists()
+                );
+            }
+        }
+        let before = fs::read(dir.path().join(&path)).unwrap();
+        parsed(&cli(dir.path(), &["init", "-o", &path, "--json"]), 1);
+        assert_eq!(fs::read(dir.path().join(path)).unwrap(), before);
+    }
+    let schema = parsed(&cli(dir.path(), &["schema", "--json"]), 0);
+    assert_eq!(
+        schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    let openapi = parsed(&cli(dir.path(), &["schema", "--kind", "openapi"]), 0);
+    assert_eq!(openapi["openapi"], "3.1.0");
+    parsed(
+        &cli(dir.path(), &["schema", "-o", "schema.json", "--json"]),
+        0,
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(dir.path().join("schema.json")).unwrap())
+            .unwrap(),
+        schema
+    );
+    parsed(
+        &cli(
+            dir.path(),
+            &[
+                "cert",
+                "self-signed",
+                "localhost",
+                "--local",
+                "--state-dir",
+                "self",
+                "--json",
+            ],
+        ),
+        0,
+    );
+    let cert_path = dir.path().join("self/certs/localhost.crt.pem");
+    let pem = fs::read_to_string(cert_path).unwrap();
+    let (_, cert) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
+    assert!(
+        cert.parse_x509()
+            .unwrap()
+            .subject_alternative_name()
+            .unwrap()
+            .is_some()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            fs::metadata(dir.path().join("self/certs/localhost.key.pem"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(dir.path().join("local-state/certs/dev-ca.key.pem"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+}
+
+fn debug_config(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("debug.ucl");
+    fs::write(&path, r#"
+        state_dir = "./state";
+        tls { store { type = memory; } }
+        listeners "http" { bind = "127.0.0.1:0"; }
+        services "api" {
+            slots "blue" { weight = 100; upstreams = [{ address = "127.0.0.1:1"; }]; }
+            slots "green" { weight = 0; upstreams = [{ address = "127.0.0.1:2"; }]; }
+            slot_pinning { header = "X-Slot"; cookie = slot; }
+        }
+        routes "api" {
+            hosts = ["api.local"]; paths = ["/api/{*rest}"]; methods = [GET]; service = api;
+            priority = 10; rewrite { strip_prefix = "/api"; add_prefix = "/v2"; }
+            rate_limit { per_second = 100; } max_body_bytes = "1mb";
+        }
+        routes "host" { hosts = ["other.local"]; service = api; }
+        routes "path" { hosts = ["api.local"]; paths = ["/other"]; service = api; }
+        routes "method" { hosts = ["api.local"]; paths = ["/api/{*rest}"]; methods = [POST]; service = api; }
+        routes "header" { hosts = ["api.local"]; paths = ["/api/{*rest}"]; headers { x-required = "yes"; } service = api; }
+    "#).unwrap();
+    path
+}
+
+#[test]
+fn offline_validation_errors_doctor_hints_and_explain_rejections() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = TempDir::new().unwrap();
+    let path = debug_config(dir.path());
+    let path = path.to_str().unwrap();
+    let report = parsed(&cli(dir.path(), &["doctor", "-c", path, "--json"]), 0);
+    assert_eq!(report["ok"], true);
+    let failed = parsed(
+        &cli(
+            dir.path(),
+            &["doctor", "-c", path, "--check-upstreams", "--json"],
+        ),
+        1,
+    );
+    assert_eq!(failed["ok"], false);
+    for check in failed["checks"].as_array().unwrap() {
+        if check["status"] != "pass" {
+            assert_ne!(check["hint"].as_str().unwrap(), "");
+        }
+    }
+    let args = [
+        "explain",
+        "-c",
+        path,
+        "--host",
+        "api.local",
+        "--path",
+        "/api/../api/v1/users",
+        "--method",
+        "GET",
+        "--json",
+    ];
+    let report = parsed(&cli(dir.path(), &args), 0);
+    assert_eq!(report["normalized_path"], "/api/v1/users");
+    assert_eq!(report["matched_route"], "api");
+    assert_eq!(report["rewritten_path"], "/v2/v1/users");
+    assert_eq!(report["middleware"]["max_body_bytes"], 1_000_000);
+    assert_eq!(report["slot_weights"]["blue"], 100);
+    assert_eq!(report["effective_slot"], "blue");
+    for (route, reason) in [
+        ("host", "host:"),
+        ("path", "path:"),
+        ("method", "method:"),
+        ("header", "header:"),
+    ] {
+        let candidate = report["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["route"] == route)
+            .unwrap();
+        assert!(
+            candidate["rejections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value.as_str().unwrap().starts_with(reason))
+        );
+    }
+    for pin in [
+        ["--header", "x-slot:green"],
+        ["--header", "cookie: slot=green"],
+        ["--slot-pin", "green"],
+    ] {
+        let mut args = args.to_vec();
+        args.extend(pin);
+        assert_eq!(
+            parsed(&cli(dir.path(), &args), 0)["effective_slot"],
+            "green"
+        );
+    }
+    fs::write(dir.path().join("invalid.json"), r#"{"version":99}"#).unwrap();
+    let report = parsed(
+        &cli(dir.path(), &["validate", "-c", "invalid.json", "--json"]),
+        2,
+    );
+    assert_eq!(report["issues"][0]["path"], "version");
+    fs::write(dir.path().join("syntax.ucl"), "routes {").unwrap();
+    assert_eq!(
+        parsed(
+            &cli(dir.path(), &["validate", "-c", "syntax.ucl", "--json"]),
+            2
+        )["issues"][0]["path"],
+        "$"
+    );
+    parsed(
+        &cli(
+            dir.path(),
+            &["deploy", "shift", "api", "--weight", "blue=101", "--json"],
+        ),
+        2,
+    );
+    parsed(
+        &cli(
+            dir.path(),
+            &["explain", "--header", "not-a-header", "--json"],
+        ),
+        2,
+    );
+    parsed(&cli(dir.path(), &["--json", "--not-a-flag"]), 2);
+}
+
+async fn backend(body: &'static str) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().fallback(get(move || async move { body })),
+        )
+        .await
+        .unwrap();
+    });
+    (address, task)
+}
+
+async fn remote(dir: &Path, base: &str, args: &[&str]) -> Value {
+    let output = tokio::process::Command::new(BIN)
+        .current_dir(dir)
+        .args(["--admin-url", base, "--token", TOKEN, "--json"])
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    parsed(&output, 0)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // One transaction sequence against one real child daemon.
+async fn serve_remote_control_blue_green_rollback_audit_and_sigterm() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = TempDir::new().unwrap();
+    let (blue, blue_task) = backend("blue").await;
+    let (green, green_task) = backend("green").await;
+    let config = format!(
+        r#"
+        state_dir = "{}";
+        tls {{ store {{ type = memory; }} }}
+        listeners "http" {{ bind = "127.0.0.1:0"; }}
+        services "api" {{
+            slots "blue" {{ weight = 100; upstreams = [{{ address = "{blue}"; }}]; }}
+            slots "green" {{ weight = 0; upstreams = [{{ address = "{green}"; }}]; }}
+        }}
+        routes "api" {{ service = api; }}
+        admin {{ enabled = true; bind = "127.0.0.1:0"; bearer_tokens = ["{TOKEN}"]; }}
+        dashboard {{ enabled = true; }}
+    "#,
+        dir.path().join("state").display()
+    );
+    fs::write(dir.path().join("live.ucl"), config).unwrap();
+    let mut child = tokio::process::Command::new(BIN)
+        .current_dir(dir.path())
+        .args(["serve", "-c", "live.ucl", "--log-level", "warn", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let line = tokio::time::timeout(Duration::from_secs(15), stdout.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("startup JSON");
+    let startup: Value = serde_json::from_str(&line).unwrap();
+    let base = startup["admin_url"].as_str().unwrap();
+    let proxy = format!(
+        "http://{}",
+        startup["listeners"][0]["bind"].as_str().unwrap()
+    );
+    assert!(startup["revision_id"].is_string());
+    assert!(startup["dashboard_url"].as_str().unwrap().ends_with("/ui"));
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    assert_eq!(
+        http.get(format!("{base}/ui/"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http.get(format!("{base}/api/v1/status"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert!(remote(dir.path(), base, &["status"]).await["metrics"].is_object());
+    assert_ne!(
+        remote(dir.path(), base, &["route", "list"])
+            .await
+            .as_array()
+            .unwrap()
+            .as_slice(),
+        Vec::<Value>::new().as_slice()
+    );
+    assert_ne!(
+        remote(dir.path(), base, &["deploy", "list"])
+            .await
+            .as_array()
+            .unwrap()
+            .as_slice(),
+        Vec::<Value>::new().as_slice()
+    );
+    assert_eq!(
+        http.get(&proxy).send().await.unwrap().text().await.unwrap(),
+        "blue"
+    );
+    remote(
+        dir.path(),
+        base,
+        &[
+            "deploy", "promote", "api", "--slot", "green", "--reason", "WU9",
+        ],
+    )
+    .await;
+    support::until(|| async {
+        http.get(&proxy).send().await.unwrap().text().await.unwrap() == "green"
+    })
+    .await;
+    let explanation = remote(dir.path(), base, &["explain"]).await;
+    assert_eq!(explanation["effective_slot"], "green", "{explanation}");
+    remote(dir.path(), base, &["deploy", "rollback", "api"]).await;
+    support::until(|| async {
+        http.get(&proxy).send().await.unwrap().text().await.unwrap() == "blue"
+    })
+    .await;
+    let history = remote(
+        dir.path(),
+        base,
+        &["deploy", "history", "--service", "api", "--limit", "20"],
+    )
+    .await;
+    assert!(history.as_array().unwrap().len() >= 2);
+    let staged = green.to_string();
+    remote(
+        dir.path(),
+        base,
+        &[
+            "deploy",
+            "stage",
+            "api",
+            "--slot",
+            "canary",
+            "--upstream",
+            &staged,
+            "--reason",
+            "stage",
+        ],
+    )
+    .await;
+    remote(
+        dir.path(),
+        base,
+        &[
+            "deploy", "shift", "api", "--weight", "blue=90", "--weight", "green=10", "--force",
+        ],
+    )
+    .await;
+    remote(dir.path(), base, &["deploy", "rollback", "api"]).await;
+    assert!(remote(dir.path(), base, &["cert", "list"]).await.is_array());
+    remote(
+        dir.path(),
+        base,
+        &["cert", "self-signed", "localhost", "--days", "10"],
+    )
+    .await;
+    assert_eq!(
+        remote(dir.path(), base, &["cert", "list"])
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let disabled = tokio::process::Command::new(BIN)
+        .current_dir(dir.path())
+        .args([
+            "--admin-url",
+            base,
+            "--token",
+            TOKEN,
+            "--json",
+            "cert",
+            "renew",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        parsed(&disabled, 1)["error"]
+            .as_str()
+            .unwrap()
+            .contains("ACME")
+    );
+    let config = remote(dir.path(), base, &["config", "show"]).await;
+    assert!(!config.to_string().contains(TOKEN));
+    let reloaded = remote(dir.path(), base, &["config", "reload"]).await;
+    remote(
+        dir.path(),
+        base,
+        &[
+            "config",
+            "rollback",
+            reloaded["revision_id"].as_str().unwrap(),
+            "--reason",
+            "test",
+        ],
+    )
+    .await;
+    let audit = remote(
+        dir.path(),
+        base,
+        &["audit", "--limit", "50", "--prefix", "admin."],
+    )
+    .await;
+    assert_eq!(audit["chain_valid"], true);
+    assert_ne!(
+        audit["records"].as_array().unwrap().as_slice(),
+        Vec::<Value>::new().as_slice()
+    );
+    #[cfg(unix)]
+    {
+        let pid = child.id().unwrap().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code(), Some(0));
+    }
+    blue_task.abort();
+    green_task.abort();
+}
+
+fn upstream(address: std::net::SocketAddr) -> UpstreamConfig {
+    UpstreamConfig {
+        address: address.to_string(),
+        ..UpstreamConfig::default()
+    }
+}
+
+async fn echo() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut request = [0; 4];
+                stream.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request, b"PING");
+                stream.write_all(b"PONG").await.unwrap();
+            });
+        }
+    });
+    (address, task)
+}
+
+async fn tls(stream: TcpStream, root: &[u8]) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls_pki_types::CertificateDer::from(root.to_vec()))
+        .unwrap();
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("localhost").unwrap(), stream)
+        .await
+        .unwrap()
+}
+
+async fn ping(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
+    stream.write_all(b"PING").await.unwrap();
+    let mut response = [0; 4];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&response, b"PONG");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Assert all protocols share exactly one running runtime.
+async fn combined_acme_https_postgres_mysql_redis_logs_and_metrics() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = TempDir::new().unwrap();
+    let (http_backend, http_task) = backend("l7-ok").await;
+    let (echo_backend, echo_task) = echo().await;
+    let (mysql_backend, mysql_task) = support::mysql_backend().await;
+    let mock = support::MockAcme::start().await;
+    let mut config = VaelwayConfig {
+        state_dir: dir.path().join("state"),
+        ..VaelwayConfig::default()
+    };
+    config.tls.store = CertStoreConfig::File {
+        dir: dir.path().join("certs"),
+        age_encrypt: false,
+        age_recipient: None,
+        age_identity_file: None,
+    };
+    config.admin.enabled = true;
+    config.admin.bind = "127.0.0.1:0".parse().unwrap();
+    config
+        .admin
+        .bearer_tokens
+        .push(vaelway_core::types::SecretString::new(TOKEN));
+    for (name, protocol) in [
+        ("http", ListenerProtocol::Http),
+        ("https", ListenerProtocol::Https),
+        ("pg", ListenerProtocol::Tcp),
+        ("mysql", ListenerProtocol::Tcp),
+        ("redis", ListenerProtocol::Tcp),
+    ] {
+        // Distinct IPs allow port zero without tripping duplicate-bind validation.
+        let octet = config.listeners.len() + 1;
+        config.listeners.insert(
+            name.into(),
+            ListenerConfig {
+                bind: format!("127.0.0.{octet}:0").parse().unwrap(),
+                protocol,
+                tls: protocol == ListenerProtocol::Https,
+                ..ListenerConfig::default()
+            },
+        );
+    }
+    config.services.insert(
+        "api".into(),
+        vaelway_core::config::ServiceConfig {
+            upstreams: vec![upstream(http_backend)],
+            ..vaelway_core::config::ServiceConfig::default()
+        },
+    );
+    config.routes.insert(
+        "api".into(),
+        vaelway_core::config::HttpRouteConfig::for_service("api"),
+    );
+    for (name, mode, backend) in [
+        ("pg", TcpTlsMode::Postgres, echo_backend),
+        ("mysql", TcpTlsMode::Mysql, mysql_backend),
+        ("redis", TcpTlsMode::Redis, echo_backend),
+    ] {
+        config.tcp_services.insert(
+            name.into(),
+            TcpServiceConfig {
+                listener: name.into(),
+                mode,
+                upstreams: vec![upstream(backend)],
+                ..TcpServiceConfig::default()
+            },
+        );
+    }
+    config.acme.enabled = true;
+    config.acme.email = Some("wu9@example.test".into());
+    config.acme.agree_tos = true;
+    config.acme.directory_url = format!("{}/directory", mock.base);
+    config.observability.access_log.enabled = true;
+    config.observability.access_log.path = dir.path().join("logs/access.log");
+    config.observability.access_log.rotation = LogRotation::Hourly;
+    config.observability.error_log.enabled = true;
+    config.observability.error_log.path = dir.path().join("errors/error.log");
+    config.observability.error_log.rotation = LogRotation::Hourly;
+    let running = VaelwayRuntime::start(RuntimeOptions {
+        initial_config: Some(config),
+        init_global_logging: true,
+        ..RuntimeOptions::default()
+    })
+    .await
+    .unwrap();
+    let address = |name: &str| {
+        running
+            .listeners()
+            .iter()
+            .find(|listener| listener.name == name)
+            .unwrap()
+            .bind
+    };
+    mock.set_challenge(address("http"));
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let admin = format!("http://{}", running.admin_addr().unwrap());
+    remote(dir.path(), &admin, &["cert", "issue", "localhost"]).await;
+    assert!(mock.validated());
+    remote(dir.path(), &admin, &["cert", "renew", "--force"]).await;
+    let store = FileCertificateStore::open(dir.path().join("certs")).unwrap();
+    let certs = store.list().await.unwrap();
+    assert!(
+        certs
+            .iter()
+            .any(|cert| cert.source == vaelway_core::traits::CertSource::AcmeHttp01)
+    );
+    let root = mock.root_der();
+    let https = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .add_root_certificate(reqwest::Certificate::from_der(root).unwrap())
+        .resolve("localhost", address("https"))
+        .build()
+        .unwrap();
+    assert_eq!(
+        https
+            .get(format!("https://localhost:{}/", address("https").port()))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "l7-ok"
+    );
+    assert_eq!(
+        http.get(format!("http://{}/", address("http")))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "l7-ok"
+    );
+    let mut postgres = TcpStream::connect(address("pg")).await.unwrap();
+    postgres
+        .write_all(&[0, 0, 0, 8, 4, 210, 22, 47])
+        .await
+        .unwrap();
+    assert_eq!(postgres.read_u8().await.unwrap(), b'S');
+    ping(&mut tls(postgres, root).await).await;
+    ping(&mut tls(TcpStream::connect(address("redis")).await.unwrap(), root).await).await;
+    let mut mysql = TcpStream::connect(address("mysql")).await.unwrap();
+    let (sequence, hello) = support::read_packet(&mut mysql).await;
+    assert_eq!(sequence, 0);
+    assert_eq!(hello[0], 10);
+    let mut request = vec![0; 32];
+    request[..4].copy_from_slice(&0x0800_u32.to_le_bytes());
+    support::write_packet(&mut mysql, 1, &request).await;
+    let mut mysql = tls(mysql, root).await;
+    request.extend(b"user\0");
+    support::write_packet(&mut mysql, 2, &request).await;
+    let (sequence, body) = support::read_packet(&mut mysql).await;
+    assert_eq!(sequence, 3);
+    assert_eq!(body[0], 0);
+    support::write_packet(&mut mysql, 0, b"\x03SELECT 1").await;
+    assert_eq!(
+        support::read_packet(&mut mysql).await,
+        (1, b"result".to_vec())
+    );
+    drop(mysql);
+    mysql_task.await.unwrap();
+    let metrics = http
+        .get(format!("{admin}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for metric in [
+        "vaelway_http_requests_total",
+        "vaelway_tcp_connections_total",
+    ] {
+        assert!(
+            metrics.lines().any(|line| line.starts_with(metric)
+                && line
+                    .split_whitespace()
+                    .last()
+                    .unwrap()
+                    .parse::<f64>()
+                    .is_ok_and(|value| value > 0.0)),
+            "{metric}: {metrics}"
+        );
+    }
+    tracing::error!("WU9 file error log verification");
+    running.shutdown().await.unwrap();
+    let logs = fs::read_dir(dir.path().join("logs"))
+        .unwrap()
+        .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect::<String>();
+    let records: Vec<Value> = logs
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(records.iter().any(|record| record["method"] == "GET"
+        && record["trace_id"].as_str().is_some_and(|id| id.len() == 32)));
+    let errors = fs::read_dir(dir.path().join("errors"))
+        .unwrap()
+        .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect::<String>();
+    assert!(errors.lines().any(
+        |line| serde_json::from_str::<Value>(line).is_ok_and(|entry| {
+            entry
+                .to_string()
+                .contains("WU9 file error log verification")
+        })
+    ));
+    http_task.abort();
+    echo_task.abort();
+}
