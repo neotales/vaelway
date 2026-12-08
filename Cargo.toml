@@ -84,6 +84,9 @@ tracing-appender = "0.2.5"
 ed25519-dalek = "3.0.0"
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "pkcs8", "std"] }
 sha2 = "0.11.3"
+hmac = "0.13.0"
+# rsa 0.10 uses `encoding` / `pkcs1v15`; `pkcs8` and `sha2` are not features.
+rsa = { version = "0.10.0", features = ["encoding", "pkcs1v15"] }
 base64 = "0.23.1"
 subtle = "2.6.1"
 zeroize = { version = "1.9.2", features = ["derive"] }
