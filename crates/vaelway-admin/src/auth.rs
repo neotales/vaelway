@@ -18,7 +18,6 @@ use vaelway_observability::TraceContext;
 use vaelx_audit_core::AuditOutcome;
 use vaelx_auth_verify::TokenVerifier;
 
-use crate::dashboard::dashboard_base;
 use crate::error::ApiError;
 use crate::state::AdminState;
 
@@ -170,6 +169,19 @@ pub(crate) async fn enforce(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_owned();
+    if !vaelway_core::config::normalize_http_path_strict(&path).is_ok_and(|p| p == path) {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    }
+    if is_metrics_path(&state, &path)
+        && !state
+            .runtime
+            .current_config()
+            .await
+            .observability
+            .prometheus_enabled
+    {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
     let method = request.method().clone();
     if is_public_path(state.as_ref(), &path) {
         return next.run(request).await;
@@ -208,11 +220,17 @@ pub(crate) async fn enforce(
 }
 
 fn is_public_path(state: &AdminState, path: &str) -> bool {
+    if !vaelway_core::config::normalize_http_path_strict(path).is_ok_and(|p| p == path) {
+        return false;
+    }
     if path == "/healthz" || path == "/readyz" {
         return true;
     }
-    let base = dashboard_base(&state.dashboard);
-    if path == base || path.starts_with(&format!("{base}/")) {
+    if crate::dashboard::mount_paths(&state.dashboard).is_some_and(|paths| {
+        [paths.index, paths.index_slash, paths.css, paths.js]
+            .iter()
+            .any(|p| p == path)
+    }) {
         return true;
     }
     is_metrics_path(state, path) && metrics_open_on_this_bind(state)
@@ -227,7 +245,9 @@ fn is_metrics_path(state: &AdminState, path: &str) -> bool {
 }
 
 fn metrics_open_on_this_bind(state: &AdminState) -> bool {
-    permits_no_auth(&state.config) || state.config.bind.ip().is_loopback()
+    state.config.bearer_tokens.is_empty()
+        && state.config.jwt.is_none()
+        && (permits_no_auth(&state.config) || state.config.bind.ip().is_loopback())
 }
 
 pub(crate) fn normalize_metrics_path(raw: &str) -> String {

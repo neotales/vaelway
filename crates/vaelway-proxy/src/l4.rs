@@ -202,6 +202,9 @@ pub(crate) async fn upstream_tls<S: Io + 'static>(
     let mut tls = (*build_upstream_tls_config(config).map_err(io_error)?).clone();
     if !http {
         tls.alpn_protocols.clear();
+        if config.postgres_direct {
+            tls.alpn_protocols.push(b"postgresql".to_vec());
+        }
     }
     let host = config.server_name.clone().unwrap_or_else(|| {
         address.parse::<http::uri::Authority>().map_or_else(
@@ -210,26 +213,25 @@ pub(crate) async fn upstream_tls<S: Io + 'static>(
         )
     });
     let name = ServerName::try_from(host).map_err(io_error)?;
-    Ok(Box::new(
-        TlsConnector::from(Arc::new(tls))
-            .connect(name, stream)
-            .await?,
-    ))
+    let stream = TlsConnector::from(Arc::new(tls))
+        .connect(name, stream)
+        .await?;
+    if !http && config.postgres_direct && stream.get_ref().1.alpn_protocol() != Some(b"postgresql")
+    {
+        return Err(invalid("PostgreSQL direct TLS requires postgresql ALPN"));
+    }
+    Ok(Box::new(stream))
 }
 
 fn sni_score(pattern: &str, host: &str) -> Option<usize> {
-    if pattern == host {
+    if !vaelway_core::config::host_matches_pattern(host, pattern) {
+        None
+    } else if pattern.eq_ignore_ascii_case(host) {
         Some(usize::MAX)
     } else if pattern == "*" {
         Some(0)
     } else {
-        pattern
-            .strip_prefix("*.")
-            .filter(|suffix| {
-                host.strip_suffix(*suffix)
-                    .is_some_and(|p| p.ends_with('.') && p.len() > 1)
-            })
-            .map(str::len)
+        pattern.strip_prefix("*.").map(str::len)
     }
 }
 
@@ -271,12 +273,19 @@ fn u16_value(bytes: &mut &[u8]) -> io::Result<usize> {
 /// Rejects truncated or malformed record/extension lengths.
 pub fn parse_client_hello_sni(record: &[u8]) -> io::Result<Option<String>> {
     let mut bytes = record;
-    let header = take(&mut bytes, 5)?;
-    if header[0] != 0x16 || header[1] != 3 || header[2] > 4 {
-        return Err(invalid("not a TLS handshake"));
+    let mut assembled = Vec::new();
+    while !bytes.is_empty() {
+        let header = take(&mut bytes, 5)?;
+        if header[0] != 0x16 || header[1] != 3 || header[2] > 4 {
+            return Err(invalid("not a TLS handshake"));
+        }
+        let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+        if assembled.len() + length > 16_384 {
+            return Err(invalid("oversized ClientHello"));
+        }
+        assembled.extend_from_slice(take(&mut bytes, length)?);
     }
-    let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
-    let mut hello = take(&mut bytes, length)?;
+    let mut hello = assembled.as_slice();
     let handshake = take(&mut hello, 4)?;
     let length = (usize::from(handshake[1]) << 16)
         | (usize::from(handshake[2]) << 8)
@@ -326,16 +335,37 @@ pub fn parse_client_hello_sni(record: &[u8]) -> io::Result<Option<String>> {
 
 async fn hello<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Vec<u8>> {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let mut head = [0; 5];
-        stream.read_exact(&mut head).await?;
-        let length = usize::from(u16::from_be_bytes([head[3], head[4]]));
-        if length > 16_384 {
-            return Err(invalid("oversized TLS record"));
+        let mut raw = Vec::new();
+        let mut assembled = Vec::new();
+        loop {
+            let mut head = [0; 5];
+            stream.read_exact(&mut head).await?;
+            let length = usize::from(u16::from_be_bytes([head[3], head[4]]));
+            if head[0] != 0x16
+                || head[1] != 3
+                || head[2] > 4
+                || length == 0
+                || raw.len() + 5 + length > 16_384
+            {
+                return Err(invalid("invalid or oversized ClientHello"));
+            }
+            raw.extend_from_slice(&head);
+            let start = raw.len();
+            raw.resize(start + length, 0);
+            stream.read_exact(&mut raw[start..]).await?;
+            assembled.extend_from_slice(&raw[start..]);
+            if assembled.len() >= 4 {
+                let length = (usize::from(assembled[1]) << 16)
+                    | (usize::from(assembled[2]) << 8)
+                    | usize::from(assembled[3]);
+                if assembled[0] != 1 || length + 4 > 16_384 {
+                    return Err(invalid("invalid or oversized ClientHello"));
+                }
+                if assembled.len() >= length + 4 {
+                    return Ok(raw);
+                }
+            }
         }
-        let mut bytes = head.to_vec();
-        bytes.resize(5 + length, 0);
-        stream.read_exact(&mut bytes[5..]).await?;
-        Ok(bytes)
     })
     .await
     .map_err(io_error)?
@@ -346,14 +376,17 @@ async fn postgres_client<S: Io + 'static>(
     acceptor: &TlsAcceptor,
     required: bool,
 ) -> io::Result<Option<BoxIo>> {
+    let mut gss_attempts = 0;
     loop {
         let first = stream.read_u8().await?;
         if first == 0x16 {
-            return Ok(Some(Box::new(
-                acceptor
-                    .accept(PrefixedStream::new(vec![first], stream))
-                    .await?,
-            )));
+            let tls = acceptor
+                .accept(PrefixedStream::new(vec![first], stream))
+                .await?;
+            if tls.get_ref().1.alpn_protocol() != Some(b"postgresql") {
+                return Err(invalid("PostgreSQL direct TLS requires postgresql ALPN"));
+            }
+            return Ok(Some(Box::new(tls)));
         }
         if first != 0 {
             return Err(invalid("invalid PostgreSQL startup"));
@@ -365,6 +398,10 @@ async fn postgres_client<S: Io + 'static>(
         let code = u32::from_be_bytes(header[4..].try_into().map_err(io_error)?);
         match (length, code) {
             (8, 0x04d2_1630) => {
+                if gss_attempts >= 2 {
+                    return Err(invalid("too many PostgreSQL GSSENC requests"));
+                }
+                gss_attempts += 1;
                 stream.write_all(b"N").await?;
                 stream.flush().await?;
             }
@@ -388,7 +425,7 @@ async fn postgres_client<S: Io + 'static>(
     }
 }
 
-const MAX_MYSQL_PACKET: usize = 16 * 1024 * 1024 - 1;
+const MAX_MYSQL_PACKET: usize = 64 * 1024;
 async fn packet<S: AsyncRead + Unpin + ?Sized>(stream: &mut S) -> io::Result<Vec<u8>> {
     let mut head = [0; 4];
     stream.read_exact(&mut head).await?;
@@ -424,7 +461,7 @@ async fn mysql<S: Io + 'static, U: Io + 'static>(
     acceptor: &TlsAcceptor,
     service: &CompiledTcpService,
     address: &str,
-) -> io::Result<(u64, u64)> {
+) -> io::Result<Option<(BoxIo, BoxIo)>> {
     let mut greeting = packet(&mut backend).await?;
     let offset = mysql_capabilities(&greeting)?;
     let supported = greeting[offset + 1] & 0x08 != 0;
@@ -449,7 +486,7 @@ async fn mysql<S: Io + 'static, U: Io + 'static>(
                 .await?;
             client.write_all(payload).await?;
             client.shutdown().await?;
-            return Ok((0, 0));
+            return Ok(None);
         }
         if service.upstream_tls.enabled {
             return Err(invalid(
@@ -457,7 +494,9 @@ async fn mysql<S: Io + 'static, U: Io + 'static>(
             ));
         }
         backend.write_all(&reply).await?;
-        return tokio::io::copy_bidirectional(&mut client, &mut backend).await;
+        return mysql_auth_passthrough(Box::new(client), Box::new(backend), false)
+            .await
+            .map(Some);
     }
     if reply.len() != 36 || reply[3] != 1 {
         return Err(invalid("invalid MySQL SSLRequest"));
@@ -467,9 +506,11 @@ async fn mysql<S: Io + 'static, U: Io + 'static>(
             return Err(invalid("backend does not support CLIENT_SSL"));
         }
         backend.write_all(&reply).await?;
-        let mut backend = upstream_tls(backend, &service.upstream_tls, address, false).await?;
-        let mut client = acceptor.accept(client).await?;
-        return tokio::io::copy_bidirectional(&mut client, &mut backend).await;
+        let backend = upstream_tls(backend, &service.upstream_tls, address, false).await?;
+        let client = acceptor.accept(client).await?;
+        return mysql_auth_passthrough(Box::new(client), backend, true)
+            .await
+            .map(Some);
     }
     let mut client = acceptor.accept(client).await?;
     // The extra client SSLRequest consumes one sequence number, only during authentication.
@@ -482,10 +523,19 @@ async fn mysql<S: Io + 'static, U: Io + 'static>(
             .map_err(io_error)?,
     );
     response[4..8].copy_from_slice(&(caps & !0x0800).to_le_bytes());
+    let mut rounds = 0;
     loop {
+        rounds += 1;
+        if rounds > 16 {
+            return Err(invalid("too many MySQL authentication rounds"));
+        }
         response[3] = response[3].wrapping_sub(1);
         backend.write_all(&response).await?;
         loop {
+            rounds += 1;
+            if rounds > 16 {
+                return Err(invalid("too many MySQL authentication rounds"));
+            }
             let mut response = packet(&mut backend).await?;
             let kind = response[4];
             let done = kind == 0x00 || kind == 0xff;
@@ -493,7 +543,7 @@ async fn mysql<S: Io + 'static, U: Io + 'static>(
             response[3] = response[3].wrapping_add(1);
             client.write_all(&response).await?;
             if done {
-                return tokio::io::copy_bidirectional(&mut client, &mut backend).await;
+                return Ok(Some((Box::new(client), Box::new(backend))));
             }
             if !fast_auth {
                 break;
@@ -502,9 +552,77 @@ async fn mysql<S: Io + 'static, U: Io + 'static>(
         response = packet(&mut client).await?;
         if response[3] == 0 {
             backend.write_all(&response).await?;
-            return tokio::io::copy_bidirectional(&mut client, &mut backend).await;
+            return Ok(Some((Box::new(client), Box::new(backend))));
         }
     }
+}
+
+async fn mysql_auth_passthrough(
+    mut client: BoxIo,
+    mut backend: BoxIo,
+    client_first: bool,
+) -> io::Result<(BoxIo, BoxIo)> {
+    if client_first {
+        let response = packet(&mut client).await?;
+        backend.write_all(&response).await?;
+    }
+    for _ in 0..16 {
+        let response = packet(&mut backend).await?;
+        let done = matches!(response[4], 0x00 | 0xff);
+        let fast_auth = response[4] == 0x01 && response.get(5) == Some(&0x03);
+        client.write_all(&response).await?;
+        if done {
+            return Ok((client, backend));
+        }
+        if !fast_auth {
+            let response = packet(&mut client).await?;
+            backend.write_all(&response).await?;
+        }
+    }
+    Err(invalid("too many MySQL authentication rounds"))
+}
+
+async fn mysql_until<S: Io + 'static, U: Io + 'static>(
+    client: S,
+    backend: U,
+    acceptor: &TlsAcceptor,
+    service: &CompiledTcpService,
+    address: &str,
+    deadline: tokio::time::Instant,
+) -> io::Result<Option<(BoxIo, BoxIo)>> {
+    tokio::time::timeout_at(deadline, mysql(client, backend, acceptor, service, address))
+        .await
+        .map_err(io_error)?
+}
+
+async fn negotiate_client<S: Io + 'static>(
+    stream: S,
+    prefix: Vec<u8>,
+    service: &CompiledTcpService,
+    acceptor: &TlsAcceptor,
+    deadline: tokio::time::Instant,
+) -> io::Result<Option<BoxIo>> {
+    tokio::time::timeout_at(deadline, async {
+        Ok(match service.mode {
+            TcpTlsMode::Tcp | TcpTlsMode::SniPassthrough => {
+                Some(Box::new(PrefixedStream::new(prefix, stream)) as BoxIo)
+            }
+            TcpTlsMode::RawTls | TcpTlsMode::Redis => {
+                Some(Box::new(acceptor.accept(PrefixedStream::new(prefix, stream)).await?) as BoxIo)
+            }
+            TcpTlsMode::Postgres => {
+                postgres_client(
+                    PrefixedStream::new(prefix, stream),
+                    acceptor,
+                    service.require_tls,
+                )
+                .await?
+            }
+            TcpTlsMode::Mysql => unreachable!(),
+        })
+    })
+    .await
+    .map_err(io_error)?
 }
 
 pub(crate) async fn serve(
@@ -515,6 +633,7 @@ pub(crate) async fn serve(
     resolver: Arc<DynamicCertResolver>,
     health: Arc<HealthRegistry>,
 ) -> io::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let services: Vec<_> = snapshot
         .tcp_services
         .values()
@@ -540,35 +659,41 @@ pub(crate) async fn serve(
     let address = &selected.upstream.target.address;
     let acceptor = TlsAcceptor::from(
         resolver
-            .build_server_config_with_alpn(&snapshot.config.tls, Vec::new())
+            .build_server_config_with_alpn(
+                &snapshot.config.tls,
+                if service.mode == TcpTlsMode::Postgres {
+                    vec![b"postgresql".to_vec()]
+                } else {
+                    Vec::new()
+                },
+            )
             .map_err(io_error)?,
     );
     metrics::counter!("vaelway_tcp_connections_total", "service" => service.name.clone(), "mode" => format!("{:?}", service.mode)).increment(1);
     let result = async {
-        let backend = IdleStream::new(
+        if service.mode == TcpTlsMode::Mysql {
+            let negotiated = tokio::time::timeout_at(deadline, async {
+                let backend = IdleStream::new(
+                    connect(address, service.connect_timeout).await?,
+                    service.idle_timeout,
+                );
+                mysql_until(stream, backend, &acceptor, service, address, deadline).await
+            })
+            .await
+            .map_err(io_error)??;
+            let Some((mut client, mut backend)) = negotiated else {
+                return Ok((0, 0));
+            };
+            return tokio::io::copy_bidirectional(&mut client, &mut backend).await;
+        }
+        let client = negotiate_client(stream, prefix, service, &acceptor, deadline).await?;
+        let Some(client) = client else {
+            return Ok((0, 0));
+        };
+        let mut backend = IdleStream::new(
             connect(address, service.connect_timeout).await?,
             service.idle_timeout,
         );
-        if service.mode == TcpTlsMode::Mysql {
-            return mysql(stream, backend, &acceptor, service, address).await;
-        }
-        let client: BoxIo = match service.mode {
-            TcpTlsMode::Tcp | TcpTlsMode::SniPassthrough => {
-                Box::new(PrefixedStream::new(prefix, stream))
-            }
-            TcpTlsMode::RawTls | TcpTlsMode::Redis => {
-                Box::new(acceptor.accept(PrefixedStream::new(prefix, stream)).await?)
-            }
-            TcpTlsMode::Postgres => {
-                let Some(client) = postgres_client(stream, &acceptor, service.require_tls).await?
-                else {
-                    return Ok((0, 0));
-                };
-                client
-            }
-            TcpTlsMode::Mysql => unreachable!(),
-        };
-        let mut backend = backend;
         let mut backend: BoxIo =
             if service.upstream_tls.enabled && service.mode != TcpTlsMode::SniPassthrough {
                 if service.mode == TcpTlsMode::Postgres && !service.upstream_tls.postgres_direct {
@@ -593,4 +718,172 @@ pub(crate) async fn serve(
         }
     }
     result.map(|_| ())
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn acceptor() -> TlsAcceptor {
+        let resolver = Arc::new(DynamicCertResolver::new_ring());
+        let cert = vaelway_tls::DevCa::generate_self_signed(&["localhost".into()], 1).unwrap();
+        resolver.set_fallback_from_stored(&cert).unwrap();
+        TlsAcceptor::from(
+            resolver
+                .build_server_config_with_alpn(
+                    &vaelway_core::config::TlsConfig::default(),
+                    vec![b"postgresql".to_vec()],
+                )
+                .unwrap(),
+        )
+    }
+
+    fn service(mode: TcpTlsMode) -> CompiledTcpService {
+        let mut cfg = vaelway_core::VaelwayConfig::default();
+        cfg.listeners.insert(
+            "tcp".into(),
+            vaelway_core::config::ListenerConfig {
+                protocol: vaelway_core::config::ListenerProtocol::Tcp,
+                ..Default::default()
+            },
+        );
+        cfg.tcp_services.insert(
+            "db".into(),
+            vaelway_core::config::TcpServiceConfig {
+                listener: "tcp".into(),
+                mode,
+                upstreams: vec![vaelway_core::config::UpstreamConfig {
+                    address: "127.0.0.1:9000".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        RuntimeSnapshot::compile("test", 1, cfg, &std::collections::BTreeMap::new())
+            .unwrap()
+            .tcp_services
+            .remove("db")
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn postgres_progress_and_tls_accept_share_one_nonresetting_deadline() {
+        let (server, mut client) = tokio::io::duplex(256);
+        let acceptor = acceptor();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let server = tokio::spawn(async move {
+            negotiate_client(
+                server,
+                Vec::new(),
+                &service(TcpTlsMode::Postgres),
+                &acceptor,
+                deadline,
+            )
+            .await
+        });
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_secs(3)).await;
+            client
+                .write_all(&[0, 0, 0, 8, 4, 210, 22, 48])
+                .await
+                .unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'N');
+        }
+        client
+            .write_all(&[0, 0, 0, 8, 4, 210, 22, 47])
+            .await
+            .unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'S');
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(server.await.unwrap().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn raw_tls_accept_cannot_extend_its_deadline_with_partial_records() {
+        for mode in [TcpTlsMode::RawTls, TcpTlsMode::Redis] {
+            let (server, mut client) = tokio::io::duplex(256);
+            let acceptor = acceptor();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let task = tokio::spawn(async move {
+                negotiate_client(
+                    IdleStream::new(server, Duration::from_secs(300)),
+                    Vec::new(),
+                    &service(mode),
+                    &acceptor,
+                    deadline,
+                )
+                .await
+            });
+            for byte in [0x16, 3, 1, 0] {
+                tokio::time::advance(Duration::from_secs(2)).await;
+                client.write_all(&[byte]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert!(task.await.unwrap().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn mysql_auth_relay_caps_backend_fast_auth_rounds_at_sixteen() {
+        let (client_proxy, mut client) = tokio::io::duplex(4096);
+        let (backend_proxy, mut backend) = tokio::io::duplex(4096);
+        let task = tokio::spawn(mysql_auth_passthrough(
+            Box::new(client_proxy),
+            Box::new(backend_proxy),
+            false,
+        ));
+        for sequence in 0..16 {
+            backend.write_all(&[2, 0, 0, sequence, 1, 3]).await.unwrap();
+            let mut response = [0; 6];
+            client.read_exact(&mut response).await.unwrap();
+            assert_eq!(response, [2, 0, 0, sequence, 1, 3]);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mysql_greeting_and_tls_accept_share_a_single_deadline() {
+        let (client_proxy, mut client) = tokio::io::duplex(4096);
+        let (backend_proxy, mut backend) = tokio::io::duplex(4096);
+        let acceptor = acceptor();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let task = tokio::spawn(async move {
+            mysql_until(
+                client_proxy,
+                backend_proxy,
+                &acceptor,
+                &service(TcpTlsMode::Mysql),
+                "unused",
+                deadline,
+            )
+            .await
+        });
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let mut greeting = b"\x0a8.0-test\0".to_vec();
+        greeting.extend(1_u32.to_le_bytes());
+        greeting.extend(b"12345678\0");
+        greeting.extend([0; 16]);
+        let length = u32::try_from(greeting.len()).unwrap().to_le_bytes();
+        backend
+            .write_all(&[length[0], length[1], length[2], 0])
+            .await
+            .unwrap();
+        backend.write_all(&greeting).await.unwrap();
+        let _ = packet(&mut client).await.unwrap();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let mut ssl_request = [0; 36];
+        ssl_request[..4].copy_from_slice(&[32, 0, 0, 1]);
+        ssl_request[4..8].copy_from_slice(&0x0800_u32.to_le_bytes());
+        client.write_all(&ssl_request).await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(task.await.unwrap().is_err());
+    }
 }

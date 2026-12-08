@@ -245,3 +245,44 @@ fn ambiguous_tcp_modes_are_rejected_but_single_and_sni_dispatch_are_allowed() {
     cfg.tcp_services.get_mut("a").unwrap().sni.clear();
     assert!(cfg.validate().is_err());
 }
+#[test]
+fn disabled_dashboard_namespace_and_database_sni_constraints_are_validated() {
+    for base in ["/", "/api", "/api/v1", "/ui/../api", "/ui/..;/api"] {
+        let mut cfg = vaelway_core::VaelwayConfig::default();
+        cfg.dashboard.enabled = false;
+        cfg.dashboard.base_path = base.into();
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .iter()
+                .any(|issue| issue.path == "dashboard.base_path")
+        );
+    }
+    let mut cfg = vaelway_core::VaelwayConfig::default();
+    cfg.listeners.insert(
+        "tcp".into(),
+        vaelway_core::config::ListenerConfig {
+            protocol: vaelway_core::config::ListenerProtocol::Tcp,
+            ..Default::default()
+        },
+    );
+    cfg.tcp_services.insert(
+        "pg".into(),
+        vaelway_core::config::TcpServiceConfig {
+            listener: "tcp".into(),
+            mode: vaelway_core::config::TcpTlsMode::Postgres,
+            sni: vec!["db.example.com".into()],
+            upstreams: vec![vaelway_core::config::UpstreamConfig {
+                address: "127.0.0.1:5432".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "tcp_services.pg.sni")
+    );
+}

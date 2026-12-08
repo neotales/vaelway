@@ -294,7 +294,7 @@ impl RuntimeHandle {
         reason: &str,
     ) -> Result<String, VaelwayError> {
         self.check_running()?;
-        let current = self.engine.snapshot.load_full();
+        let current = self.engine.snapshot();
         let mut cfg = candidate.merge()?;
         cfg.preserve_redacted_secrets_from(&current.config);
         overlay_deployments(&mut cfg, &self.deployments);
@@ -306,17 +306,12 @@ impl RuntimeHandle {
             &BTreeMap::new(),
         )?;
         CompiledRouter::new(Arc::new(snapshot.clone()))?;
-        let certificate_plan = if current.config.tls != cfg.tls
-            || current.config.acme != cfg.acme
-            || (kind.is_some() && !cfg.tls.static_certs.is_empty())
-        {
-            Some(self.certificates.prepare(&cfg)?)
-        } else {
-            None
-        };
-        if let Some(plan) = certificate_plan {
-            self.certificates.apply(&cfg, plan).await?;
-        }
+        let certificate_plan =
+            if current.config.tls != cfg.tls || current.config.acme != cfg.acme || kind.is_some() {
+                Some(self.certificates.prepare(&cfg).await?)
+            } else {
+                None
+            };
         if let Some(kind) = kind {
             snapshot.revision_id = self
                 .deployments
@@ -324,6 +319,9 @@ impl RuntimeHandle {
                 .revision_id;
         } else if let Some(revision) = self.deployments.ledger().latest_revision_id() {
             snapshot.revision_id = revision;
+        }
+        if let Some(plan) = certificate_plan {
+            self.certificates.apply(plan).await;
         }
         self.deployments.sync_from_config(&cfg);
         set_slot_generations(&mut snapshot, &self.deployments);
@@ -378,7 +376,7 @@ impl RuntimeHandle {
 #[async_trait::async_trait]
 impl RuntimeControl for RuntimeHandle {
     async fn current_config(&self) -> VaelwayConfig {
-        self.engine.snapshot.load().config.clone()
+        self.engine.snapshot().config.clone()
     }
 
     async fn apply_config_patch(
@@ -404,19 +402,35 @@ impl RuntimeControl for RuntimeHandle {
         reason: &str,
     ) -> Result<String, VaelwayError> {
         let mut merger = self.merger.lock().await;
-        let cfg = self.deployments.get_config_for_rollback(revision_id)?;
+        self.check_running()?;
+        let current = self.engine.snapshot();
+        let mut cfg = self.deployments.get_config_for_rollback(revision_id)?;
+        cfg.preserve_redacted_secrets_from(&current.config);
+        require_same_startup_settings(&current.config, &cfg)?;
+        // Preflight all fallible runtime work before committing historical manager state.
+        CompiledRouter::new(Arc::new(RuntimeSnapshot::compile(
+            "rollback-preflight",
+            current.generation + 1,
+            cfg.clone(),
+            &BTreeMap::new(),
+        )?))?;
+        let plan = self.certificates.prepare(&cfg).await?;
+        let (cfg, revision) =
+            self.deployments
+                .restore_from_revision(revision_id, &current.config, actor, reason)?;
+        let mut snapshot = RuntimeSnapshot::compile(
+            revision.revision_id.clone(),
+            current.generation + 1,
+            cfg.clone(),
+            &BTreeMap::new(),
+        )?;
+        set_slot_generations(&mut snapshot, &self.deployments);
+        self.certificates.apply(plan).await;
+        self.engine.apply_snapshot(Arc::new(snapshot))?;
         let mut candidate = merger.clone();
         candidate.override_config(cfg);
-        let revision = self
-            .publish(
-                &candidate,
-                Some(RevisionKind::ConfigRollback),
-                actor,
-                reason,
-            )
-            .await?;
         *merger = candidate;
-        Ok(revision)
+        Ok(revision.revision_id)
     }
 
     async fn trigger_reload(&self, actor: &str) -> Result<String, VaelwayError> {
@@ -641,18 +655,26 @@ impl RunningVaelway {
             }
         }
         for mut task in self.provider_tasks.drain(..).chain(self.tasks.drain(..)) {
-            if tokio::time::timeout(Duration::from_secs(6), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-                let _ = task.await;
-                error.get_or_insert_with(|| {
-                    VaelwayError::Runtime("background worker shutdown timed out".into())
-                });
+            match tokio::time::timeout(Duration::from_secs(6), &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::error!(%err, "background worker join failed");
+                    error.get_or_insert_with(|| {
+                        VaelwayError::Runtime(format!("background worker: {err}"))
+                    });
+                }
+                Err(_) => {
+                    task.abort();
+                    let _ = task.await;
+                    error.get_or_insert_with(|| {
+                        VaelwayError::Runtime("background worker shutdown timed out".into())
+                    });
+                }
             }
         }
-        self.handle.engine.wait_for_shutdown().await;
+        if let Err(err) = self.handle.engine.wait_for_shutdown().await {
+            error.get_or_insert(err);
+        }
         if let Some(mut task) = self.admin_task.take() {
             match tokio::time::timeout(Duration::from_secs(15), &mut task).await {
                 Ok(Ok(Ok(()))) => {}
@@ -815,4 +837,37 @@ pub async fn run_until_signal(running: RunningVaelway) -> Result<(), VaelwayErro
     let shutdown_result = running.shutdown().await;
     signal_result?;
     shutdown_result
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_reports_background_worker_panics() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = VaelwayConfig {
+            state_dir: dir.path().join("state"),
+            ..Default::default()
+        };
+        cfg.admin.enabled = false;
+        cfg.tls.store = vaelway_core::config::CertStoreConfig::Memory;
+        let mut running = VaelwayRuntime::start(RuntimeOptions {
+            initial_config: Some(cfg),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let task = tokio::spawn(async { panic!("injected worker failure") });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        running.tasks.push(task);
+        let error = running.shutdown().await.unwrap_err().to_string();
+        assert!(error.contains("injected worker failure"), "{error}");
+    }
 }

@@ -142,6 +142,7 @@ async fn ed25519_jwt_auth_verifies_a_real_signature() {
     .await;
     let missing = harness.get("/api/v1/status").await;
     assert_eq!(missing.status, 401);
+    assert_eq!(harness.get("/metrics").await.status, 401);
 
     let token = sign_jwt(
         &signing_key,
@@ -189,6 +190,129 @@ async fn config_get_masks_secret_strings() {
     let rendered = body.json.to_string();
     assert!(rendered.contains("[REDACTED]"));
     assert!(!rendered.contains("super-secret-token"));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn disabled_dashboard_never_exempts_api_and_metrics_require_loopback_credentials() {
+    let harness = Harness::start(
+        false,
+        AdminConfig {
+            bearer_tokens: vec![SecretString::new("correct-token")],
+            ..Default::default()
+        },
+        DashboardConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    for path in ["/api/v1/config", "/api/v1/status", "/metrics"] {
+        assert_eq!(harness.get(path).await.status, 401, "{path}");
+        assert_eq!(
+            harness.authed(path, "correct-token").await.status,
+            200,
+            "{path}"
+        );
+    }
+    for path in [
+        "/ui",
+        "/ui/",
+        "/ui/styles.css",
+        "/ui/app.js",
+        "/ui/api/v1/config",
+    ] {
+        assert_eq!(harness.get(path).await.status, 404, "{path}");
+    }
+    harness
+        .runtime
+        .config
+        .lock()
+        .unwrap()
+        .observability
+        .prometheus_enabled = false;
+    assert_eq!(harness.get("/metrics").await.status, 404);
+    assert_eq!(
+        harness.authed("/metrics", "correct-token").await.status,
+        404
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn redacted_get_edit_put_preserves_live_secret_and_revision_actor_is_authenticated() {
+    let harness = Harness::start(
+        true,
+        AdminConfig {
+            bearer_tokens: vec![SecretString::new("correct-token")],
+            ..Default::default()
+        },
+        DashboardConfig::default(),
+    )
+    .await;
+    let config = harness.authed("/api/v1/config", "correct-token").await;
+    assert_eq!(config.json["admin"]["bearer_tokens"][0], "[REDACTED]");
+    let response = harness
+        .request(
+            "PUT",
+            "/api/v1/config",
+            Some("correct-token"),
+            None,
+            Some(config.json.to_string()),
+        )
+        .await;
+    assert_eq!(response.status, 200, "{}", response.json);
+    assert_eq!(
+        harness.runtime.config.lock().unwrap().admin.bearer_tokens[0].expose(),
+        "super-secret-token"
+    );
+    let staged = harness.request("POST", "/api/v1/deployments/api/stage", Some("correct-token"), None,
+        Some(json!({"slot":"green", "upstreams":[{"address":"127.0.0.1:9002"}], "actor":"forged-principal"}).to_string())).await;
+    assert_eq!(staged.status, 200, "{}", staged.json);
+    let revision = harness
+        .runtime
+        .deployments
+        .ledger()
+        .get_revision(staged.json["revision_id"].as_str().unwrap())
+        .unwrap();
+    assert_ne!(revision.actor, "forged-principal");
+    let config_actor = harness
+        .runtime
+        .deployments
+        .ledger()
+        .get_revision(response.json["revision_id"].as_str().unwrap())
+        .unwrap()
+        .actor;
+    assert_eq!(revision.actor, config_actor);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn readiness_detects_dead_required_listener_and_openapi_response_contracts_are_flat() {
+    let harness = Harness::start(false, AdminConfig::default(), DashboardConfig::default()).await;
+    harness.ready.store(true, Ordering::Release);
+    assert_eq!(harness.get("/readyz").await.status, 200);
+    harness.listening.store(false, Ordering::Release);
+    assert_eq!(harness.get("/readyz").await.status, 503);
+    let spec = harness.get("/api/v1/openapi.json").await.json;
+    for status in ["200", "503"] {
+        let response = &spec["paths"]["/readyz"]["get"]["responses"][status];
+        assert!(response["description"].is_string());
+        assert!(response.get("200").is_none());
+    }
+    assert_eq!(
+        spec["paths"]["/api/v1/schema/config"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["type"],
+        "object"
+    );
+    for (path, method) in [
+        ("/api/v1/config", "put"),
+        ("/api/v1/deployments/{service}/stage", "post"),
+        ("/api/v1/deployments/{service}/shift", "post"),
+        ("/api/v1/deployments/{service}/promote", "post"),
+    ] {
+        assert_eq!(spec["paths"][path][method]["requestBody"]["required"], true);
+    }
     harness.shutdown().await;
 }
 
@@ -396,6 +520,8 @@ struct Harness {
     initial_revision: Arc<Mutex<String>>,
     shutdown_tx: watch::Sender<bool>,
     handle: tokio::task::JoinHandle<Result<(), VaelwayError>>,
+    runtime: Arc<FakeRuntime>,
+    listening: Arc<AtomicBool>,
 }
 
 struct HttpResult {
@@ -409,6 +535,7 @@ struct HttpResult {
 impl Harness {
     async fn start(seed_revision: bool, admin: AdminConfig, dashboard: DashboardConfig) -> Self {
         let ready = Arc::new(AtomicBool::new(false));
+        let listening = Arc::new(AtomicBool::new(true));
         let healthy = Arc::new(AtomicBool::new(false));
         let deployments = Arc::new(DeploymentManager::in_memory());
         let mut config = sample_config();
@@ -435,9 +562,10 @@ impl Harness {
             admin,
             dashboard,
             AdminDependencies {
-                runtime,
+                runtime: runtime.clone(),
                 proxy_status: Arc::new(FakeProxy {
                     started_at: OffsetDateTime::now_utc(),
+                    listening: listening.clone(),
                 }),
                 deployments,
                 health_checker: Arc::new(FakeHealth {
@@ -459,6 +587,8 @@ impl Harness {
             .await
             .expect("start");
         Self {
+            runtime,
+            listening,
             base: format!("http://{addr}"),
             client: reqwest::Client::builder().build().expect("client"),
             ready,
@@ -642,6 +772,7 @@ struct FakeRuntime {
 
 struct FakeProxy {
     started_at: OffsetDateTime,
+    listening: Arc<AtomicBool>,
 }
 
 struct FakeHealth {
@@ -786,7 +917,7 @@ impl ProxyStatusProvider for FakeProxy {
                     protocol: ListenerProtocol::Http,
                     tls: false,
                     active_connections: 2,
-                    listening: true,
+                    listening: self.listening.load(Ordering::Acquire),
                 }],
                 total_routes: 0,
                 total_services: 1,

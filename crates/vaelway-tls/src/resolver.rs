@@ -66,6 +66,19 @@ impl Default for DynamicCertResolver {
 }
 
 impl DynamicCertResolver {
+    /// Installs an already parsed certificate table in one swap, preserving live ACME challenges.
+    pub fn install_prepared_certificates(&self, prepared: &Self) {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut table = (**prepared.table.load()).clone();
+        table
+            .alpn_challenges
+            .clone_from(&self.table.load().alpn_challenges);
+        self.table.store(Arc::new(table));
+    }
+
     /// Creates an empty resolver using an explicit `CryptoProvider`.
     pub fn new(provider: Arc<CryptoProvider>) -> Self {
         Self {

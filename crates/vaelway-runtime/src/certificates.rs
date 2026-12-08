@@ -17,6 +17,7 @@ pub(crate) struct CertificatePlan {
     enabled: bool,
     interval: Duration,
     tls: TlsConfig,
+    prepared: Arc<DynamicCertResolver>,
 }
 
 pub(crate) struct Certificates {
@@ -58,26 +59,26 @@ impl Certificates {
         })
     }
 
-    pub(crate) fn prepare(&self, cfg: &VaelwayConfig) -> Result<CertificatePlan, VaelwayError> {
-        // Preflight file parsing and mTLS construction before publishing anything.
-        let scratch = Arc::new(DynamicCertResolver::new_ring());
-        scratch.load_static_certs(&cfg.tls.static_certs)?;
-        scratch.build_server_config(&cfg.tls, cfg.acme.enabled)?;
-        make_plan(cfg, &self.store, &self.resolver, &self.challenges)
-    }
-
-    pub(crate) async fn apply(
+    pub(crate) async fn prepare(
         &self,
         cfg: &VaelwayConfig,
-        plan: CertificatePlan,
-    ) -> Result<(), VaelwayError> {
+    ) -> Result<CertificatePlan, VaelwayError> {
+        // Preflight file parsing and mTLS construction before publishing anything.
+        let scratch = Arc::new(DynamicCertResolver::new_ring());
+        scratch.sync_from_store(self.store.as_ref()).await?;
+        scratch.load_static_certs(&cfg.tls.static_certs)?;
+        ensure_fallback(&cfg.tls, &scratch, self.store.as_ref()).await?;
+        scratch.build_server_config(&cfg.tls, cfg.acme.enabled)?;
+        let mut plan = make_plan(cfg, &self.store, &self.resolver, &self.challenges)?;
+        plan.prepared = scratch;
+        Ok(plan)
+    }
+
+    pub(crate) async fn apply(&self, plan: CertificatePlan) {
         let _sync = self.sync.lock().await;
-        self.resolver.sync_from_store(self.store.as_ref()).await?;
-        self.resolver.load_static_certs(&cfg.tls.static_certs)?;
-        ensure_fallback(&cfg.tls, &self.resolver, self.store.as_ref()).await?;
+        self.resolver.install_prepared_certificates(&plan.prepared);
         self.current.store(plan.manager.clone());
         self.plans.send_replace(plan);
-        Ok(())
     }
 
     pub(crate) fn spawn_store_sync(
@@ -98,11 +99,14 @@ impl Certificates {
                         if matches!(event, Err(broadcast::error::RecvError::Closed)) { break; }
                         let _sync = certificates.sync.lock().await;
                         let plan = certificates.plans.borrow().clone();
-                        let result = async {
-                            certificates.resolver.sync_from_store(certificates.store.as_ref()).await?;
+                         let result = async {
+                             let scratch = DynamicCertResolver::new_ring();
+                             scratch.sync_from_store(certificates.store.as_ref()).await?;
                             // A store-wide resync must not erase configured static certificates.
-                            certificates.resolver.load_static_certs(&plan.tls.static_certs)?;
-                            ensure_fallback(&plan.tls, &certificates.resolver, certificates.store.as_ref()).await
+                             scratch.load_static_certs(&plan.tls.static_certs)?;
+                             ensure_fallback(&plan.tls, &scratch, certificates.store.as_ref()).await?;
+                             certificates.resolver.install_prepared_certificates(&scratch);
+                             Ok::<_, VaelwayError>(())
                         }.await;
                         if let Err(error) = result {
                             tracing::error!(%error, "certificate store synchronization failed");
@@ -177,6 +181,7 @@ fn make_plan(
         )),
         enabled: cfg.acme.enabled,
         tls: cfg.tls.clone(),
+        prepared: resolver.clone(),
         interval: cfg
             .acme
             .check_interval

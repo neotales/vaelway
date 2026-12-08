@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use vaelway_config::ConfigLoader;
 use vaelway_core::config::VaelwayConfig;
-use vaelway_tls::open_certificate_store;
+use vaelway_tls::FileCertificateStore;
 
 use crate::cli::Source;
 
@@ -28,7 +28,24 @@ pub(crate) async fn run(source: &Source, upstreams: bool) -> Value {
             "Run vaelway validate --print-resolved and fix the reported field paths.",
         )),
         Ok(loaded) => {
-            checks.push(check("config", "pass", "Configuration is valid", ""));
+            let routing = vaelway_core::RuntimeSnapshot::compile(
+                "doctor",
+                1,
+                loaded.config.clone(),
+                &std::collections::BTreeMap::new(),
+            )
+            .and_then(|snapshot| {
+                vaelway_runtime::CompiledRouter::new(std::sync::Arc::new(snapshot))
+            });
+            checks.push(match routing {
+                Ok(_) => check("config", "pass", "Configuration is valid", ""),
+                Err(error) => check(
+                    "config",
+                    "fail",
+                    error,
+                    "Fix the reported route path pattern.",
+                ),
+            });
             inspect(&loaded.config, upstreams, &mut checks).await;
         }
     }
@@ -56,25 +73,32 @@ async fn inspect(config: &VaelwayConfig, upstreams: bool, checks: &mut Vec<Value
             "",
         ));
     } else {
-        match open_certificate_store(&config.tls.store) {
-            Err(error) => checks.push(check("certificates", "fail", error, "Check store permissions, certificate metadata and configured age identity.")),
-            Ok(store) => match store.list().await {
-                Err(error) => checks.push(check("certificates", "fail", error, "Repair unreadable certificate metadata or restore the certificate store backup.")),
-                Ok(certs) => {
-                    checks.push(check("certificates", "pass", format!("{} certificates", certs.len()), ""));
-                    for cert in certs {
-                        let days = (cert.not_after - OffsetDateTime::now_utc()).whole_days();
-                        if days < 30 {
-                            checks.push(check(
+        match FileCertificateStore::inspect_readonly(&config.tls.store) {
+            Err(error) => checks.push(check(
+                "certificates",
+                "fail",
+                error,
+                "Check store permissions, certificate metadata and configured age identity.",
+            )),
+            Ok(certs) => {
+                checks.push(check(
+                    "certificates",
+                    "pass",
+                    format!("{} certificates", certs.len()),
+                    "",
+                ));
+                for cert in certs {
+                    let days = (cert.not_after - OffsetDateTime::now_utc()).whole_days();
+                    if days < 30 {
+                        checks.push(check(
                                 &format!("certificate.{}", cert.id),
                                 if cert.not_after <= OffsetDateTime::now_utc() { "fail" } else { "warn" },
                                 format!("{days} days remaining"),
                                 "Run vaelway cert renew (ACME) or replace the configured certificate before expiry.",
                             ));
-                        }
                     }
                 }
-            },
+            }
         }
     }
     let addresses = config

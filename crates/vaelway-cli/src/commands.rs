@@ -151,6 +151,22 @@ async fn serve(args: &Cli, source: &Source, log_level: Option<&str>) -> Result<u
 fn validate(args: &Cli, source: &Source, print_resolved: bool) -> u8 {
     match ConfigLoader::load(&source.options()) {
         Ok(loaded) => {
+            let routing = vaelway_core::RuntimeSnapshot::compile(
+                "validate",
+                1,
+                loaded.config.clone(),
+                &std::collections::BTreeMap::new(),
+            )
+            .and_then(|snapshot| {
+                vaelway_runtime::CompiledRouter::new(std::sync::Arc::new(snapshot))
+            });
+            if let Err(error) = routing {
+                output::print(
+                    args.json,
+                    &json!({"ok": false, "issues": [{"path": "routes", "message": error.to_string()}], "error": error.to_string()}),
+                );
+                return 2;
+            }
             let mut report = json!({
                 "ok": true, "listeners": loaded.config.listeners.len(),
                 "routes": loaded.config.routes.len(), "services": loaded.config.services.len()

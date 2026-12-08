@@ -1659,6 +1659,17 @@ fn validate_tcp_services(
         }
     }
     for (name, tcp) in tcp_services {
+        if !tcp.sni.is_empty()
+            && !matches!(
+                tcp.mode,
+                TcpTlsMode::RawTls | TcpTlsMode::Redis | TcpTlsMode::SniPassthrough
+            )
+        {
+            issues.push(ValidationIssue::new(
+                format!("tcp_services.{name}.sni"),
+                "SNI dispatch requires an immediate TLS ClientHello, not a database startup or plaintext protocol",
+            ));
+        }
         if name.trim().is_empty() {
             issues.push(ValidationIssue::new(
                 "tcp_services",
@@ -1748,10 +1759,22 @@ fn validate_admin_and_dashboard(
         }
     }
 
-    if dashboard.enabled && !dashboard.base_path.starts_with('/') {
+    let base = dashboard.base_path.trim_end_matches('/');
+    if !base.starts_with('/')
+        || base.is_empty()
+        || base == "/api"
+        || base.starts_with("/api/")
+        || base == "/healthz"
+        || base == "/readyz"
+        || base == admin.metrics_path.trim_end_matches('/')
+        || base
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '?' | '#'))
+        || !normalize_http_path_strict(base).is_ok_and(|normalized| normalized == base)
+    {
         issues.push(ValidationIssue::new(
             "dashboard.base_path",
-            "dashboard base_path must start with '/'",
+            "dashboard base_path must be a canonical non-root path outside reserved admin routes, even when disabled",
         ));
     }
 }

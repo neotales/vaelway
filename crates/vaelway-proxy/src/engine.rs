@@ -36,11 +36,16 @@ struct ListenerState {
 }
 
 /// Shared data-plane engine with snapshot-bound L7 routing and live TLS resolution.
+#[derive(Debug)]
+pub(crate) struct ActiveGeneration {
+    pub(crate) snapshot: Arc<RuntimeSnapshot>,
+    pub(crate) router: CompiledRouter,
+    pub(crate) health: Arc<HealthRegistry>,
+}
+
+/// Shared data-plane engine with one atomic publication boundary.
 pub struct ProxyEngine {
-    /// Current canonical snapshot.
-    pub snapshot: Arc<ArcSwap<RuntimeSnapshot>>,
-    /// Current router, including its consistent snapshot.
-    pub router: Arc<ArcSwap<CompiledRouter>>,
+    pub(crate) active: ArcSwap<ActiveGeneration>,
     /// Dynamic TLS certificate resolver.
     pub resolver: Arc<DynamicCertResolver>,
     /// Shared health checker.
@@ -62,7 +67,7 @@ pub struct ProxyEngine {
 impl fmt::Debug for ProxyEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProxyEngine")
-            .field("generation", &self.snapshot.load().generation)
+            .field("generation", &self.active.load().snapshot.generation)
             .finish_non_exhaustive()
     }
 }
@@ -84,8 +89,11 @@ impl ProxyEngine {
         crate::install_ring();
         let router = CompiledRouter::new(snapshot.clone())?;
         Ok(Self {
-            snapshot: Arc::new(ArcSwap::from(snapshot)),
-            router: Arc::new(ArcSwap::from_pointee(router)),
+            active: ArcSwap::from_pointee(ActiveGeneration {
+                snapshot: snapshot.clone(),
+                router,
+                health: Arc::new(health.fork(snapshot)),
+            }),
             resolver,
             health,
             outcomes,
@@ -108,16 +116,25 @@ impl ProxyEngine {
     /// # Errors
     /// Returns routing compilation errors without modifying live state.
     pub fn apply_snapshot(&self, snapshot: Arc<RuntimeSnapshot>) -> Result<(), VaelwayError> {
-        let router = Arc::new(CompiledRouter::new(snapshot.clone())?);
+        let router = CompiledRouter::new(snapshot.clone())?;
         let _guard = self
             .apply_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.health.update(snapshot.clone());
-        self.snapshot.store(snapshot);
-        self.router.store(router);
+        let health = Arc::new(self.active.load().health.fork(snapshot.clone()));
+        self.active.store(Arc::new(ActiveGeneration {
+            snapshot,
+            router,
+            health: health.clone(),
+        }));
+        self.health.follow(&health);
         self.health.sync_probes();
         Ok(())
+    }
+
+    /// Read-only view of the currently published snapshot.
+    pub fn snapshot(&self) -> Arc<RuntimeSnapshot> {
+        self.active.load().snapshot.clone()
     }
 
     /// Binds all configured listeners transactionally and starts background accept loops.
@@ -136,7 +153,7 @@ impl ProxyEngine {
         {
             return Err(VaelwayError::Conflict("listeners already started".into()));
         }
-        let snapshot = self.snapshot.load_full();
+        let snapshot = self.snapshot();
         let mut bound = Vec::new();
         for config in &snapshot.listeners {
             let listener = TcpListener::bind(config.bind).await?;
@@ -179,6 +196,7 @@ impl ProxyEngine {
         state: Arc<ListenerState>,
         mut shutdown: watch::Receiver<bool>,
     ) {
+        let _liveness = ListenerLiveness(state.clone());
         let mut connections = JoinSet::new();
         loop {
             if *shutdown.borrow() {
@@ -187,9 +205,19 @@ impl ProxyEngine {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
-                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                    if let Err(error) = joined {
+                        tracing::error!(listener = %state.config.name, bind = %state.bind, %error, "connection worker failed");
+                    }
+                }
                 accepted = listener.accept() => {
-                    let Ok((stream, peer)) = accepted else { break; };
+                    let (stream, peer) = match accepted {
+                        Ok(accepted) => accepted,
+                        Err(error) => {
+                            if retry_accept(&error, &state, &mut shutdown).await { continue; }
+                            break;
+                        }
+                    };
                     if state.config.max_connections.is_some_and(|max| state.active.load(Ordering::Relaxed) >= max as u64) { continue; }
                     state.active.fetch_add(1, Ordering::Relaxed);
                     metrics::gauge!("vaelway_active_connections", "listener" => state.config.name.clone()).increment(1.0);
@@ -199,25 +227,48 @@ impl ProxyEngine {
                     connections.spawn(async move {
                         let guard = ConnectionGuard(state.clone());
                         let config = state.config.clone();
-                        let snapshot = engine.snapshot.load_full();
+                        let generation = engine.active.load_full();
+                        let snapshot = generation.snapshot.clone();
                         if config.protocol == ListenerProtocol::Tcp {
-                            if let Err(error) = crate::l4::serve(stream, peer, &config.name, snapshot, engine.resolver.clone(), engine.health.clone()).await {
-                                tracing::debug!(%error, "TCP connection closed");
+                            if let Err(error) = crate::l4::serve(stream, peer, &config.name, snapshot, engine.resolver.clone(), generation.health.clone()).await {
+                                tracing::debug!(listener = %config.name, bind = %state.bind, %peer, %error, "TCP connection closed");
                             }
                             return;
                         }
                         let io: crate::l4::BoxIo = if config.tls {
-                            let Ok(tls) = server_tls(&engine.resolver, &snapshot, &config) else { return; };
+                            let tls = match server_tls(&engine.resolver, &snapshot, &config) {
+                                Ok(tls) => tls,
+                                Err(error) => {
+                                    tracing::error!(listener = %config.name, bind = %state.bind, %error, "listener TLS configuration failed");
+                                    return;
+                                }
+                            };
                             match tokio::time::timeout(config.read_timeout, TlsAcceptor::from(tls).accept(stream)).await {
                                 Ok(Ok(stream)) => Box::new(stream),
-                                _ => return,
+                                error => {
+                                    tracing::debug!(listener = %config.name, bind = %state.bind, %peer, ?error, "TLS handshake failed");
+                                    return;
+                                }
                             }
                         } else { Box::new(stream) };
                         let io = Box::new(crate::l4::IdleStream::with_timeouts(
                             io, config.idle_timeout, config.read_timeout, config.write_timeout,
                         ));
                         let io = ConnectionIo { inner: io, _guard: guard };
-                        let service = service_fn(move |request| crate::l7::handle(engine.clone(), request, peer, config.clone()));
+                        let upgraded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let io = crate::framing::FramingStream::new(io, upgraded.clone());
+                        let service = service_fn(move |request| {
+                            let engine = engine.clone();
+                            let config = config.clone();
+                            let upgraded = upgraded.clone();
+                            async move {
+                                let response = crate::l7::handle(engine, request, peer, config).await?;
+                                if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
+                                    upgraded.store(true, Ordering::Release);
+                                }
+                                Ok::<_, std::convert::Infallible>(response)
+                            }
+                        });
                         let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
                         if !state.config.http2 || (!state.config.tls && !state.config.h2c) { builder = builder.http1_only(); }
                         builder.http1().header_read_timeout(state.config.read_timeout).timer(hyper_util::rt::TokioTimer::new());
@@ -237,25 +288,32 @@ impl ProxyEngine {
         }
         state.listening.store(false, Ordering::Relaxed);
         drop(listener);
-        let drain = async { while connections.join_next().await.is_some() {} };
-        let _ = tokio::time::timeout(state.config.drain_timeout, drain).await;
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
+        drain_connections(connections, &state).await;
     }
 
     /// Waits for accept loops and their graceful drain after signalling shutdown.
-    pub async fn wait_for_shutdown(&self) {
+    pub async fn wait_for_shutdown(&self) -> Result<(), VaelwayError> {
+        let mut errors = Vec::new();
         let workers =
             std::mem::take(&mut *self.workers.lock().unwrap_or_else(PoisonError::into_inner));
         for worker in workers {
-            let _ = worker.await;
+            if let Err(error) = worker.await {
+                errors.push(format!("listener worker: {error}"));
+            }
         }
         let tunnels =
             std::mem::take(&mut *self.tunnels.lock().unwrap_or_else(PoisonError::into_inner));
         for tunnel in tunnels {
-            let _ = tunnel.await;
+            if let Err(error) = tunnel.await {
+                errors.push(format!("tunnel worker: {error}"));
+            }
         }
         self.health.stop_probes();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(VaelwayError::Proxy(errors.join("; ")))
+        }
     }
 
     pub(crate) fn spawn_tunnel(
@@ -288,6 +346,49 @@ impl ProxyEngine {
     }
 }
 
+fn transient_accept_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+    ) || matches!(error.raw_os_error(), Some(23 | 24))
+}
+
+async fn drain_connections(mut connections: JoinSet<()>, state: &ListenerState) {
+    let drain = async {
+        while let Some(joined) = connections.join_next().await {
+            if let Err(error) = joined {
+                tracing::error!(listener = %state.config.name, bind = %state.bind, %error, "connection drain worker failed");
+            }
+        }
+    };
+    let _ = tokio::time::timeout(state.config.drain_timeout, drain).await;
+    connections.abort_all();
+    while let Some(joined) = connections.join_next().await {
+        if let Err(error) = joined
+            && !error.is_cancelled()
+        {
+            tracing::error!(listener = %state.config.name, bind = %state.bind, %error, "connection worker failed during cancellation");
+        }
+    }
+}
+
+async fn retry_accept(
+    error: &std::io::Error,
+    state: &ListenerState,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    tracing::error!(listener = %state.config.name, bind = %state.bind, %error, "listener accept failed");
+    if !transient_accept_error(error) {
+        return false;
+    }
+    tokio::select! {
+        _ = shutdown.changed() => false,
+        () = tokio::time::sleep(std::time::Duration::from_millis(50)) => true,
+    }
+}
+
 fn status(state: &ListenerState) -> ListenerStatus {
     ListenerStatus {
         name: state.config.name.clone(),
@@ -316,6 +417,12 @@ fn server_tls(
 }
 
 struct ConnectionGuard(Arc<ListenerState>);
+struct ListenerLiveness(Arc<ListenerState>);
+impl Drop for ListenerLiveness {
+    fn drop(&mut self) {
+        self.0.listening.store(false, Ordering::Release);
+    }
+}
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::Relaxed);
@@ -362,7 +469,7 @@ impl tokio::io::AsyncWrite for ConnectionIo {
 #[async_trait::async_trait]
 impl ProxyStatusProvider for ProxyEngine {
     async fn snapshot_status(&self) -> ProxyRuntimeStatus {
-        let snapshot = self.router.load().snapshot.clone();
+        let snapshot = self.snapshot();
         ProxyRuntimeStatus {
             revision_id: snapshot.revision_id.clone(),
             generation: snapshot.generation,
@@ -382,5 +489,50 @@ impl ProxyStatusProvider for ProxyEngine {
     }
     async fn upstream_health(&self) -> Vec<ServiceHealthReport> {
         self.health.reports()
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn transient_accept_failures_are_retryable_but_terminal_errors_are_not() {
+        for error in [
+            std::io::Error::from_raw_os_error(23),
+            std::io::Error::from_raw_os_error(24),
+            std::io::ErrorKind::ConnectionAborted.into(),
+            std::io::ErrorKind::ConnectionReset.into(),
+            std::io::ErrorKind::Interrupted.into(),
+        ] {
+            assert!(transient_accept_error(&error));
+        }
+        assert!(!transient_accept_error(
+            &std::io::ErrorKind::PermissionDenied.into()
+        ));
+    }
+
+    #[tokio::test]
+    async fn listener_liveness_is_cleared_even_when_a_worker_panics() {
+        let mut cfg = vaelway_core::VaelwayConfig::default();
+        cfg.listeners.insert(
+            "test".into(),
+            vaelway_core::config::ListenerConfig::default(),
+        );
+        let snapshot =
+            RuntimeSnapshot::compile("test", 1, cfg, &std::collections::BTreeMap::new()).unwrap();
+        let state = Arc::new(ListenerState {
+            config: snapshot.listeners[0].clone(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            active: AtomicU64::new(0),
+            listening: std::sync::atomic::AtomicBool::new(true),
+        });
+        let worker_state = state.clone();
+        let task = tokio::spawn(async move {
+            let _guard = ListenerLiveness(worker_state);
+            panic!("injected listener failure");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(!state.listening.load(Ordering::Acquire));
     }
 }
