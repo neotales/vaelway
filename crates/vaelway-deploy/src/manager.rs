@@ -88,7 +88,7 @@ pub enum DeploymentEvent {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ActiveWatch {
     previous_weights: BTreeMap<String, u8>,
     target_slot: String,
@@ -98,7 +98,7 @@ struct ActiveWatch {
     config: AutoRollbackConfig,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ServiceDeploymentEntry {
     state: DeploymentState,
     weights: BTreeMap<String, u8>,
@@ -153,7 +153,7 @@ impl ServiceDeploymentEntry {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct ManagerState {
     services: BTreeMap<String, ServiceDeploymentEntry>,
 }
@@ -212,7 +212,12 @@ impl DeploymentManager {
                         slot_name.clone(),
                         SlotConfig {
                             weight,
-                            upstreams: Vec::new(),
+                            upstreams: recovered
+                                .staged_upstreams
+                                .get(&svc_name)
+                                .and_then(|slots| slots.get(slot_name))
+                                .cloned()
+                                .unwrap_or_default(),
                         },
                     )
                 })
@@ -225,7 +230,11 @@ impl DeploymentManager {
                     weights,
                     generations,
                     slots,
-                    staged_upstreams: BTreeMap::new(),
+                    staged_upstreams: recovered
+                        .staged_upstreams
+                        .get(&svc_name)
+                        .cloned()
+                        .unwrap_or_default(),
                     auto_rollback: None,
                     watch: None,
                     last_stable_weights: None,
@@ -235,11 +244,21 @@ impl DeploymentManager {
             );
         }
 
+        let state = recovered
+            .deployment_snapshot
+            .and_then(|snapshot| serde_json::from_value(snapshot).ok())
+            .unwrap_or(ManagerState { services });
+        let recorder = SlotOutcomeRecorder::new();
+        for (service, entry) in &state.services {
+            if let Some(watch) = &entry.watch {
+                recorder.register_window(service, watch.target_slot.clone(), watch.generation);
+            }
+        }
         let (tx, _) = broadcast::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
         Self {
             ledger,
-            recorder: SlotOutcomeRecorder::new(),
-            state: RwLock::new(ManagerState { services }),
+            recorder,
+            state: RwLock::new(state),
             mutation_lock: AsyncMutex::new(()),
             events_tx: Some(tx),
             watch_notify: Notify::new(),
@@ -431,12 +450,12 @@ impl DeploymentManager {
             )
         });
 
-        let (prev_weights, new_weights, new_state, gens) = {
-            let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-            let entry = guard
-                .services
-                .get_mut(service)
-                .ok_or_else(|| VaelwayError::NotFound(format!("service '{service}' not found")))?;
+        let (prev_weights, new_weights, new_state, gens, mut candidate) = {
+            let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            let mut entry =
+                guard.services.get(service).cloned().ok_or_else(|| {
+                    VaelwayError::NotFound(format!("service '{service}' not found"))
+                })?;
 
             let existing_weight = entry.weights.get(&slot_name).copied().unwrap_or(0);
             if existing_weight > 0 {
@@ -470,11 +489,13 @@ impl DeploymentManager {
                 entry.weights.clone(),
                 entry.state,
                 entry.generations.clone(),
+                entry,
             )
         };
 
         let revision = self.ledger.append_revision(
             NewRevision {
+                deployment_snapshot: Some(self.snapshot_with_entry(service, &candidate)?),
                 kind: RevisionKind::ServiceStage,
                 actor: resolved_actor,
                 reason,
@@ -488,9 +509,8 @@ impl DeploymentManager {
 
         {
             let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = guard.services.get_mut(service) {
-                entry.last_revision_id = Some(revision.revision_id.clone());
-            }
+            candidate.last_revision_id = Some(revision.revision_id.clone());
+            guard.services.insert(service.to_owned(), candidate);
         }
 
         record_weight_metrics(service, &new_weights);
@@ -714,13 +734,14 @@ impl DeploymentManager {
         let (prev_weights, restored_weights, old_watch, new_gens) =
             self.prepare_manual_rollback(service, req.revision_id.as_deref())?;
 
-        if let Some(w) = old_watch {
-            self.recorder
-                .remove_window(service, &w.target_slot, w.generation);
-        }
-
+        let mut candidate = self.entry_clone(service)?;
+        candidate.weights = restored_weights.clone();
+        candidate.generations = new_gens.clone();
+        candidate.watch = None;
+        candidate.state = DeploymentState::RolledBack;
         let revision = self.ledger.append_revision(
             NewRevision {
+                deployment_snapshot: Some(self.snapshot_with_entry(service, &candidate)?),
                 kind: RevisionKind::ServiceRollback,
                 actor: resolved_actor,
                 reason,
@@ -731,6 +752,10 @@ impl DeploymentManager {
             },
             Some((DeploymentState::RolledBack, new_gens.clone())),
         )?;
+        if let Some(w) = old_watch {
+            self.recorder
+                .remove_window(service, &w.target_slot, w.generation);
+        }
 
         {
             let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
@@ -824,6 +849,12 @@ impl DeploymentManager {
     ) -> Result<RevisionRecord, VaelwayError> {
         self.ledger.append_revision(
             NewRevision {
+                deployment_snapshot: Some(
+                    serde_json::to_value(
+                        &*self.state.read().unwrap_or_else(PoisonError::into_inner),
+                    )
+                    .map_err(|err| VaelwayError::Deploy(err.to_string()))?,
+                ),
                 kind,
                 actor: actor.to_owned(),
                 reason: reason.to_owned(),
@@ -842,6 +873,103 @@ impl DeploymentManager {
         revision_id: &str,
     ) -> Result<VaelwayConfig, VaelwayError> {
         self.ledger.get_config_for_rollback(revision_id)
+    }
+
+    /// Restores historical config and authoritative deployment membership as one ledger commit.
+    /// Redacted durable credentials are resolved against the live configuration.
+    pub fn restore_from_revision(
+        &self,
+        revision_id: &str,
+        live_config: &VaelwayConfig,
+        actor: &str,
+        reason: &str,
+    ) -> Result<(VaelwayConfig, RevisionRecord), VaelwayError> {
+        let _mutation = self.mutation_lock.try_lock().map_err(|_| {
+            VaelwayError::Conflict("deployment mutation in progress; retry restoration".to_owned())
+        })?;
+        let historical = self
+            .ledger
+            .get_revision(revision_id)
+            .ok_or_else(|| VaelwayError::NotFound(format!("revision '{revision_id}' not found")))?;
+        let mut config = self.ledger.get_config_for_rollback(revision_id)?;
+        config.preserve_redacted_secrets_from(live_config);
+        let mut proposed: ManagerState = if let Some(snapshot) = historical.deployment_snapshot {
+            serde_json::from_value(snapshot).map_err(|err| VaelwayError::Deploy(err.to_string()))?
+        } else {
+            return Err(VaelwayError::Deploy(
+                "revision lacks authoritative deployment recovery metadata".to_owned(),
+            ));
+        };
+        // A historical watch's counters cannot be recovered; restore its stable weights
+        // without pretending its old observation window is still live.
+        for (service, entry) in &mut proposed.services {
+            entry.watch = None;
+            entry.state = DeploymentState::RolledBack;
+            if let Some(cfg) = config.services.get_mut(service) {
+                for (slot, upstreams) in &entry.staged_upstreams {
+                    cfg.slots
+                        .entry(slot.clone())
+                        .or_default()
+                        .upstreams
+                        .clone_from(upstreams);
+                }
+                for (slot, weight) in &entry.weights {
+                    if let Some(cfg_slot) = cfg.slots.get_mut(slot) {
+                        cfg_slot.weight = *weight;
+                    }
+                }
+            }
+        }
+        config.validate().map_err(VaelwayError::Validation)?;
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let revision = self.ledger.append_revision(
+            NewRevision {
+                kind: RevisionKind::ConfigRollback,
+                actor: actor.to_owned(),
+                reason: reason.to_owned(),
+                service: None,
+                previous_weights: None,
+                new_weights: None,
+                config: Some(config.clone()),
+                deployment_snapshot: Some(
+                    serde_json::to_value(&proposed)
+                        .map_err(|err| VaelwayError::Deploy(err.to_string()))?,
+                ),
+            },
+            None,
+        )?;
+        for (service, entry) in &guard.services {
+            if let Some(watch) = &entry.watch {
+                self.recorder
+                    .remove_window(service, &watch.target_slot, watch.generation);
+            }
+        }
+        *guard = proposed;
+        Ok((config, revision))
+    }
+
+    fn entry_clone(&self, service: &str) -> Result<ServiceDeploymentEntry, VaelwayError> {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .services
+            .get(service)
+            .cloned()
+            .ok_or_else(|| VaelwayError::NotFound(format!("service '{service}' not found")))
+    }
+
+    fn snapshot_with_entry(
+        &self,
+        service: &str,
+        entry: &ServiceDeploymentEntry,
+    ) -> Result<serde_json::Value, VaelwayError> {
+        let mut proposed = self
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        proposed.services.insert(service.to_owned(), entry.clone());
+        serde_json::to_value(proposed).map_err(|err| VaelwayError::Deploy(err.to_string()))
     }
 
     /// Returns a read-only deployment view for every managed service.
@@ -1006,19 +1134,18 @@ impl DeploymentManager {
         let (prev_weights, old_watch, new_gens, new_state, watch_setup) =
             self.prepare_transition(service, &target_weights, watch_target, auto_rollback, now)?;
 
-        if let Some(prev_w) = old_watch {
-            self.recorder
-                .remove_window(service, &prev_w.target_slot, prev_w.generation);
+        let mut candidate = self.entry_clone(service)?;
+        if prev_weights != target_weights {
+            candidate.last_stable_weights = Some(prev_weights.clone());
         }
-        if let Some(ref w) = watch_setup {
-            self.recorder
-                .register_window(service, w.target_slot.clone(), w.generation);
-            self.recorder
-                .prune_old_generations(service, &w.target_slot, w.generation);
-        }
-
+        candidate.weights = target_weights.clone();
+        candidate.generations = new_gens.clone();
+        candidate.watch.clone_from(&watch_setup);
+        candidate.state = new_state;
+        candidate.updated_at = now;
         let revision = self.ledger.append_revision(
             NewRevision {
+                deployment_snapshot: Some(self.snapshot_with_entry(service, &candidate)?),
                 kind,
                 actor,
                 reason,
@@ -1029,6 +1156,17 @@ impl DeploymentManager {
             },
             Some((new_state, new_gens.clone())),
         )?;
+
+        if let Some(prev_w) = old_watch {
+            self.recorder
+                .remove_window(service, &prev_w.target_slot, prev_w.generation);
+        }
+        if let Some(ref w) = watch_setup {
+            self.recorder
+                .register_window(service, w.target_slot.clone(), w.generation);
+            self.recorder
+                .prune_old_generations(service, &w.target_slot, w.generation);
+        }
 
         let started_watch = watch_setup.is_some();
         {
@@ -1142,11 +1280,14 @@ impl DeploymentManager {
             (entry.weights.clone(), restored_weights, new_gens)
         };
 
-        self.recorder
-            .remove_window(service, &watch.target_slot, watch.generation);
-
+        let mut candidate = self.entry_clone(service)?;
+        candidate.weights = restored_weights.clone();
+        candidate.generations = new_gens.clone();
+        candidate.watch = None;
+        candidate.state = DeploymentState::RolledBack;
         let revision = self.ledger.append_revision(
             NewRevision {
+                deployment_snapshot: Some(self.snapshot_with_entry(service, &candidate)?),
                 kind: RevisionKind::AutoRollback,
                 actor: "auto_rollback".to_owned(),
                 reason: reason.clone(),
@@ -1157,6 +1298,8 @@ impl DeploymentManager {
             },
             Some((DeploymentState::RolledBack, new_gens.clone())),
         )?;
+        self.recorder
+            .remove_window(service, &watch.target_slot, watch.generation);
 
         {
             let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
@@ -1199,21 +1342,31 @@ impl DeploymentManager {
 
     fn settle_watch_window(&self, service: &str, watch: &ActiveWatch) -> Result<(), VaelwayError> {
         let now = OffsetDateTime::now_utc();
+        let mut candidate = self.entry_clone(service)?;
+        candidate.watch = None;
+        candidate.state = DeploymentState::Stable;
+        candidate.updated_at = now;
+        let revision = self.ledger.append_revision(
+            NewRevision {
+                kind: RevisionKind::ServiceShift,
+                actor: "watcher".to_owned(),
+                reason: "watch window settled".to_owned(),
+                service: Some(service.to_owned()),
+                previous_weights: Some(candidate.weights.clone()),
+                new_weights: Some(candidate.weights.clone()),
+                config: None,
+                deployment_snapshot: Some(self.snapshot_with_entry(service, &candidate)?),
+            },
+            Some((candidate.state, candidate.generations.clone())),
+        )?;
+        candidate.last_revision_id = Some(revision.revision_id);
+        self.state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .services
+            .insert(service.to_owned(), candidate);
         self.recorder
             .remove_window(service, &watch.target_slot, watch.generation);
-
-        let (weights_snapshot, gens_snapshot, states_snapshot) = {
-            let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = guard.services.get_mut(service) {
-                entry.watch = None;
-                entry.state = DeploymentState::Stable;
-                entry.updated_at = now;
-            }
-            snapshot_checkpoint_maps(&guard.services)
-        };
-
-        self.ledger
-            .persist_checkpoint(weights_snapshot, gens_snapshot, states_snapshot)?;
 
         info!(
             service = %service,
@@ -1430,22 +1583,124 @@ fn record_weight_metrics(service: &str, weights: &BTreeMap<String, u8>) {
     }
 }
 
-type CheckpointMaps = (
-    BTreeMap<String, BTreeMap<String, u8>>,
-    BTreeMap<String, BTreeMap<String, u64>>,
-    BTreeMap<String, DeploymentState>,
-);
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
 
-fn snapshot_checkpoint_maps(services: &BTreeMap<String, ServiceDeploymentEntry>) -> CheckpointMaps {
-    let mut weights = BTreeMap::new();
-    let mut generations = BTreeMap::new();
-    let mut states = BTreeMap::new();
-
-    for (svc, entry) in services {
-        weights.insert(svc.clone(), entry.weights.clone());
-        generations.insert(svc.clone(), entry.generations.clone());
-        states.insert(svc.clone(), entry.state);
+    struct UnusedHealth;
+    #[async_trait::async_trait]
+    impl SlotHealthChecker for UnusedHealth {
+        async fn check_slot_health(&self, _: &str, _: &str) -> SlotHealthSummary {
+            panic!("forced promotion must not invoke health checker");
+        }
     }
 
-    (weights, generations, states)
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // Exercise both failed commit paths and their retries with the same fixture.
+    async fn failed_auto_rollback_or_settlement_preserves_watch_and_breach_counters_for_retry() {
+        for breach in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = DeploymentManager::open(dir.path()).unwrap();
+            let mut config = VaelwayConfig::default();
+            config.services.insert(
+                "api".into(),
+                vaelway_core::config::ServiceConfig {
+                    slots: [("blue", 100), ("green", 0)]
+                        .into_iter()
+                        .map(|(slot, weight)| {
+                            (
+                                slot.to_owned(),
+                                SlotConfig {
+                                    weight,
+                                    upstreams: vec![UpstreamConfig {
+                                        address: "127.0.0.1:9001".into(),
+                                        ..Default::default()
+                                    }],
+                                },
+                            )
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+            manager.sync_from_config(&config);
+            manager
+                .promote_slot(
+                    "api",
+                    PromoteSlotRequest {
+                        slot: "green".into(),
+                        force: true,
+                        actor: None,
+                        reason: None,
+                        auto_rollback: Some(AutoRollbackConfig {
+                            enabled: true,
+                            consecutive_failures: 1,
+                            min_requests: 100,
+                            ..Default::default()
+                        }),
+                    },
+                    "test",
+                    &UnusedHealth,
+                )
+                .await
+                .unwrap();
+            let generation = manager.slot_generations()["api"]["green"];
+            if breach {
+                manager
+                    .recorder
+                    .record_5xx_or_failure("api", "green", generation);
+            }
+            {
+                let mut state = manager.state.write().unwrap();
+                let watch = state
+                    .services
+                    .get_mut("api")
+                    .unwrap()
+                    .watch
+                    .as_mut()
+                    .unwrap();
+                watch.next_eval_at = OffsetDateTime::UNIX_EPOCH;
+                if !breach {
+                    watch.watch_until = OffsetDateTime::UNIX_EPOCH;
+                }
+            }
+            let before = serde_json::to_value(manager.list_deployments()).unwrap();
+            let ledger = dir.path().join("ledger/deployments.jsonl");
+            let saved = ledger.with_extension("saved");
+            std::fs::rename(&ledger, &saved).unwrap();
+            std::fs::create_dir(&ledger).unwrap();
+            manager.evaluate_watches().await;
+            assert_eq!(
+                serde_json::to_value(manager.list_deployments()).unwrap(),
+                before
+            );
+            if breach {
+                assert_eq!(
+                    manager
+                        .recorder
+                        .snapshot_counts("api", "green", generation)
+                        .unwrap()
+                        .consecutive_failures,
+                    1
+                );
+            }
+            std::fs::remove_dir(&ledger).unwrap();
+            std::fs::rename(saved, ledger).unwrap();
+            manager.evaluate_watches().await;
+            assert_eq!(
+                manager.get_deployment("api").unwrap().state,
+                if breach {
+                    DeploymentState::RolledBack
+                } else {
+                    DeploymentState::Stable
+                }
+            );
+            assert!(
+                manager
+                    .recorder
+                    .snapshot_counts("api", "green", generation)
+                    .is_none()
+            );
+        }
+    }
 }

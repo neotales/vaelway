@@ -877,6 +877,7 @@ impl AcmeAdminController for AcmeManager {
 
         let mut renewed = Vec::new();
         let mut covered_domains = HashSet::new();
+        let mut errors = Vec::new();
 
         for cert in &existing {
             record_cert_expiry_metric(cert);
@@ -891,13 +892,23 @@ impl AcmeAdminController for AcmeManager {
                 } else {
                     cert.domains.clone()
                 };
-                let fresh = client.issue_certificate(&target_domains).await?;
-                let meta = self.persist_and_install(fresh).await?;
-                for d in &meta.domains {
+                // Mark attempted domains to avoid retrying a failed order in this same batch.
+                for d in &target_domains {
                     covered_domains.insert(d.to_ascii_lowercase());
                 }
-                renewed.push(meta);
-            } else {
+                let result = async {
+                    let fresh = client.issue_certificate(&target_domains).await?;
+                    self.persist_and_install(fresh).await
+                }
+                .await;
+                match result {
+                    Ok(meta) => renewed.push(meta),
+                    Err(error) => {
+                        tracing::error!(cert_id = %cert.id, %error, "ACME renewal failed; continuing batch");
+                        errors.push(error.to_string());
+                    }
+                }
+            } else if is_acme || cert.not_after > now {
                 for d in &cert.domains {
                     covered_domains.insert(d.to_ascii_lowercase());
                 }
@@ -911,17 +922,35 @@ impl AcmeAdminController for AcmeManager {
             .filter(|d| {
                 let lower = d.to_ascii_lowercase();
                 !covered_domains.contains(&lower)
-                    && !existing.iter().any(|c| cert_matches_domain(&c.domains, d))
+                    && !existing
+                        .iter()
+                        .any(|c| c.not_after > now && cert_matches_domain(&c.domains, d))
             })
             .cloned()
             .collect();
 
-        if !missing.is_empty() {
-            let fresh = client.issue_certificate(&missing).await?;
-            let meta = self.persist_and_install(fresh).await?;
-            renewed.push(meta);
+        for domain in missing {
+            let result = async {
+                let fresh = client
+                    .issue_certificate(std::slice::from_ref(&domain))
+                    .await?;
+                self.persist_and_install(fresh).await
+            }
+            .await;
+            match result {
+                Ok(meta) => renewed.push(meta),
+                Err(error) => {
+                    tracing::error!(%domain, %error, "ACME issuance failed; continuing batch");
+                    errors.push(error.to_string());
+                }
+            }
         }
-
+        if renewed.is_empty() && !errors.is_empty() {
+            return Err(VaelwayError::Acme(format!(
+                "ACME batch failed: {}",
+                errors.join("; ")
+            )));
+        }
         Ok(renewed)
     }
 

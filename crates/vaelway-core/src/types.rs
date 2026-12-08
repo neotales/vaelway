@@ -12,6 +12,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 #[serde(transparent)]
 pub struct SecretString(String);
 
+/// Public serialization marker; never valid as an operational credential.
+pub const REDACTED_SENTINEL: &str = "[REDACTED]";
+
 impl SecretString {
     /// Wraps a secret string value.
     pub fn new(value: impl Into<String>) -> Self {
@@ -48,19 +51,21 @@ impl From<&str> for SecretString {
 
 impl fmt::Debug for SecretString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("SecretString").field(&"[REDACTED]").finish()
+        f.debug_tuple("SecretString")
+            .field(&REDACTED_SENTINEL)
+            .finish()
     }
 }
 
 impl fmt::Display for SecretString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[REDACTED]")
+        f.write_str(REDACTED_SENTINEL)
     }
 }
 
 impl Serialize for SecretString {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str("[REDACTED]")
+        serializer.serialize_str(REDACTED_SENTINEL)
     }
 }
 

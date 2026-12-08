@@ -490,6 +490,18 @@ async fn handle_new_order(State(state): State<Arc<MockAcmeState>>, body: Bytes) 
 
     let req: NewOrderReq =
         serde_json::from_slice(&decoded.payload).expect("valid newOrder payload");
+    if req
+        .identifiers
+        .iter()
+        .any(|identifier| identifier.value == "fail.example.test")
+    {
+        return acme_error_response(
+            StatusCode::BAD_REQUEST,
+            "urn:ietf:params:acme:error:rejectedIdentifier",
+            "test domain deliberately rejected",
+            &state.issue_nonce(),
+        );
+    }
     let order_id = state.serial_seq.fetch_add(1, Ordering::Relaxed).to_string();
 
     let mut authz_ids = Vec::new();
@@ -1316,6 +1328,73 @@ async fn acme_http01_end_to_end_persists_hot_swaps_and_renews_expiring_cert() {
     acme_task.abort();
     challenge_task.abort();
     tls_task.abort();
+}
+
+#[tokio::test]
+async fn renewal_failure_does_not_starve_other_certs_or_expired_import_issuance() {
+    let tmp = TempDir::new().unwrap();
+    let provider = test_ring_provider();
+    let challenges = Arc::new(AcmeChallengeRegistry::new());
+    let resolver = Arc::new(DynamicCertResolver::new(Arc::clone(&provider)));
+    let store: Arc<dyn CertificateStore> = Arc::new(vaelway_tls::MemoryCertificateStore::new());
+    let (challenge_addr, challenge_task) =
+        spawn_http01_challenge_server(Arc::clone(&challenges)).await;
+    let (mock, ca_path, acme_task) =
+        start_mock_acme_server(tmp.path(), Some(challenge_addr), None, 90, provider).await;
+    let cfg = AcmeConfig {
+        enabled: true,
+        directory_url: format!("{}/directory", mock.base_url),
+        agree_tos: true,
+        domains: vec!["expired.example.test".into()],
+        custom_ca_pem: Some(ca_path),
+        ..Default::default()
+    };
+    for (id, domain, source) in [
+        (
+            "a-fail",
+            "fail.example.test",
+            vaelway_core::traits::CertSource::AcmeHttp01,
+        ),
+        (
+            "b-good",
+            "good.example.test",
+            vaelway_core::traits::CertSource::AcmeHttp01,
+        ),
+        (
+            "c-expired",
+            "expired.example.test",
+            vaelway_core::traits::CertSource::SelfSigned,
+        ),
+    ] {
+        let mut cert = vaelway_tls::DevCa::generate_self_signed(&[domain.into()], 1).unwrap();
+        cert.metadata.id = id.into();
+        cert.metadata.source = source;
+        cert.metadata.not_after = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+        store.put(cert).await.unwrap();
+    }
+    let client = Arc::new(
+        AcmeClient::new(
+            cfg.clone(),
+            tmp.path().join("acme"),
+            challenges,
+            Arc::clone(&resolver),
+        )
+        .unwrap(),
+    );
+    let manager = AcmeManager::new(cfg, Some(client), Arc::clone(&store), resolver, None);
+    let renewed = manager.renew_all_due(false).await.unwrap();
+    assert_eq!(renewed.len(), 2);
+    for domain in ["good.example.test", "expired.example.test"] {
+        assert!(
+            renewed
+                .iter()
+                .any(|cert| cert.domains.contains(&domain.to_owned())
+                    && cert.not_after > time::OffsetDateTime::now_utc())
+        );
+    }
+    assert!(store.get("a-fail").await.unwrap().is_some());
+    acme_task.abort();
+    challenge_task.abort();
 }
 
 #[tokio::test]

@@ -2,14 +2,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
-use vaelway_core::config::VaelwayConfig;
+use vaelway_core::config::{UpstreamConfig, VaelwayConfig};
 use vaelway_core::error::VaelwayError;
 use vaelway_core::traits::{DeploymentState, RevisionKind, RevisionRecord};
 
@@ -29,6 +30,8 @@ struct LedgerStateCheckpoint {
     generations: BTreeMap<String, BTreeMap<String, u64>>,
     states: BTreeMap<String, DeploymentState>,
     last_service_revisions: BTreeMap<String, String>,
+    staged_upstreams: BTreeMap<String, BTreeMap<String, Vec<UpstreamConfig>>>,
+    deployment_snapshot: Option<serde_json::Value>,
 }
 
 impl Default for LedgerStateCheckpoint {
@@ -41,6 +44,8 @@ impl Default for LedgerStateCheckpoint {
             generations: BTreeMap::new(),
             states: BTreeMap::new(),
             last_service_revisions: BTreeMap::new(),
+            staged_upstreams: BTreeMap::new(),
+            deployment_snapshot: None,
         }
     }
 }
@@ -48,6 +53,10 @@ impl Default for LedgerStateCheckpoint {
 /// Snapshot of recovered state loaded from disk on startup.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecoveredLedgerState {
+    /// Full replayable manager state, including watch baselines.
+    pub deployment_snapshot: Option<serde_json::Value>,
+    /// Authoritative API-staged endpoints.
+    pub staged_upstreams: BTreeMap<String, BTreeMap<String, Vec<UpstreamConfig>>>,
     /// Authoritative slot weights per service.
     pub weights: BTreeMap<String, BTreeMap<String, u8>>,
     /// Per-service, per-slot generation counters.
@@ -61,6 +70,8 @@ pub struct RecoveredLedgerState {
 /// Parameters for appending a new immutable revision to [`DeploymentLedger`].
 #[derive(Clone, Debug)]
 pub struct NewRevision {
+    /// Complete proposed deployment state for authoritative replay.
+    pub deployment_snapshot: Option<serde_json::Value>,
     /// Revision event classification.
     pub kind: RevisionKind,
     /// Operator or subsystem initiating the change.
@@ -125,7 +136,18 @@ impl DeploymentLedger {
         let mut max_seq: u64 = 0;
 
         for (idx, rev) in revisions.iter().enumerate() {
-            revision_index.insert(rev.revision_id.clone(), idx);
+            if rev.deployment_snapshot.is_some() {
+                apply_deployment_snapshot(&mut LedgerStateCheckpoint::default(), rev)?;
+            }
+            if revision_index
+                .insert(rev.revision_id.clone(), idx)
+                .is_some()
+                || parse_revision_seq(&rev.revision_id).is_none_or(|seq| seq <= max_seq)
+            {
+                return Err(VaelwayError::Deploy(
+                    "invalid ledger revision sequence".to_owned(),
+                ));
+            }
             if let Some(seq) = parse_revision_seq(&rev.revision_id) {
                 max_seq = max_seq.max(seq);
             }
@@ -140,11 +162,11 @@ impl DeploymentLedger {
                         state_path.display()
                     ))
                 })?;
-            reconcile_trailing_revisions(&mut parsed, &revisions);
+            reconcile_trailing_revisions(&mut parsed, &revisions)?;
             parsed
         } else {
             let mut rebuilt = LedgerStateCheckpoint::default();
-            reconcile_trailing_revisions(&mut rebuilt, &revisions);
+            reconcile_trailing_revisions(&mut rebuilt, &revisions)?;
             rebuilt
         };
 
@@ -167,6 +189,8 @@ impl DeploymentLedger {
     pub fn recovered_state(&self) -> RecoveredLedgerState {
         let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
         RecoveredLedgerState {
+            deployment_snapshot: guard.checkpoint.deployment_snapshot.clone(),
+            staged_upstreams: guard.checkpoint.staged_upstreams.clone(),
             weights: guard.checkpoint.weights.clone(),
             generations: guard.checkpoint.generations.clone(),
             states: guard.checkpoint.states.clone(),
@@ -193,6 +217,7 @@ impl DeploymentLedger {
             .map(VaelwayConfig::redacted_json);
 
         let record = RevisionRecord {
+            deployment_snapshot: new_revision.deployment_snapshot,
             revision_id: revision_id.clone(),
             timestamp: OffsetDateTime::now_utc(),
             kind: new_revision.kind,
@@ -222,10 +247,15 @@ impl DeploymentLedger {
                 next_checkpoint.generations.insert(svc_name.clone(), gens);
             }
         }
+        apply_deployment_snapshot(&mut next_checkpoint, &record)?;
 
         if let Some(dir) = &self.ledger_dir {
             append_jsonl_record(&dir.join(DEPLOYMENTS_FILE_NAME), &record)?;
-            write_checkpoint_atomic(&dir.join(STATE_FILE_NAME), &next_checkpoint)?;
+            if let Err(error) =
+                write_checkpoint_atomic(&dir.join(STATE_FILE_NAME), &next_checkpoint)
+            {
+                tracing::warn!(%error, "revision committed; checkpoint failed and will be recovered by replay");
+            }
         }
 
         if let Some(cfg) = new_revision.config {
@@ -382,17 +412,18 @@ fn read_jsonl_revisions(path: &Path) -> Result<Vec<RevisionRecord>, VaelwayError
         return Ok(Vec::new());
     }
 
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    let bytes = fs::read(path)?;
     let mut revisions = Vec::new();
-
-    for (line_idx, line_res) in reader.lines().enumerate() {
-        let line = line_res?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    let mut offset = 0;
+    for (line_idx, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+        if !line.ends_with(b"\n") {
+            tracing::warn!(path = %path.display(), "recovering torn trailing deployment ledger line");
+            let file = OpenOptions::new().write(true).open(path)?;
+            file.set_len(offset)?;
+            file.sync_all()?;
+            break;
         }
-        let rec: RevisionRecord = serde_json::from_str(trimmed).map_err(|err| {
+        let rec: RevisionRecord = serde_json::from_slice(line).map_err(|err| {
             VaelwayError::Deploy(format!(
                 "corrupt ledger entry at {}:{}: {err}",
                 path.display(),
@@ -400,6 +431,7 @@ fn read_jsonl_revisions(path: &Path) -> Result<Vec<RevisionRecord>, VaelwayError
             ))
         })?;
         revisions.push(rec);
+        offset += line.len() as u64;
     }
 
     Ok(revisions)
@@ -408,7 +440,7 @@ fn read_jsonl_revisions(path: &Path) -> Result<Vec<RevisionRecord>, VaelwayError
 fn reconcile_trailing_revisions(
     checkpoint: &mut LedgerStateCheckpoint,
     revisions: &[RevisionRecord],
-) {
+) -> Result<(), VaelwayError> {
     let start_idx = match &checkpoint.latest_revision_id {
         Some(latest_id) => revisions
             .iter()
@@ -422,11 +454,15 @@ fn reconcile_trailing_revisions(
             checkpoint.next_seq = checkpoint.next_seq.max(seq.saturating_add(1));
         }
         checkpoint.latest_revision_id = Some(rev.revision_id.clone());
+        apply_deployment_snapshot(checkpoint, rev)?;
 
         if let Some(svc) = &rev.service {
             checkpoint
                 .last_service_revisions
                 .insert(svc.clone(), rev.revision_id.clone());
+            if rev.deployment_snapshot.is_some() {
+                continue;
+            }
             if let Some(new_w) = &rev.new_weights {
                 checkpoint.weights.insert(svc.clone(), new_w.clone());
             }
@@ -443,6 +479,45 @@ fn reconcile_trailing_revisions(
             checkpoint.states.insert(svc.clone(), inferred_state);
         }
     }
+    Ok(())
+}
+
+fn apply_deployment_snapshot(
+    checkpoint: &mut LedgerStateCheckpoint,
+    record: &RevisionRecord,
+) -> Result<(), VaelwayError> {
+    #[derive(Deserialize)]
+    struct Service {
+        weights: BTreeMap<String, u8>,
+        generations: BTreeMap<String, u64>,
+        state: DeploymentState,
+        staged_upstreams: BTreeMap<String, Vec<UpstreamConfig>>,
+    }
+    #[derive(Deserialize)]
+    struct Snapshot {
+        services: BTreeMap<String, Service>,
+    }
+    let Some(snapshot) = &record.deployment_snapshot else {
+        return Ok(());
+    };
+    let parsed: Snapshot = serde_json::from_value(snapshot.clone())
+        .map_err(|err| VaelwayError::Deploy(format!("invalid deployment snapshot: {err}")))?;
+    checkpoint.weights.clear();
+    checkpoint.generations.clear();
+    checkpoint.states.clear();
+    checkpoint.staged_upstreams.clear();
+    for (name, entry) in parsed.services {
+        checkpoint.weights.insert(name.clone(), entry.weights);
+        checkpoint
+            .generations
+            .insert(name.clone(), entry.generations);
+        checkpoint.states.insert(name.clone(), entry.state);
+        checkpoint
+            .staged_upstreams
+            .insert(name, entry.staged_upstreams);
+    }
+    checkpoint.deployment_snapshot = Some(snapshot.clone());
+    Ok(())
 }
 
 fn append_jsonl_record(path: &Path, record: &RevisionRecord) -> Result<(), VaelwayError> {
@@ -451,10 +526,21 @@ fn append_jsonl_record(path: &Path, record: &RevisionRecord) -> Result<(), Vaelw
     })?;
     line.push(b'\n');
 
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(&line)?;
-    file.flush()?;
-    file.sync_data()?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    let previous_len = file.metadata()?.len();
+    // Persist a newly created directory entry before appending. After the synced
+    // record there must be no fallible work that reports a committed event as rejected.
+    File::open(path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()?;
+    if let Err(error) = file.write_all(&line).and_then(|()| file.sync_all()) {
+        file.set_len(previous_len)?;
+        file.sync_all()?;
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -476,6 +562,7 @@ fn write_checkpoint_atomic(
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
+            .mode(0o600)
             .open(&tmp_path)?;
         file.write_all(&payload)?;
         file.flush()?;
@@ -492,6 +579,7 @@ fn write_checkpoint_atomic(
         let _ = fs::remove_file(&tmp_path);
         return Err(VaelwayError::Io(err));
     }
+    File::open(parent)?.sync_all()?;
 
     Ok(())
 }

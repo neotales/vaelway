@@ -112,7 +112,7 @@ fn ucl_diamond_include_succeeds_and_excess_depth_fails() {
 
     let err = parse_ucl_file(&dir.path().join("chain_0.ucl")).unwrap_err();
     assert!(matches!(
-        err,
+        err.cause(),
         UclError::IncludeDepth {
             max_depth: MAX_INCLUDE_DEPTH,
             ..

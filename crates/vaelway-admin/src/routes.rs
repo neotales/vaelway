@@ -191,8 +191,9 @@ async fn validate_and_apply(
     state: &AdminState,
     meta: &RequestMeta,
     reason: &str,
-    config: VaelwayConfig,
+    mut config: VaelwayConfig,
 ) -> Result<Value, ApiError> {
+    config.preserve_redacted_secrets_from(&state.runtime.current_config().await);
     if let Err(issues) = config.validate() {
         return Err(VaelwayError::Validation(issues).into());
     }

@@ -207,6 +207,9 @@ impl LoadedConfig {
 /// Failure returned by [`ConfigLoader`].
 #[derive(Debug, Error)]
 pub enum ConfigLoadError {
+    /// Structured source filename and UCL line/column diagnostic.
+    #[error("{0}")]
+    Diagnostic(#[from] crate::ucl::UclError),
     /// Primary config file extension is not a supported format.
     #[error(
         "unsupported configuration file format (expected .ucl, .toml, .yaml, .yml, .json, or .ini)"
@@ -243,7 +246,9 @@ impl ConfigLoader {
     /// Loads, interpolates, deserializes, and validates configuration once.
     pub fn load(options: &LoadOptions) -> Result<LoadedConfig, ConfigLoadError> {
         let builder = Self::build_builder(options)?;
-        let snapshot = builder.build()?;
+        let snapshot = builder
+            .build()
+            .map_err(|err| Self::source_error(options, err))?;
         Self::process_snapshot(&snapshot, options)
     }
 
@@ -252,10 +257,29 @@ impl ConfigLoader {
         options: &LoadOptions,
     ) -> Result<(Reload, LoadedConfig), ConfigLoadError> {
         let builder = Self::build_builder(options)?;
-        let reload = builder.build_reloadable()?;
+        let reload = builder
+            .build_reloadable()
+            .map_err(|err| Self::source_error(options, err))?;
         let snapshot = reload.config();
         let loaded = Self::process_snapshot(&snapshot, options)?;
         Ok((reload, loaded))
+    }
+
+    fn source_error(options: &LoadOptions, fallback: neotales_config::Error) -> ConfigLoadError {
+        if let Some(path) = &options.main_file
+            && ConfigFormat::from_path(path) == Some(ConfigFormat::Ucl)
+            && let Err(error) = UclSource::new(path).load_detailed()
+        {
+            return ConfigLoadError::Diagnostic(error);
+        }
+        if let Some(dir) = &options.conf_dir
+            && let Err(error) = ConfDirSource::new(dir)
+                .optional(!options.conf_dir_required)
+                .load_detailed()
+        {
+            return ConfigLoadError::Diagnostic(error);
+        }
+        ConfigLoadError::Builder(fallback)
     }
 
     /// Processes an existing [`neotales_config::Config`] snapshot by interpolating `${VAR}` values,

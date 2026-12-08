@@ -8,11 +8,13 @@ pub mod snapshot;
 pub mod traits;
 pub mod types;
 
-pub use config::{VaelwayConfig, normalize_http_path};
+pub use config::{
+    VaelwayConfig, host_matches_pattern, normalize_http_path, normalize_http_path_strict,
+};
 pub use error::{VaelwayError, ValidationIssue};
 pub use schema::vaelway_config_json_schema;
 pub use snapshot::RuntimeSnapshot;
-pub use types::{ConfigByteSize, ConfigDuration, SecretString};
+pub use types::{ConfigByteSize, ConfigDuration, REDACTED_SENTINEL, SecretString};
 
 #[cfg(test)]
 mod tests {

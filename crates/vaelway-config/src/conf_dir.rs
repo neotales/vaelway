@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use neotales_config::{IniFile, JsonFile, Source, SourceError, TomlFile, Value, YamlFile};
 
-use crate::ucl::{UclSource, deep_merge_maps, is_true_not_found};
+use crate::ucl::{UclError, UclSource, deep_merge_maps, is_true_not_found};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FragmentKind {
@@ -46,6 +47,7 @@ pub struct ConfDirSource {
     dir: PathBuf,
     optional: bool,
     reload_on_change: bool,
+    ucl_sources: Arc<Mutex<BTreeMap<PathBuf, UclSource>>>,
 }
 
 #[allow(
@@ -68,6 +70,7 @@ impl ConfDirSource {
             dir: dir.into(),
             optional: false,
             reload_on_change: true,
+            ucl_sources: Arc::default(),
         }
     }
 
@@ -88,6 +91,48 @@ impl ConfDirSource {
     /// Returns the configured directory path.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    fn ucl_source(&self, path: &Path) -> UclSource {
+        self.ucl_sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(path.to_path_buf())
+            .or_insert_with(|| UclSource::new(path))
+            .clone()
+    }
+
+    /// Loads fragments without discarding their filenames or UCL locations.
+    pub fn load_detailed(&self) -> Result<Value, UclError> {
+        let files = self.discover_files().map_err(|err| UclError::File {
+            path: self.dir.clone(),
+            error: Box::new(UclError::Io {
+                message: err.to_string(),
+            }),
+        })?;
+        let mut merged = BTreeMap::new();
+        for (path, kind) in files.unwrap_or_default() {
+            let value = if kind == FragmentKind::Ucl {
+                self.ucl_source(&path).load_detailed()?
+            } else {
+                load_fragment(&path, kind).map_err(|err| UclError::File {
+                    path: path.clone(),
+                    error: Box::new(UclError::Io {
+                        message: err.to_string(),
+                    }),
+                })?
+            };
+            let Value::Map(map) = value else {
+                return Err(UclError::File {
+                    path,
+                    error: Box::new(UclError::Io {
+                        message: "fragment must be a configuration map".to_owned(),
+                    }),
+                });
+            };
+            deep_merge_maps(&mut merged, map);
+        }
+        Ok(Value::Map(merged))
     }
 
     fn discover_files(&self) -> Result<Option<Vec<(PathBuf, FragmentKind)>>, SourceError> {
@@ -125,20 +170,7 @@ impl ConfDirSource {
 
 impl Source for ConfDirSource {
     fn load(&self) -> Result<Value, SourceError> {
-        let Some(files) = self.discover_files()? else {
-            return Ok(Value::Map(BTreeMap::new()));
-        };
-
-        let mut merged = BTreeMap::new();
-        for (path, kind) in files {
-            let value = load_fragment(&path, kind)?;
-            let Value::Map(map) = value else {
-                return Err(SourceError::invalid());
-            };
-            deep_merge_maps(&mut merged, map);
-        }
-
-        Ok(Value::Map(merged))
+        self.load_detailed().map_err(|err| err.to_source_error())
     }
 
     fn watch_paths(&self) -> Vec<PathBuf> {
@@ -147,10 +179,20 @@ impl Source for ConfDirSource {
         }
         let mut paths = vec![self.dir.clone()];
         if let Ok(Some(files)) = self.discover_files() {
-            for (path, _) in files {
-                paths.push(path);
+            for (path, kind) in files {
+                if kind == FragmentKind::Ucl {
+                    paths.extend(self.ucl_source(&path).watch_paths());
+                }
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
             }
         }
+        paths.sort();
+        paths.dedup();
+        // The directory remains first for callers using it as the primary watch root.
+        paths.retain(|p| p != &self.dir);
+        paths.insert(0, self.dir.clone());
         paths
     }
 }

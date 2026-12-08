@@ -296,6 +296,7 @@ impl RuntimeHandle {
         self.check_running()?;
         let current = self.engine.snapshot.load_full();
         let mut cfg = candidate.merge()?;
+        cfg.preserve_redacted_secrets_from(&current.config);
         overlay_deployments(&mut cfg, &self.deployments);
         require_same_startup_settings(&current.config, &cfg)?;
         let mut snapshot = RuntimeSnapshot::compile(

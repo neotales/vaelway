@@ -3,7 +3,9 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -40,6 +42,7 @@ pub struct AuditQueryResponse {
 pub struct JsonlFileAuditSink {
     path: PathBuf,
     writer: Mutex<File>,
+    expected_len: AtomicU64,
     ring: RwLock<VecDeque<AuditRecord>>,
     max_records: usize,
 }
@@ -83,11 +86,22 @@ impl JsonlFileAuditSink {
             }
         }
 
-        let writer = OpenOptions::new().create(true).append(true).open(&path)?;
+        let newly_created = !path.exists() && !path.with_extension("head").exists();
+        let writer = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)?;
+        writer.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        if newly_created {
+            write_head(&path.with_extension("head"), GENESIS_CHAIN_HASH)?;
+        }
+        let expected_len = AtomicU64::new(writer.metadata()?.len());
 
         Ok(Self {
             path,
             writer: Mutex::new(writer),
+            expected_len,
             ring: RwLock::new(ring),
             max_records,
         })
@@ -127,8 +141,12 @@ impl JsonlFileAuditSink {
     /// Returns `Ok(false)` if any line is malformed JSON or if any hash-chain link fails
     /// verification.
     pub fn verify_chain(&self) -> Result<bool, ObservabilityError> {
+        let _writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.path.exists() {
-            return Ok(true);
+            return Ok(false);
         }
         let file = File::open(&self.path)?;
         let reader = BufReader::new(file);
@@ -144,7 +162,15 @@ impl JsonlFileAuditSink {
             };
             records.push(record);
         }
-        Ok(verify_hash_chain(&records, GENESIS_CHAIN_HASH))
+        let Ok(head) = std::fs::read_to_string(self.path.with_extension("head")) else {
+            return Ok(false);
+        };
+        let final_hash = records
+            .last()
+            .and_then(|record| record.metadata.get(META_CHAIN_HASH))
+            .and_then(Value::as_str)
+            .unwrap_or(GENESIS_CHAIN_HASH);
+        Ok(verify_hash_chain(&records, GENESIS_CHAIN_HASH) && head == final_hash)
     }
 
     fn append_records(&self, records: &[AuditRecord]) -> Result<(), AuditError> {
@@ -159,16 +185,43 @@ impl JsonlFileAuditSink {
             encoded.push('\n');
         }
 
+        let mut file = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expected = self.expected_len.load(Ordering::Relaxed);
+        if file
+            .metadata()
+            .map_err(|err| AuditError::sink("jsonl-file", err.to_string()))?
+            .len()
+            != expected
+            || std::fs::metadata(&self.path)
+                .map_err(|err| AuditError::sink("jsonl-file", err.to_string()))?
+                .len()
+                != expected
         {
-            let mut file = self
-                .writer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            file.write_all(encoded.as_bytes())
-                .map_err(|err| AuditError::sink("jsonl-file", err.to_string()))?;
-            file.flush()
+            return Err(AuditError::sink(
+                "jsonl-file",
+                "audit length changed outside append; refusing to overwrite anchor",
+            ));
+        }
+        file.write_all(encoded.as_bytes())
+            .map_err(|err| AuditError::sink("jsonl-file", err.to_string()))?;
+        file.flush()
+            .map_err(|err| AuditError::sink("jsonl-file", err.to_string()))?;
+        file.sync_all()
+            .map_err(|err| AuditError::sink("jsonl-file", err.to_string()))?;
+        if let Some(record) = records.last() {
+            let hash = record
+                .metadata
+                .get(META_CHAIN_HASH)
+                .and_then(Value::as_str)
+                .ok_or_else(|| AuditError::sink("jsonl-file", "missing chain hash"))?;
+            write_head(&self.path.with_extension("head"), hash)
                 .map_err(|err| AuditError::sink("jsonl-file", err.to_string()))?;
         }
+        self.expected_len
+            .store(expected + encoded.len() as u64, Ordering::Relaxed);
 
         let mut ring = self
             .ring
@@ -196,13 +249,37 @@ impl AuditSink for JsonlFileAuditSink {
             kind: SinkKind::Worm,
             supports_batch: true,
             supports_query: true,
-            immutable_worm: true,
+            immutable_worm: false,
         }
     }
 
     async fn write(&self, record: &AuditRecord) -> Result<(), AuditError> {
         self.append_records(std::slice::from_ref(record))
     }
+}
+
+fn write_head(path: &Path, hash: &str) -> std::io::Result<()> {
+    let temporary = path.with_extension(format!("head.tmp-{}", Uuid::new_v4()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(hash.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)?;
+        File::open(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(".")),
+        )?
+        .sync_all()
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 #[async_trait]
@@ -263,6 +340,7 @@ enum AuditBackend {
 pub struct VaelwayAuditLog {
     pipeline: AuditPipeline,
     backend: AuditBackend,
+    mutation: tokio::sync::Mutex<()>,
 }
 
 impl VaelwayAuditLog {
@@ -284,6 +362,13 @@ impl VaelwayAuditLog {
         let (backend, sink): (AuditBackend, Arc<dyn AuditSink>) = if let Some(path) = audit_log_path
         {
             let jsonl = Arc::new(JsonlFileAuditSink::open(path)?);
+            if !jsonl.verify_chain()? {
+                return Err(AuditError::sink(
+                    "jsonl-file",
+                    "audit chain or head anchor does not verify; refusing to extend",
+                )
+                .into());
+            }
             let as_sink: Arc<dyn AuditSink> = jsonl.clone();
             (AuditBackend::Jsonl(jsonl), as_sink)
         } else {
@@ -307,7 +392,11 @@ impl VaelwayAuditLog {
             .with_privacy(PrivacyPolicy::default())
             .build();
 
-        Ok(Self { pipeline, backend })
+        Ok(Self {
+            pipeline,
+            backend,
+            mutation: tokio::sync::Mutex::new(()),
+        })
     }
 
     /// Records an audited control-plane or deployment mutation and returns its `UUIDv7` ID.
@@ -320,6 +409,7 @@ impl VaelwayAuditLog {
         outcome: AuditOutcome,
         metadata: Value,
     ) -> Result<Uuid, ObservabilityError> {
+        let _mutation = self.mutation.lock().await;
         let mut record = AuditRecord::new(action).with_outcome(outcome);
         if let Some(actor_str) = actor {
             record = record.with_user_id(actor_str);

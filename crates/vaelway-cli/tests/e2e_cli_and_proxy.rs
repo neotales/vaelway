@@ -48,6 +48,18 @@ fn parsed(output: &Output, code: i32) -> Value {
     serde_json::from_slice(&output.stdout).expect("stdout is exactly one JSON document")
 }
 
+fn committed_cert_path(certs: &Path) -> std::path::PathBuf {
+    let pointer = fs::read_dir(certs)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.path().extension().is_some_and(|ext| ext == "current"))
+        .expect("committed certificate pointer");
+    certs
+        .join("bundles")
+        .join(fs::read_to_string(pointer.path()).unwrap())
+        .join("cert.pem")
+}
+
 #[test]
 fn offline_init_validate_all_formats_schemas_and_local_certificate() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -71,11 +83,7 @@ fn offline_init_validate_all_formats_schemas_and_local_certificate() {
             if dev_ca {
                 assert_eq!(report["config"]["tls"]["dev_ca"]["enabled"], true);
                 assert_eq!(report["config"]["state_dir"], "local-state");
-                assert!(
-                    dir.path()
-                        .join("local-state/certs/localhost.crt.pem")
-                        .exists()
-                );
+                assert!(committed_cert_path(&dir.path().join("local-state/certs")).exists());
             }
         }
         let before = fs::read(dir.path().join(&path)).unwrap();
@@ -113,8 +121,8 @@ fn offline_init_validate_all_formats_schemas_and_local_certificate() {
         ),
         0,
     );
-    let cert_path = dir.path().join("self/certs/localhost.crt.pem");
-    let pem = fs::read_to_string(cert_path).unwrap();
+    let cert_path = committed_cert_path(&dir.path().join("self/certs"));
+    let pem = fs::read_to_string(&cert_path).unwrap();
     let (_, cert) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
     assert!(
         cert.parse_x509()
@@ -127,7 +135,7 @@ fn offline_init_validate_all_formats_schemas_and_local_certificate() {
     {
         use std::os::unix::fs::PermissionsExt as _;
         assert_eq!(
-            fs::metadata(dir.path().join("self/certs/localhost.key.pem"))
+            fs::metadata(cert_path.with_file_name("key.pem"))
                 .unwrap()
                 .permissions()
                 .mode()
