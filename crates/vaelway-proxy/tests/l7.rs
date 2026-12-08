@@ -1,0 +1,848 @@
+mod common;
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use bytes::Bytes;
+use ed25519_dalek::{Signer as _, SigningKey};
+use http::{Request, Response, StatusCode};
+use http_body::Frame;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use vaelway_core::config::{
+    CircuitBreakerConfig, IpFilterConfig, JwtAuthConfig, PathRewriteConfig, RateLimitConfig,
+    RetryConfig, SlotConfig, SlotPinningConfig, UpstreamConfig, UpstreamProtocol,
+};
+use vaelway_core::traits::ProxyStatusProvider;
+
+#[tokio::test]
+async fn http1_normalization_rewrite_forwarding_and_snapshot_swap() {
+    let (address, backend) = common::backend().await;
+    let mut config = common::config(address);
+    let route = config.routes.get_mut("app").unwrap();
+    route.paths = vec!["/api/{*rest}".into()];
+    route.rewrite = Some(PathRewriteConfig {
+        strip_prefix: Some("/api".into()),
+        add_prefix: Some("/v1".into()),
+        replace_path: None,
+    });
+    route
+        .request_headers
+        .set
+        .insert("x-added".into(), "yes".into());
+    let proxy = common::Running::new(config.clone()).await;
+    let mut stream = TcpStream::connect(proxy.address).await.unwrap();
+    stream.write_all(b"GET /api/a/../b?q=1 HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: 10.0.0.1\r\nForwarded: for=evil\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut result = String::new();
+    stream.read_to_string(&mut result).await.unwrap();
+    assert!(result.contains("200 OK"), "{result}");
+    assert!(result.contains("/v1/b?q=1"), "{result}");
+    assert!(result.contains("\"x-forwarded-for\":\"127.0.0.1\""));
+    assert!(!result.contains("evil"));
+    assert!(result.contains("\"x-added\":\"yes\""));
+    config.routes.get_mut("app").unwrap().paths = vec!["/changed".into()];
+    proxy
+        .engine
+        .apply_snapshot(common::snapshot(config, 2))
+        .unwrap();
+    let client = reqwest::Client::new();
+    assert_eq!(
+        client
+            .get(proxy.url("/api/b"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        client
+            .get(proxy.url("/changed"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(proxy.engine.snapshot_status().await.generation, 2);
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn acme_precedes_redirect_and_routing() {
+    let (address, backend) = common::backend().await;
+    let mut config = common::config(address);
+    config
+        .listeners
+        .get_mut("test")
+        .unwrap()
+        .redirect_https_port = Some(8443);
+    config.routes.clear();
+    let proxy = common::Running::new(config).await;
+    let _guard = proxy.acme.register_http01("token", "token.key");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let response = client
+        .get(proxy.url("/.well-known/acme-challenge/token"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/octet-stream"
+    );
+    assert_eq!(response.text().await.unwrap(), "token.key");
+    let response = client
+        .get(proxy.url("/other?q=1"))
+        .header("host", "example.com:80")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 308);
+    assert_eq!(
+        response.headers()["location"],
+        "https://example.com:8443/other?q=1"
+    );
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn cidr_rate_limit_and_body_limit() {
+    let (address, backend) = common::backend().await;
+    let mut config = common::config(address);
+    config.routes.get_mut("app").unwrap().ip_filter = Some(IpFilterConfig {
+        allow: vec![],
+        deny: vec!["127.0.0.0/8".parse().unwrap()],
+    });
+    let proxy = common::Running::new(config.clone()).await;
+    let client = reqwest::Client::new();
+    assert_eq!(
+        client.get(proxy.url("/")).send().await.unwrap().status(),
+        403
+    );
+    let route = config.routes.get_mut("app").unwrap();
+    route.ip_filter = None;
+    route.rate_limit = Some(RateLimitConfig {
+        per_minute: Some(1),
+        ..RateLimitConfig::default()
+    });
+    proxy
+        .engine
+        .apply_snapshot(common::snapshot(config.clone(), 2))
+        .unwrap();
+    assert_eq!(
+        client.get(proxy.url("/")).send().await.unwrap().status(),
+        200
+    );
+    let response = client.get(proxy.url("/")).send().await.unwrap();
+    assert_eq!(response.status(), 429);
+    assert!(
+        response.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    let route = config.routes.get_mut("app").unwrap();
+    route.rate_limit = None;
+    route.max_body_bytes = Some(4.into());
+    proxy
+        .engine
+        .apply_snapshot(common::snapshot(config, 3))
+        .unwrap();
+    assert_eq!(
+        client
+            .post(proxy.url("/"))
+            .body("12345")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        413
+    );
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+fn signed_token() -> (String, String) {
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let jwks = serde_json::json!({"keys":[{"kty":"OKP","crv":"Ed25519","kid":"test","x":URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes())}]}).to_string();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","kid":"test"}"#);
+    let claims = URL_SAFE_NO_PAD.encode(serde_json::json!({"iss":"issuer","sub":"user-1","aud":"api","exp":now+600,"iat":now,"scope":"read write"}).to_string());
+    let input = format!("{header}.{claims}");
+    let signature = URL_SAFE_NO_PAD.encode(key.sign(input.as_bytes()).to_bytes());
+    (jwks, format!("{input}.{signature}"))
+}
+
+#[tokio::test]
+async fn ed25519_jwt_scopes_and_verified_claim_headers() {
+    let (address, backend) = common::backend().await;
+    let (jwks, token) = signed_token();
+    let mut config = common::config(address);
+    config.routes.get_mut("app").unwrap().jwt_auth = Some(JwtAuthConfig {
+        jwks_json: Some(jwks),
+        issuer: Some("issuer".into()),
+        audience: Some("api".into()),
+        required_scopes: vec!["read".into()],
+        forward_claims_headers: BTreeMap::from([("sub".into(), "x-user".into())]),
+        ..JwtAuthConfig::default()
+    });
+    let proxy = common::Running::new(config.clone()).await;
+    let client = reqwest::Client::new();
+    assert_eq!(
+        client
+            .get(proxy.url("/"))
+            .bearer_auth("invalid")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let response: serde_json::Value = client
+        .get(proxy.url("/"))
+        .bearer_auth(&token)
+        .header("x-user", "spoofed")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(response["headers"]["x-user"], "user-1");
+    config
+        .routes
+        .get_mut("app")
+        .unwrap()
+        .jwt_auth
+        .as_mut()
+        .unwrap()
+        .required_scopes = vec!["admin".into()];
+    proxy
+        .engine
+        .apply_snapshot(common::snapshot(config, 2))
+        .unwrap();
+    assert_eq!(
+        client
+            .get(proxy.url("/"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn blue_green_header_cookie_and_weighted_split() {
+    let (a, backend_a) = common::backend().await;
+    let (b, backend_b) = common::backend().await;
+    let mut config = common::config(a);
+    let service = config.services.get_mut("app").unwrap();
+    service.upstreams.clear();
+    service.slots = BTreeMap::from([
+        (
+            "blue".into(),
+            SlotConfig {
+                weight: 50,
+                upstreams: vec![UpstreamConfig {
+                    address: a.to_string(),
+                    ..UpstreamConfig::default()
+                }],
+            },
+        ),
+        (
+            "green".into(),
+            SlotConfig {
+                weight: 50,
+                upstreams: vec![UpstreamConfig {
+                    address: b.to_string(),
+                    ..UpstreamConfig::default()
+                }],
+            },
+        ),
+    ]);
+    service.slot_pinning = Some(SlotPinningConfig {
+        header: Some("x-vaelway-slot".into()),
+        cookie: Some("slot".into()),
+        allow_unhealthy: false,
+    });
+    let proxy = common::Running::new(config).await;
+    let client = reqwest::Client::new();
+    let response: serde_json::Value = client
+        .get(proxy.url("/"))
+        .header("x-vaelway-slot", "green")
+        .header("cookie", "slot=blue")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(response["headers"]["x-vaelway-slot"], "green");
+    let health = proxy.engine.health.reports();
+    assert_eq!(health[0].slots.len(), 2);
+    let mut blue = 0;
+    let mut green = 0;
+    let snapshot = proxy.engine.snapshot.load();
+    for _ in 0..100 {
+        let selected = proxy
+            .engine
+            .health
+            .select_slot_and_upstream(
+                &snapshot.services["app"],
+                &http::HeaderMap::new(),
+                "127.0.0.1".parse().unwrap(),
+            )
+            .unwrap();
+        if selected.slot == "blue" {
+            blue += 1;
+        } else {
+            green += 1;
+        }
+    }
+    assert_eq!((blue, green), (50, 50));
+    let headers =
+        http::HeaderMap::from_iter([(http::header::COOKIE, "slot=green".parse().unwrap())]);
+    assert_eq!(
+        proxy
+            .engine
+            .health
+            .select_slot_and_upstream(
+                &snapshot.services["app"],
+                &headers,
+                "127.0.0.1".parse().unwrap()
+            )
+            .unwrap()
+            .slot,
+        "green"
+    );
+    proxy.shutdown().await;
+    backend_a.abort();
+    backend_b.abort();
+}
+
+#[tokio::test]
+async fn idempotent_retry_and_circuit_breaker_trip() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+    let address = listener.local_addr().unwrap();
+    let backend = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(move || {
+            let count = counter.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if count == 0 {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::OK
+                }
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut config = common::config(address);
+    config.routes.get_mut("app").unwrap().retry = Some(RetryConfig {
+        base_delay: Duration::from_millis(1).into(),
+        ..RetryConfig::default()
+    });
+    let proxy = common::Running::new(config.clone()).await;
+    assert_eq!(reqwest::get(proxy.url("/")).await.unwrap().status(), 200);
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    config.routes.get_mut("app").unwrap().retry = None;
+    config.services.get_mut("app").unwrap().circuit_breaker = Some(CircuitBreakerConfig {
+        failure_threshold: 1,
+        break_duration: Duration::from_secs(60).into(),
+    });
+    // A policy change must rebuild the breaker state.
+    config.services.get_mut("app").unwrap().upstreams[0].address = "127.0.0.1:1".into();
+    proxy
+        .engine
+        .apply_snapshot(common::snapshot(config, 2))
+        .unwrap();
+    assert_eq!(reqwest::get(proxy.url("/")).await.unwrap().status(), 502);
+    assert_eq!(
+        proxy.engine.health.reports()[0].slots[0].upstreams[0].circuit_state,
+        "open"
+    );
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn h2c_grpc_preserves_headers_and_trailers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let backend = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let service = service_fn(|request: Request<hyper::body::Incoming>| async move {
+            assert_eq!(request.version(), http::Version::HTTP_2);
+            assert_eq!(request.headers()["content-type"], "application/grpc");
+            let collected = request.into_body().collect().await.unwrap();
+            assert_eq!(collected.to_bytes(), "ping");
+            let trailers = http::HeaderMap::from_iter([(
+                "grpc-status".parse::<http::HeaderName>().unwrap(),
+                "0".parse().unwrap(),
+            )]);
+            let body = StreamBody::new(futures_util::stream::iter([
+                Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"pong"))),
+                Ok(Frame::trailers(trailers)),
+            ]));
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .header("content-type", "application/grpc")
+                    .body(body)
+                    .unwrap(),
+            )
+        });
+        hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(stream), service)
+            .await
+            .unwrap();
+    });
+    let mut config = common::config(address);
+    config.services.get_mut("app").unwrap().protocol = UpstreamProtocol::Grpc;
+    let proxy = common::Running::new(config).await;
+    let stream = TcpStream::connect(proxy.address).await.unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+    let driver = tokio::spawn(connection);
+    let request = Request::builder()
+        .uri(proxy.url("/echo"))
+        .header("content-type", "application/grpc")
+        .body(Full::new(Bytes::from_static(b"ping")))
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.headers()["content-type"], "application/grpc");
+    let collected = response.into_body().collect().await.unwrap();
+    assert_eq!(collected.trailers().unwrap()["grpc-status"], "0");
+    assert_eq!(collected.to_bytes(), "pong");
+    drop(sender);
+    driver.abort();
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn websocket_upgrade_bidirectional_echo() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let backend = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let service = service_fn(|mut request: Request<hyper::body::Incoming>| async move {
+            let upgrade = hyper::upgrade::on(&mut request);
+            tokio::spawn(async move {
+                let mut stream = TokioIo::new(upgrade.await.unwrap());
+                let mut bytes = [0; 4];
+                stream.read_exact(&mut bytes).await.unwrap();
+                stream.write_all(&bytes).await.unwrap();
+            });
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(101)
+                    .header("connection", "upgrade")
+                    .header("upgrade", "websocket")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+        });
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades()
+            .await
+            .unwrap();
+    });
+    let proxy = common::Running::new(common::config(address)).await;
+    let stream = TcpStream::connect(proxy.address).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection.with_upgrades());
+    let request = Request::builder()
+        .uri("/")
+        .header("host", "localhost")
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let mut response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), 101);
+    let mut tunnel = TokioIo::new(hyper::upgrade::on(&mut response).await.unwrap());
+    tunnel.write_all(b"ping").await.unwrap();
+    let mut echoed = [0; 4];
+    tokio::time::timeout(Duration::from_secs(2), tunnel.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&echoed, b"ping");
+    drop(tunnel);
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn graceful_shutdown_finishes_in_flight_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    let backend = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(move || {
+            let signal = signal.clone();
+            async move {
+                signal.notify_one();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                "complete"
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let proxy = common::Running::new(common::config(address)).await;
+    let url = proxy.url("/");
+    let request =
+        tokio::spawn(async move { reqwest::get(url).await.unwrap().text().await.unwrap() });
+    started.notified().await;
+    proxy.stop.send(true).unwrap();
+    assert_eq!(request.await.unwrap(), "complete");
+    proxy.engine.wait_for_shutdown().await;
+    assert!(!proxy.engine.snapshot_status().await.listeners[0].listening);
+    assert_eq!(
+        proxy.engine.snapshot_status().await.listeners[0].active_connections,
+        0
+    );
+    backend.abort();
+}
+
+#[tokio::test]
+async fn https_downstream_and_upstream_http2_security_headers_and_trace_context() {
+    common::ring();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let resolver = Arc::new(vaelway_tls::DynamicCertResolver::new_ring());
+    let cert = vaelway_tls::DevCa::generate_self_signed(&["localhost".into()], 1).unwrap();
+    resolver.set_fallback_from_stored(&cert).unwrap();
+    let tls = resolver
+        .build_server_config(&vaelway_core::config::TlsConfig::default(), false)
+        .unwrap();
+    let backend = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let stream = tokio_rustls::TlsAcceptor::from(tls)
+            .accept(stream)
+            .await
+            .unwrap();
+        let service = service_fn(|request: Request<hyper::body::Incoming>| async move {
+            assert_eq!(request.version(), http::Version::HTTP_2);
+            let trace = request.headers()["traceparent"].to_str().unwrap();
+            assert!(trace.starts_with("00-0123456789abcdef0123456789abcdef-"));
+            assert_eq!(request.headers()["tracestate"], "test=value");
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"secure"))))
+        });
+        hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(stream), service)
+            .await
+            .unwrap();
+    });
+    let mut config = common::config(address);
+    let listener = config.listeners.get_mut("test").unwrap();
+    listener.protocol = vaelway_core::config::ListenerProtocol::Https;
+    listener.tls = true;
+    listener.h2c = false;
+    let service = config.services.get_mut("app").unwrap();
+    service.protocol = UpstreamProtocol::Https;
+    service.tls_upstream.insecure_skip_verify = true;
+    service.tls_upstream.server_name = Some("localhost".into());
+    let route = config.routes.get_mut("app").unwrap();
+    route.security_headers = Some(vaelway_core::config::SecurityHeadersConfig::default());
+    route
+        .response_headers
+        .set
+        .insert("x-response".into(), "added".into());
+    let proxy = common::Running::new(config).await;
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let response = client
+        .get(format!("https://{}/", proxy.address))
+        .header(
+            "traceparent",
+            "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
+        )
+        .header("tracestate", "test=value")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.version(), http::Version::HTTP_2);
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(response.headers()["x-frame-options"], "DENY");
+    assert_eq!(
+        response.headers()["strict-transport-security"],
+        "max-age=31536000"
+    );
+    assert_eq!(response.headers()["x-response"], "added");
+    assert_eq!(response.text().await.unwrap(), "secure");
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[test]
+fn routing_priority_methods_headers_and_host_precedence() {
+    let mut config = common::config("127.0.0.1:1".parse().unwrap());
+    config.routes.clear();
+    for (name, hosts, paths, priority, methods) in [
+        (
+            "exact",
+            vec!["api.example.com"],
+            vec!["/static"],
+            0,
+            vec!["GET"],
+        ),
+        (
+            "dynamic",
+            vec!["api.example.com"],
+            vec!["/{name}"],
+            10,
+            vec!["POST"],
+        ),
+        ("wildcard", vec!["*.example.com"], vec!["/"], 100, vec![]),
+        ("fallback", vec!["*"], vec!["/"], 0, vec![]),
+    ] {
+        let mut route = vaelway_core::config::HttpRouteConfig::for_service("app");
+        route.hosts = hosts.into_iter().map(str::to_owned).collect();
+        route.paths = paths.into_iter().map(str::to_owned).collect();
+        route.methods = methods.into_iter().map(str::to_owned).collect();
+        route.priority = priority;
+        config.routes.insert(name.into(), route);
+    }
+    config.routes.get_mut("dynamic").unwrap().headers.insert(
+        "x-select".into(),
+        vaelway_core::config::HeaderMatch::Rule {
+            exact: None,
+            prefix: Some("yes".into()),
+            present: Some(true),
+        },
+    );
+    let router = vaelway_proxy::CompiledRouter::new(common::snapshot(config, 1)).unwrap();
+    let mut headers = http::HeaderMap::new();
+    assert_eq!(
+        router
+            .route("API.EXAMPLE.COM", "/static", &http::Method::GET, &headers)
+            .unwrap()
+            .name,
+        "exact"
+    );
+    assert!(
+        router
+            .route("api.example.com", "/static", &http::Method::POST, &headers)
+            .is_none()
+    );
+    headers.insert("x-select", "yes-please".parse().unwrap());
+    assert_eq!(
+        router
+            .route("api.example.com", "/static", &http::Method::POST, &headers)
+            .unwrap()
+            .name,
+        "dynamic"
+    );
+    assert_eq!(
+        router
+            .route("other.example.com", "/", &http::Method::GET, &headers)
+            .unwrap()
+            .name,
+        "wildcard"
+    );
+    assert_eq!(
+        router
+            .route("elsewhere.test", "/", &http::Method::GET, &headers)
+            .unwrap()
+            .name,
+        "fallback"
+    );
+}
+
+#[test]
+fn trusted_proxy_walk_ignores_spoofed_leftmost_client() {
+    let mut headers = http::HeaderMap::from_iter([
+        (
+            "x-forwarded-for".parse::<http::HeaderName>().unwrap(),
+            "1.2.3.4, 192.0.2.4, 10.0.0.2".parse().unwrap(),
+        ),
+        ("forwarded".parse().unwrap(), "for=trusted".parse().unwrap()),
+    ]);
+    let peer = "10.0.0.1".parse().unwrap();
+    let client = vaelway_proxy::l7::forwarded_headers(
+        &mut headers,
+        peer,
+        &["10.0.0.0/8".parse().unwrap()],
+        false,
+        "example.com",
+    );
+    assert_eq!(client, "192.0.2.4".parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(
+        headers["x-forwarded-for"],
+        "1.2.3.4, 192.0.2.4, 10.0.0.2, 10.0.0.1"
+    );
+    assert!(headers.contains_key("forwarded"));
+    let client = vaelway_proxy::l7::forwarded_headers(
+        &mut headers,
+        "203.0.113.2".parse().unwrap(),
+        &[],
+        true,
+        "example.com",
+    );
+    assert_eq!(client, "203.0.113.2".parse::<std::net::IpAddr>().unwrap());
+    assert!(!headers.contains_key("forwarded"));
+    assert_eq!(headers["x-forwarded-proto"], "https");
+}
+
+#[tokio::test]
+async fn retry_body_above_buffer_cap_streams_once_instead_of_rejecting() {
+    let (address, backend) = common::backend().await;
+    let mut config = common::config(address);
+    config.routes.get_mut("app").unwrap().retry = Some(RetryConfig {
+        max_buffered_body_bytes: 4.into(),
+        ..RetryConfig::default()
+    });
+    let proxy = common::Running::new(config).await;
+    let response: serde_json::Value = reqwest::Client::new()
+        .put(proxy.url("/"))
+        .body("larger-than-cap")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(response["body"], "larger-than-cap");
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn bulkhead_bounds_queue_and_releases_after_response_completion() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let signal = started.clone();
+    let backend_gate = gate.clone();
+    let backend = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(move || {
+            let signal = signal.clone();
+            let gate = backend_gate.clone();
+            async move {
+                signal.notify_one();
+                gate.acquire().await.unwrap().forget();
+                "complete"
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut config = common::config(address);
+    config.services.get_mut("app").unwrap().bulkhead = Some(vaelway_core::config::BulkheadConfig {
+        max_in_flight: 1,
+        max_queue: 1,
+    });
+    let proxy = common::Running::new(config).await;
+    let url = proxy.url("/");
+    let first_url = url.clone();
+    let first =
+        tokio::spawn(async move { reqwest::get(first_url).await.unwrap().text().await.unwrap() });
+    started.notified().await;
+    let second_url = url.clone();
+    let second = tokio::spawn(async move {
+        reqwest::get(second_url)
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(reqwest::get(url).await.unwrap().status(), 503);
+    assert!(!second.is_finished());
+    gate.add_permits(2);
+    assert_eq!(first.await.unwrap(), "complete");
+    assert_eq!(second.await.unwrap(), "complete");
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn upgraded_tunnel_is_counted_and_cancelled_at_drain_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let backend = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let service = service_fn(|mut request: Request<hyper::body::Incoming>| async move {
+            let upgrade = hyper::upgrade::on(&mut request);
+            tokio::spawn(async move {
+                let mut stream = TokioIo::new(upgrade.await.unwrap());
+                let mut byte = [0];
+                let _ = stream.read(&mut byte).await;
+            });
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(101)
+                    .header("connection", "upgrade")
+                    .header("upgrade", "websocket")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+        });
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades()
+            .await
+            .unwrap();
+    });
+    let mut config = common::config(address);
+    config.listeners.get_mut("test").unwrap().drain_timeout = Duration::from_millis(50).into();
+    let proxy = common::Running::new(config).await;
+    let stream = TcpStream::connect(proxy.address).await.unwrap();
+    let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(driver.with_upgrades());
+    let request = Request::builder()
+        .uri("/")
+        .header("host", "localhost")
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let mut response = sender.send_request(request).await.unwrap();
+    let mut tunnel = TokioIo::new(hyper::upgrade::on(&mut response).await.unwrap());
+    assert_eq!(
+        proxy.engine.snapshot_status().await.listeners[0].active_connections,
+        1
+    );
+    proxy.shutdown().await;
+    let mut byte = [0];
+    assert_eq!(tunnel.read(&mut byte).await.unwrap(), 0);
+    assert_eq!(
+        proxy.engine.snapshot_status().await.listeners[0].active_connections,
+        0
+    );
+    backend.abort();
+}

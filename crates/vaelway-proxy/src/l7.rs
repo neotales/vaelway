@@ -1,0 +1,1220 @@
+//! Snapshot-bound host/path routing and streaming HTTP forwarding.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime};
+
+use bytes::Bytes;
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
+};
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use neotales_resilience::{GcraRateLimiter, InMemoryRateLimitStore, Permit, RateLimit};
+use neotales_resilience_http::{may_retry_method, retry_after, retry_status};
+use neotales_retry::{Delay, RetryPolicy};
+use time::OffsetDateTime;
+use vaelway_core::config::{
+    HeaderMatch, HeaderMutationConfig, HealthCheckConfig, JwtAuthConfig, RateLimitKeyBy,
+    UpstreamProtocol, normalize_http_path,
+};
+use vaelway_core::error::VaelwayError;
+use vaelway_core::snapshot::{
+    CompiledHostBucket, CompiledListener, CompiledRoute, CompiledService, RuntimeSnapshot,
+};
+use vaelway_observability::{AccessLogEntry, SpanKind, SpanRecord, SpanStatusCode, TraceContext};
+use vaelx_auth_verify::TokenVerifier;
+
+use crate::engine::ProxyEngine;
+use crate::health::SelectedUpstream;
+use crate::l4::{connect, io_error};
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
+
+fn full(bytes: impl Into<Bytes>) -> ProxyBody {
+    Full::new(bytes.into())
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+fn response(status: StatusCode, text: &'static str) -> Response<ProxyBody> {
+    let mut response = Response::new(full(text));
+    *response.status_mut() = status;
+    response
+}
+
+#[derive(Clone, Debug)]
+struct Recorded;
+fn recorded(mut response: Response<ProxyBody>) -> Response<ProxyBody> {
+    response.extensions_mut().insert(Recorded);
+    response
+}
+fn header(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+fn insert(headers: &mut HeaderMap, name: &str, value: &str) {
+    if let (Ok(name), Ok(value)) = (HeaderName::try_from(name), HeaderValue::try_from(value)) {
+        headers.insert(name, value);
+    }
+}
+
+#[derive(Debug)]
+struct Bucket {
+    paths: matchit::Router<Vec<usize>>,
+    alternatives: Vec<(matchit::Router<()>, Vec<usize>)>,
+    routes: Vec<CompiledRoute>,
+}
+impl Bucket {
+    fn compile(bucket: &CompiledHostBucket) -> Result<Self, VaelwayError> {
+        let mut paths = matchit::Router::<Vec<usize>>::new();
+        let mut alternatives = Vec::new();
+        let mut patterns: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (index, route) in bucket.routes.iter().enumerate() {
+            for pattern in &route.paths {
+                patterns.entry(pattern).or_default().push(index);
+            }
+        }
+        for (pattern, indices) in patterns {
+            let mut matcher = matchit::Router::new();
+            matcher
+                .insert(pattern, ())
+                .map_err(|e| VaelwayError::Proxy(format!("path {pattern}: {e}")))?;
+            alternatives.push((matcher, indices.clone()));
+            paths
+                .insert(pattern, indices)
+                .map_err(|e| VaelwayError::Proxy(format!("path {pattern}: {e}")))?;
+        }
+        Ok(Self {
+            paths,
+            alternatives,
+            routes: bucket.routes.clone(),
+        })
+    }
+    fn find(&self, path: &str, method: &Method, headers: &HeaderMap) -> Option<&CompiledRoute> {
+        let matched = self.paths.at(path).ok()?;
+        let mut indices = matched.value.clone();
+        for (matcher, candidates) in &self.alternatives {
+            if matcher.at(path).is_ok() {
+                indices.extend(candidates);
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+            .iter()
+            .map(|i| &self.routes[*i])
+            .filter(|r| {
+                (r.methods.is_empty() || r.methods.contains(method))
+                    && r.headers.iter().all(|(name, rule)| {
+                        let value = headers.get(name).and_then(|v| v.to_str().ok());
+                        match rule {
+                            HeaderMatch::Exact(expected) => value == Some(expected.as_str()),
+                            HeaderMatch::Rule {
+                                exact,
+                                prefix,
+                                present,
+                            } => {
+                                present.is_none_or(|p| p == value.is_some())
+                                    && exact.as_ref().is_none_or(|v| value == Some(v.as_str()))
+                                    && prefix
+                                        .as_ref()
+                                        .is_none_or(|v| value.is_some_and(|s| s.starts_with(v)))
+                            }
+                        }
+                    })
+            })
+            .max_by_key(|r| r.priority)
+    }
+}
+
+/// Immutable routing table that retains its matching runtime snapshot.
+#[derive(Debug)]
+pub struct CompiledRouter {
+    /// Snapshot used to compile this routing table; requests never mix generations.
+    pub snapshot: Arc<RuntimeSnapshot>,
+    exact: BTreeMap<String, Bucket>,
+    wildcards: Vec<(String, Bucket)>,
+    fallback: Bucket,
+}
+impl CompiledRouter {
+    /// Builds deterministic host and `matchit` path buckets.
+    ///
+    /// # Errors
+    /// Returns an error for conflicting or invalid path patterns.
+    pub fn new(snapshot: Arc<RuntimeSnapshot>) -> Result<Self, VaelwayError> {
+        Ok(Self {
+            exact: snapshot
+                .http_hosts
+                .exact
+                .iter()
+                .map(|(host, bucket)| Ok((host.clone(), Bucket::compile(bucket)?)))
+                .collect::<Result<_, VaelwayError>>()?,
+            wildcards: snapshot
+                .http_hosts
+                .wildcards
+                .iter()
+                .map(|(host, bucket)| Ok((host.clone(), Bucket::compile(bucket)?)))
+                .collect::<Result<_, VaelwayError>>()?,
+            fallback: Bucket::compile(&snapshot.http_hosts.fallback)?,
+            snapshot,
+        })
+    }
+
+    /// Matches host precedence, normalized path, method and header predicates.
+    pub fn route(
+        &self,
+        host: &str,
+        path: &str,
+        method: &Method,
+        headers: &HeaderMap,
+    ) -> Option<&CompiledRoute> {
+        let host = host.to_ascii_lowercase();
+        let bucket = self
+            .exact
+            .get(&host)
+            .or_else(|| {
+                self.wildcards
+                    .iter()
+                    .find(|(pattern, _)| {
+                        let suffix = &pattern[1..];
+                        host.ends_with(suffix) && host.len() > suffix.len()
+                    })
+                    .map(|(_, b)| b)
+            })
+            .unwrap_or(&self.fallback);
+        bucket.find(&normalize_http_path(path), method, headers)
+    }
+}
+
+/// Strips untrusted forwarding metadata and appends the socket peer.
+pub fn forwarded_headers(
+    headers: &mut HeaderMap,
+    peer: IpAddr,
+    trusted: &[ipnet::IpNet],
+    tls: bool,
+    host: &str,
+) -> IpAddr {
+    let is_trusted = trusted.iter().any(|net| net.contains(&peer));
+    let chain = is_trusted
+        .then(|| header(headers, "x-forwarded-for"))
+        .flatten();
+    // Walk right-to-left to the first untrusted hop, not the attacker-controlled left edge.
+    let mut client = peer;
+    if let Some(chain) = &chain {
+        for hop in chain.split(',').rev() {
+            if !trusted.iter().any(|net| net.contains(&client)) {
+                break;
+            }
+            let Ok(ip) = hop.trim().parse::<IpAddr>() else {
+                break;
+            };
+            client = ip;
+        }
+    }
+    if !is_trusted {
+        for name in [
+            "x-forwarded-for",
+            "x-forwarded-proto",
+            "x-forwarded-host",
+            "forwarded",
+        ] {
+            headers.remove(name);
+        }
+    }
+    let value = chain.map_or_else(|| peer.to_string(), |chain| format!("{chain}, {peer}"));
+    insert(headers, "x-forwarded-for", &value);
+    if !is_trusted || !headers.contains_key("x-forwarded-proto") {
+        insert(
+            headers,
+            "x-forwarded-proto",
+            if tls { "https" } else { "http" },
+        );
+    }
+    if !is_trusted || !headers.contains_key("x-forwarded-host") {
+        insert(headers, "x-forwarded-host", host);
+    }
+    client
+}
+
+fn mutate(headers: &mut HeaderMap, config: &HeaderMutationConfig) {
+    for name in &config.remove {
+        headers.remove(name);
+    }
+    for (name, value) in &config.set {
+        insert(headers, name, value);
+    }
+    for (name, value) in &config.add {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::try_from(name.as_str()),
+            HeaderValue::try_from(value.as_str()),
+        ) {
+            headers.append(name, value);
+        }
+    }
+}
+
+fn hop_headers(headers: &mut HeaderMap, upgrade: bool) {
+    let connection: Vec<_> = headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    for name in connection {
+        if !upgrade || name != "upgrade" {
+            headers.remove(name);
+        }
+    }
+    for name in [
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "transfer-encoding",
+    ] {
+        headers.remove(name);
+    }
+    if !upgrade {
+        headers.remove("connection");
+        headers.remove("upgrade");
+    }
+    // HTTP/2 permits TE: trailers, and trailers must not be discarded for gRPC.
+    if header(headers, "te").is_some_and(|v| !v.eq_ignore_ascii_case("trailers")) {
+        headers.remove("te");
+    }
+}
+
+fn rewrite(route: &CompiledRoute, path: &str) -> String {
+    let mut path = normalize_http_path(path);
+    if let Some(rewrite) = &route.rewrite {
+        if let Some(prefix) = &rewrite.strip_prefix
+            && (path == *prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|s| s.starts_with('/')))
+        {
+            path.drain(..prefix.len());
+        }
+        if let Some(prefix) = &rewrite.add_prefix {
+            path = format!(
+                "{}{}",
+                prefix.trim_end_matches('/'),
+                if path.starts_with('/') {
+                    path
+                } else {
+                    format!("/{path}")
+                }
+            );
+        }
+        if let Some(replace) = &rewrite.replace_path {
+            path.clone_from(replace);
+        }
+    }
+    if path.is_empty() {
+        "/".into()
+    } else {
+        normalize_http_path(&path)
+    }
+}
+
+#[derive(Debug)]
+struct LimitedIncoming {
+    body: Limited<Incoming>,
+    exceeded: Arc<AtomicBool>,
+}
+impl Body for LimitedIncoming {
+    type Data = Bytes;
+    type Error = BoxError;
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.body).poll_frame(cx) {
+            Poll::Ready(Some(Err(error))) => {
+                if error.is::<http_body_util::LengthLimitError>() {
+                    this.exceeded.store(true, Ordering::Relaxed);
+                }
+                Poll::Ready(Some(Err(error)))
+            }
+            other => other,
+        }
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+}
+
+struct ReplayBody {
+    frames: VecDeque<Frame<Bytes>>,
+    rest: LimitedIncoming,
+}
+impl Body for ReplayBody {
+    type Data = Bytes;
+    type Error = BoxError;
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        if let Some(frame) = this.frames.pop_front() {
+            return Poll::Ready(Some(Ok(frame)));
+        }
+        Pin::new(&mut this.rest).poll_frame(cx)
+    }
+}
+
+type BufferedBody = (Bytes, Option<HeaderMap>);
+
+async fn prepare_body(
+    mut body: LimitedIncoming,
+    cap: Option<usize>,
+) -> Result<(Option<BufferedBody>, Option<ProxyBody>), ()> {
+    let Some(cap) = cap else {
+        return Ok((None, Some(body.boxed_unsync())));
+    };
+    let mut frames = VecDeque::new();
+    let mut length = 0;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| ())?;
+        length += frame.data_ref().map_or(0, Bytes::len);
+        frames.push_back(frame);
+        if length > cap {
+            // Preserve the already consumed frames and stream the remainder exactly once.
+            return Ok((None, Some(ReplayBody { frames, rest: body }.boxed_unsync())));
+        }
+    }
+    let mut bytes = bytes::BytesMut::with_capacity(length);
+    let mut trailers = None;
+    for frame in frames {
+        match frame.into_data() {
+            Ok(data) => bytes.extend_from_slice(&data),
+            Err(frame) => {
+                trailers = frame.into_trailers().ok();
+            }
+        }
+    }
+    Ok((Some((bytes.freeze(), trailers)), None))
+}
+
+pub(crate) async fn send(
+    service: &CompiledService,
+    address: &str,
+    request: Request<ProxyBody>,
+) -> Result<Response<Incoming>, BoxError> {
+    if service.protocol == UpstreamProtocol::Https {
+        let mut tls = (*vaelway_tls::build_upstream_tls_config(&service.tls_upstream)?).clone();
+        tls.alpn_protocols.clear();
+        let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+        http.enforce_http(false);
+        http.set_connect_timeout(Some(service.connect_timeout));
+        let mut builder = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_only();
+        if let Some(name) = &service.tls_upstream.server_name {
+            builder =
+                builder.with_server_name_resolver(hyper_rustls::FixedServerNameResolver::new(
+                    rustls_pki_types::ServerName::try_from(name.clone())?,
+                ));
+        }
+        let connector = builder.enable_http1().enable_http2().wrap_connector(http);
+        let client = hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+            .pool_max_idle_per_host(0)
+            .build::<_, ProxyBody>(connector);
+        return Ok(client.request(request).await?);
+    }
+    let stream = connect(address, service.connect_timeout).await?;
+    let tls = service.protocol == UpstreamProtocol::Https || service.tls_upstream.enabled;
+    let io: crate::l4::BoxIo = if tls {
+        crate::l4::upstream_tls(
+            stream,
+            &service.tls_upstream,
+            address,
+            matches!(
+                service.protocol,
+                UpstreamProtocol::H2c | UpstreamProtocol::Grpc
+            ),
+        )
+        .await?
+    } else {
+        Box::new(stream)
+    };
+    let io = TokioIo::new(io);
+    if matches!(
+        service.protocol,
+        UpstreamProtocol::H2c | UpstreamProtocol::Grpc
+    ) {
+        let (mut sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), io).await?;
+        tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                tracing::debug!(%error, "upstream HTTP/2 connection closed");
+            }
+        });
+        Ok(sender.send_request(request).await?)
+    } else {
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await?;
+        tokio::spawn(async move {
+            if let Err(error) = connection.with_upgrades().await {
+                tracing::debug!(%error, "upstream HTTP/1 connection closed");
+            }
+        });
+        Ok(sender.send_request(request).await?)
+    }
+}
+
+pub(crate) async fn probe(
+    service: &CompiledService,
+    address: &str,
+    config: &HealthCheckConfig,
+) -> bool {
+    let uri = format!("http://{address}{}", config.path);
+    let Ok(mut request) = Request::builder().uri(uri).body(full("")) else {
+        return false;
+    };
+    insert(request.headers_mut(), "host", address);
+    send(service, address, request).await.is_ok_and(|r| {
+        if config.expected_statuses.is_empty() {
+            (200..400).contains(&r.status().as_u16())
+        } else {
+            config.expected_statuses.contains(&r.status().as_u16())
+        }
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct Middleware {
+    limiter: GcraRateLimiter<InMemoryRateLimitStore>,
+    jwks: tokio::sync::Mutex<BTreeMap<String, (Instant, TokenVerifier)>>,
+}
+impl Default for Middleware {
+    fn default() -> Self {
+        Self {
+            limiter: GcraRateLimiter::new(InMemoryRateLimitStore::new()),
+            jwks: tokio::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl Middleware {
+    async fn verifier(&self, config: &JwtAuthConfig) -> Result<TokenVerifier, ()> {
+        let mut verifier = if let Some(json) = &config.jwks_json {
+            TokenVerifier::from_jwks_json(json).map_err(|_| ())?
+        } else {
+            let url = config.jwks_url.as_ref().ok_or(())?;
+            let mut cache = self.jwks.lock().await;
+            if let Some((at, verifier)) = cache.get(url)
+                && at.elapsed() < config.jwks_refresh.0
+            {
+                verifier.clone()
+            } else {
+                let uri: Uri = url.parse().map_err(|_| ())?;
+                let authority = uri.authority().ok_or(())?.clone();
+                let tls = uri.scheme_str() == Some("https");
+                if !tls && uri.scheme_str() != Some("http") {
+                    return Err(());
+                }
+                let address = if authority.port().is_some() {
+                    authority.to_string()
+                } else {
+                    format!("{}:{}", authority.host(), if tls { 443 } else { 80 })
+                };
+                let config_service = CompiledService {
+                    name: "jwks".into(),
+                    protocol: if tls {
+                        UpstreamProtocol::Https
+                    } else {
+                        UpstreamProtocol::Http1
+                    },
+                    lb: vaelway_core::config::LbAlgorithm::RoundRobin,
+                    slots: BTreeMap::new(),
+                    slot_pinning: None,
+                    auto_rollback: None,
+                    health_check: None,
+                    passive_health: None,
+                    circuit_breaker: None,
+                    bulkhead: None,
+                    tls_upstream: vaelway_core::config::UpstreamTlsConfig::default(),
+                    connect_timeout: Duration::from_secs(5),
+                    request_timeout: Duration::from_secs(5),
+                };
+                let mut request = Request::new(full(""));
+                *request.uri_mut() = uri;
+                insert(request.headers_mut(), "host", authority.as_str());
+                let fetched = tokio::time::timeout(Duration::from_secs(5), async {
+                    let response = send(&config_service, &address, request)
+                        .await
+                        .map_err(|_| ())?;
+                    if !response.status().is_success() {
+                        return Err(());
+                    }
+                    let bytes = Limited::new(response.into_body(), 1_000_000)
+                        .collect()
+                        .await
+                        .map_err(|_| ())?
+                        .to_bytes();
+                    TokenVerifier::from_jwks_json(std::str::from_utf8(&bytes).map_err(|_| ())?)
+                        .map_err(|_| ())
+                })
+                .await
+                .map_err(|_| ())??;
+                cache.insert(url.clone(), (Instant::now(), fetched.clone()));
+                fetched
+            }
+        };
+        if let Some(issuer) = &config.issuer {
+            verifier = verifier.require_issuer(issuer);
+        }
+        if let Some(audience) = &config.audience {
+            verifier = verifier.require_audience(audience);
+        }
+        Ok(verifier
+            .clock_skew_secs(i64::try_from(config.clock_skew.0.as_secs()).unwrap_or(i64::MAX)))
+    }
+
+    async fn security(
+        &self,
+        route: &CompiledRoute,
+        headers: &mut HeaderMap,
+        ip: IpAddr,
+    ) -> Result<(), Response<ProxyBody>> {
+        if let Some(filter) = &route.ip_filter
+            && (filter.deny.iter().any(|net| net.contains(&ip))
+                || (!filter.allow.is_empty() && !filter.allow.iter().any(|net| net.contains(&ip))))
+        {
+            return Err(response(StatusCode::FORBIDDEN, "forbidden"));
+        }
+        if let Some(limit) = &route.rate_limit {
+            let partition = match &limit.key_by {
+                RateLimitKeyBy::Ip => ip.to_string(),
+                RateLimitKeyBy::RouteAndIp => format!("{}:{ip}", route.name),
+                RateLimitKeyBy::Header(name) => header(headers, name).unwrap_or_default(),
+            };
+            let mut checks = Vec::new();
+            for (count, seconds) in [
+                (limit.per_second, 1),
+                (limit.per_minute, 60),
+                (limit.per_hour, 3600),
+                (limit.per_day, 86400),
+            ] {
+                if let Some(count) = count {
+                    let spec =
+                        RateLimit::per(count, Duration::from_secs(seconds)).map_err(|_| {
+                            response(StatusCode::SERVICE_UNAVAILABLE, "invalid rate limit")
+                        })?;
+                    checks.push((format!("{}:{partition}:{seconds}", route.name), spec));
+                }
+            }
+            if let Some(count) = limit.route_limit {
+                checks.push((
+                    format!("{}:aggregate", route.name),
+                    RateLimit::per_second(count).map_err(|_| {
+                        response(StatusCode::SERVICE_UNAVAILABLE, "invalid rate limit")
+                    })?,
+                ));
+            }
+            let checks: Vec<_> = checks
+                .iter()
+                .map(|(key, limit)| (key.as_str(), *limit))
+                .collect();
+            match self.limiter.attempt_all(&checks).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    let mut res = response(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+                    let duration = error.retry_after();
+                    let seconds = duration
+                        .as_secs()
+                        .saturating_add(u64::from(duration.subsec_nanos() > 0))
+                        .max(1);
+                    insert(res.headers_mut(), "retry-after", &seconds.to_string());
+                    return Err(res);
+                }
+                Err(_) => {
+                    return Err(response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "rate limiter unavailable",
+                    ));
+                }
+            }
+        }
+        if let Some(auth) = &route.jwt_auth {
+            // Never allow a caller-provided identity header to survive verification.
+            for name in auth.forward_claims_headers.values() {
+                headers.remove(name);
+            }
+            let token = header(headers, "authorization")
+                .and_then(|v| v.strip_prefix("Bearer ").map(str::to_owned))
+                .ok_or_else(|| response(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+            let verifier = self
+                .verifier(auth)
+                .await
+                .map_err(|()| response(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+            let claims = verifier
+                .verify(&token, OffsetDateTime::now_utc())
+                .map_err(|_| response(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+            if !auth
+                .required_scopes
+                .iter()
+                .all(|scope| claims.has_scope(scope))
+            {
+                return Err(response(StatusCode::FORBIDDEN, "insufficient scope"));
+            }
+            let claims = serde_json::to_value(claims)
+                .map_err(|_| response(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+            for (claim, name) in &auth.forward_claims_headers {
+                if let Some(value) = claims.get(claim).and_then(serde_json::Value::as_str) {
+                    insert(headers, name, value);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Completion {
+    engine: Arc<ProxyEngine>,
+    selected: Option<SelectedUpstream>,
+    permit: Option<Permit>,
+    entry: AccessLogEntry,
+    started: Instant,
+    wall: SystemTime,
+    span: Option<SpanRecord>,
+    route: String,
+}
+impl Drop for Completion {
+    fn drop(&mut self) {
+        self.entry.timestamp = OffsetDateTime::now_utc();
+        self.entry.latency_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        metrics::histogram!("vaelway_http_request_duration_seconds", "route" => self.route.clone(), "service" => self.entry.service.clone().unwrap_or_default(), "method" => self.entry.method.clone()).record(self.started.elapsed().as_secs_f64());
+        metrics::counter!("vaelway_http_requests_total", "route" => self.route.clone(), "service" => self.entry.service.clone().unwrap_or_default(), "method" => self.entry.method.clone(), "status" => self.entry.status.to_string()).increment(1);
+        if let Some(span) = self.span.take() {
+            self.engine.exporter.record_span(
+                span.with_times(self.wall, SystemTime::now()).with_status(
+                    if self.entry.status >= 500 {
+                        SpanStatusCode::Error
+                    } else {
+                        SpanStatusCode::Ok
+                    },
+                    None,
+                ),
+            );
+        }
+        self.engine.access.log(&self.entry);
+        if let (Some(service), Some(selected)) = (&self.entry.service, &self.selected) {
+            if self.entry.status >= 500 {
+                self.engine.outcomes.record_5xx_or_failure(
+                    service,
+                    &selected.slot,
+                    selected.generation,
+                );
+            } else {
+                self.engine
+                    .outcomes
+                    .record_success(service, &selected.slot, selected.generation);
+            }
+        }
+        self.selected.take();
+        self.permit.take();
+    }
+}
+struct ObservedBody {
+    inner: ProxyBody,
+    completion: Option<Completion>,
+}
+impl Body for ObservedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.inner).poll_frame(cx);
+        match &poll {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(bytes) = frame.data_ref()
+                    && let Some(completion) = &mut this.completion
+                {
+                    completion.entry.bytes_sent += bytes.len() as u64;
+                }
+            }
+            Poll::Ready(Some(Err(_))) => {
+                if let Some(completion) = &mut this.completion {
+                    completion.entry.status = 502;
+                    if let Some(selected) = &completion.selected {
+                        selected.upstream.record_outcome(false);
+                    }
+                }
+                this.completion.take();
+            }
+            Poll::Ready(None) => {
+                this.completion.take();
+            }
+            Poll::Pending => {}
+        }
+        poll
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+}
+
+fn response_headers(response: &mut Response<ProxyBody>, route: &CompiledRoute, tls: bool) {
+    if let Some(security) = &route.security_headers {
+        if tls && security.hsts {
+            insert(
+                response.headers_mut(),
+                "strict-transport-security",
+                &format!(
+                    "max-age={}{}",
+                    security.hsts_max_age,
+                    if security.hsts_include_subdomains {
+                        "; includeSubDomains"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        }
+        for (name, value) in [
+            ("x-content-type-options", &security.x_content_type_options),
+            ("x-frame-options", &security.x_frame_options),
+            ("referrer-policy", &security.referrer_policy),
+            ("content-security-policy", &security.content_security_policy),
+        ] {
+            if let Some(value) = value {
+                insert(response.headers_mut(), name, value);
+            }
+        }
+    }
+    mutate(response.headers_mut(), &route.response_headers);
+}
+
+pub(crate) async fn handle(
+    engine: Arc<ProxyEngine>,
+    request: Request<Incoming>,
+    peer: SocketAddr,
+    listener: CompiledListener,
+) -> Result<Response<ProxyBody>, Infallible> {
+    let router = engine.router.load_full();
+    let started = Instant::now();
+    let wall = SystemTime::now();
+    let method = request.method().clone();
+    let host = request.uri().authority().map_or_else(
+        || header(request.headers(), "host").unwrap_or_default(),
+        ToString::to_string,
+    );
+    let path = normalize_http_path(request.uri().path());
+    let mut headers = request.headers().clone();
+    let ip = forwarded_headers(
+        &mut headers,
+        peer.ip(),
+        &router.snapshot.trusted_proxies,
+        listener.tls,
+        &host,
+    );
+    let route_host = host
+        .parse::<http::uri::Authority>()
+        .map_or_else(|_| host.clone(), |a| a.host().to_owned());
+    let route = router
+        .route(&route_host, &path, &method, request.headers())
+        .cloned();
+    let protocol = format!("{:?}", request.version());
+    let mut response = dispatch(
+        engine.clone(),
+        request,
+        peer,
+        listener.clone(),
+        router,
+        started,
+        wall,
+    )
+    .await?;
+    if response.extensions_mut().remove::<Recorded>().is_some() {
+        return Ok(response);
+    }
+    if let Some(route) = &route {
+        response_headers(&mut response, route, listener.tls);
+    }
+    let trace = TraceContext::from_headers(
+        header(&headers, "traceparent").as_deref(),
+        header(&headers, "tracestate").as_deref(),
+        None,
+    )
+    .ok();
+    let span = trace
+        .as_ref()
+        .filter(|t| engine.exporter.should_sample(&t.trace_id))
+        .map(|t| {
+            SpanRecord::from_context(
+                t,
+                format!(
+                    "{method} {}",
+                    route.as_ref().map_or("unmatched", |r| r.name.as_str())
+                ),
+                SpanKind::Server,
+            )
+        });
+    let completion = Completion {
+        engine,
+        selected: None,
+        permit: None,
+        started,
+        wall,
+        span,
+        route: route
+            .as_ref()
+            .map_or_else(|| "unmatched".into(), |r| r.name.clone()),
+        entry: AccessLogEntry {
+            timestamp: OffsetDateTime::now_utc(),
+            client_ip: ip.to_string(),
+            method: method.to_string(),
+            host,
+            path,
+            status: response.status().as_u16(),
+            bytes_sent: 0,
+            latency_ms: 0.0,
+            service: route.map(|r| r.service),
+            slot: None,
+            upstream: None,
+            trace_id: trace.map(|t| t.trace_id),
+            tls_version: None,
+            user_agent: header(&headers, "user-agent"),
+            protocol,
+        },
+    };
+    Ok(response.map(|inner| {
+        ObservedBody {
+            inner,
+            completion: Some(completion),
+        }
+        .boxed_unsync()
+    }))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered per-request pipeline kept together for security ordering review"
+)]
+async fn dispatch(
+    engine: Arc<ProxyEngine>,
+    mut request: Request<Incoming>,
+    peer: SocketAddr,
+    listener: CompiledListener,
+    router: Arc<CompiledRouter>,
+    started: Instant,
+    wall: SystemTime,
+) -> Result<Response<ProxyBody>, Infallible> {
+    let snapshot = &router.snapshot;
+    let tls = listener.tls;
+    let host = request.uri().authority().map_or_else(
+        || header(request.headers(), "host").unwrap_or_default(),
+        ToString::to_string,
+    );
+    if request.method() == Method::GET
+        && let Some(token) = request
+            .uri()
+            .path()
+            .strip_prefix("/.well-known/acme-challenge/")
+        && let Some(key) = engine.acme.get_http01_key_authorization(token)
+    {
+        let mut res = Response::new(full(key));
+        insert(
+            res.headers_mut(),
+            "content-type",
+            "application/octet-stream",
+        );
+        return Ok(res);
+    }
+    if !tls && let Some(port) = listener.redirect_https_port {
+        let authority = host.parse::<http::uri::Authority>();
+        let Ok(authority) = authority else {
+            return Ok(response(StatusCode::BAD_REQUEST, "invalid host"));
+        };
+        let target = format!(
+            "https://{}{}{}",
+            authority.host(),
+            if port == 443 {
+                String::new()
+            } else {
+                format!(":{port}")
+            },
+            request
+                .uri()
+                .path_and_query()
+                .map_or("/", http::uri::PathAndQuery::as_str)
+        );
+        let mut res = response(StatusCode::PERMANENT_REDIRECT, "");
+        insert(res.headers_mut(), "location", &target);
+        return Ok(res);
+    }
+    let ip = forwarded_headers(
+        request.headers_mut(),
+        peer.ip(),
+        &snapshot.trusted_proxies,
+        tls,
+        &host,
+    );
+    let path = normalize_http_path(request.uri().path());
+    let route_host = host
+        .parse::<http::uri::Authority>()
+        .map_or_else(|_| host.clone(), |a| a.host().to_owned());
+    let Some(route) = router.route(&route_host, &path, request.method(), request.headers()) else {
+        return Ok(response(StatusCode::NOT_FOUND, "not found"));
+    };
+    if let Err(res) = engine
+        .middleware
+        .security(route, request.headers_mut(), ip)
+        .await
+    {
+        return Ok(res);
+    }
+    let Some(service) = snapshot.services.get(&route.service) else {
+        return Ok(response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service unavailable",
+        ));
+    };
+    if header(request.headers(), "content-length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|n| n > route.max_body_bytes)
+    {
+        return Ok(response(StatusCode::PAYLOAD_TOO_LARGE, "body too large"));
+    }
+    let Ok(permit) = engine
+        .health
+        .acquire_bulkhead(&service.name, service.request_timeout)
+        .await
+    else {
+        return Ok(response(StatusCode::SERVICE_UNAVAILABLE, "service busy"));
+    };
+    let upgrade = route.websocket
+        && request.headers().contains_key("upgrade")
+        && header(request.headers(), "connection").is_some_and(|v| {
+            v.split(',')
+                .any(|s| s.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    let downstream_upgrade = upgrade.then(|| hyper::upgrade::on(&mut request));
+    let trace = TraceContext::from_headers(
+        header(request.headers(), "traceparent").as_deref(),
+        header(request.headers(), "tracestate").as_deref(),
+        Some(snapshot.config.observability.otel.service_name.clone()),
+    )
+    .ok();
+    let span = trace
+        .as_ref()
+        .filter(|t| engine.exporter.should_sample(&t.trace_id))
+        .map(|t| {
+            SpanRecord::from_context(
+                t,
+                format!("{} {}", request.method(), route.name),
+                SpanKind::Server,
+            )
+        });
+    if let Some(trace) = &trace {
+        insert(
+            request.headers_mut(),
+            "traceparent",
+            &trace.to_traceparent(),
+        );
+        if let Some(state) = &trace.trace_state {
+            insert(request.headers_mut(), "tracestate", state);
+        }
+    }
+    let mut completion = Completion {
+        engine: engine.clone(),
+        selected: None,
+        permit,
+        entry: AccessLogEntry {
+            timestamp: OffsetDateTime::now_utc(),
+            client_ip: ip.to_string(),
+            method: request.method().to_string(),
+            host,
+            path: path.clone(),
+            status: 502,
+            bytes_sent: 0,
+            latency_ms: 0.0,
+            service: Some(service.name.clone()),
+            slot: None,
+            upstream: None,
+            trace_id: trace.map(|t| t.trace_id),
+            tls_version: None,
+            user_agent: header(request.headers(), "user-agent"),
+            protocol: format!("{:?}", request.version()),
+        },
+        started,
+        wall,
+        span,
+        route: route.name.clone(),
+    };
+    let rewritten = rewrite(route, &path);
+    let rewritten = request
+        .uri()
+        .query()
+        .map_or_else(|| rewritten.clone(), |q| format!("{rewritten}?{q}"));
+    mutate(request.headers_mut(), &route.request_headers);
+    hop_headers(request.headers_mut(), upgrade);
+    let mut retry = route
+        .retry
+        .as_ref()
+        .filter(|_| !upgrade && may_retry_method(request.method(), true));
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let (parts, body) = request.into_parts();
+    let body = LimitedIncoming {
+        body: Limited::new(
+            body,
+            usize::try_from(route.max_body_bytes).unwrap_or(usize::MAX),
+        ),
+        exceeded: exceeded.clone(),
+    };
+    // Only retryable requests are buffered. All other requests and all responses stream frames.
+    let cap = retry.map(|r| {
+        usize::try_from(r.max_buffered_body_bytes.0.min(route.max_body_bytes)).unwrap_or(usize::MAX)
+    });
+    let Ok((buffered, streaming)) = prepare_body(body, cap).await else {
+        completion.entry.status = 413;
+        return Ok(recorded(response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "body too large",
+        )));
+    };
+    if buffered.is_none() {
+        retry = None;
+    }
+    let streaming = Mutex::new(streaming);
+    let attempts = retry.map_or(1, |r| r.max_attempts);
+    let policy = RetryPolicy::new(
+        attempts,
+        Delay::JitteredExponential {
+            base: retry.map_or(Duration::ZERO, |r| r.base_delay.0),
+            max: retry.map_or(Duration::ZERO, |r| r.max_delay.0),
+        },
+    )
+    .expect("validated retry count")
+    .with_budget(retry.map_or(service.request_timeout, |r| r.budget.0));
+    let selected_final = Mutex::new(None);
+    let retry_delay = Mutex::new(None);
+    let result = policy.run_async(|| {
+        let selected = engine.health.select_slot_and_upstream(service, &parts.headers, ip);
+        let body = buffered.as_ref().map_or_else(
+            || streaming.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_else(|| full("")),
+            |(bytes, trailers)| {
+                let frames = std::iter::once(Ok::<_, BoxError>(Frame::data(bytes.clone())))
+                    .chain(trailers.clone().map(|h| Ok(Frame::trailers(h))));
+                http_body_util::StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync()
+            },
+        );
+        let mut req = Request::new(body);
+        *req.method_mut() = parts.method.clone(); *req.headers_mut() = parts.headers.clone();
+        let selected_final = &selected_final;
+        let rewritten = &rewritten;
+        async move {
+            let selected = selected.ok_or_else(|| AttemptError::Transport("no healthy upstream".into()))?;
+            let address = &selected.upstream.target.address;
+            let scheme = if service.protocol == UpstreamProtocol::Https || service.tls_upstream.enabled { "https" } else { "http" };
+            *req.uri_mut() = format!("{scheme}://{address}{rewritten}").parse().map_err(|e| AttemptError::Transport(io_error(e).to_string()))?;
+            *req.version_mut() = if matches!(service.protocol, UpstreamProtocol::H2c | UpstreamProtocol::Grpc) { Version::HTTP_2 } else { Version::HTTP_11 };
+            let timeout = route.timeouts.as_ref().and_then(|t| t.request).map_or(service.request_timeout, |t| t.0);
+            let result = tokio::time::timeout(timeout, send(service, address, req)).await;
+            match result {
+                Ok(Ok(res)) => {
+                    let success = !res.status().is_server_error();
+                    selected.upstream.record_outcome(success);
+                    metrics::counter!("vaelway_upstream_requests_total", "service" => service.name.clone(), "slot" => selected.slot.clone(), "upstream" => address.clone(), "status" => res.status().as_u16().to_string()).increment(1);
+                    let retryable = retry.is_some_and(|r| r.retry_on_status) && retry_status(res.status());
+                    let delay = retry.and_then(|r| retry_after(res.headers().get("retry-after"), SystemTime::now(), r.max_delay.0));
+                    *selected_final.lock().unwrap_or_else(PoisonError::into_inner) = Some(selected);
+                    if retryable { Err(AttemptError::Status(res, delay)) } else { Ok(res) }
+                }
+                other => {
+                    selected.upstream.record_outcome(false);
+                    metrics::counter!("vaelway_upstream_errors_total", "service" => service.name.clone(), "upstream" => address.clone(), "kind" => "transport").increment(1);
+                    *selected_final.lock().unwrap_or_else(PoisonError::into_inner) = Some(selected);
+                    Err(AttemptError::Transport(format!("{other:?}")))
+                }
+            }
+        }
+    }, |error| {
+        if let AttemptError::Status(_, delay) = error {
+            *retry_delay.lock().unwrap_or_else(PoisonError::into_inner) = *delay;
+        }
+        true
+    }, || {
+        u64::try_from(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos()).unwrap_or(u64::MAX)
+    }, |delay| {
+        let advised = retry_delay.lock().unwrap_or_else(PoisonError::into_inner).take();
+        tokio::time::sleep(advised.map_or(delay, |advised| advised.max(delay)))
+    }).await;
+    completion.selected = selected_final
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(selected) = &completion.selected {
+        completion.entry.slot = Some(selected.slot.clone());
+        completion.entry.upstream = Some(selected.upstream.target.address.clone());
+    }
+    let mut res = match result {
+        Ok(res) | Err(AttemptError::Status(res, _)) => res,
+        Err(AttemptError::Transport(error)) => {
+            tracing::debug!(%error, "upstream request failed");
+            let status = if exceeded.load(Ordering::Relaxed) {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            completion.entry.status = status.as_u16();
+            return Ok(recorded(response(status, "upstream request failed")));
+        }
+    };
+    completion.entry.status = res.status().as_u16();
+    if res.status() == StatusCode::SWITCHING_PROTOCOLS
+        && let Some(downstream) = downstream_upgrade
+    {
+        let upstream = hyper::upgrade::on(&mut res);
+        engine.spawn_tunnel(listener.drain_timeout, async move {
+            if let (Ok(client), Ok(server)) = tokio::join!(downstream, upstream) {
+                let _ = tokio::io::copy_bidirectional(
+                    &mut TokioIo::new(client),
+                    &mut TokioIo::new(server),
+                )
+                .await;
+            }
+            drop(completion);
+        });
+        let mut res = res.map(|body| body.map_err(BoxError::from).boxed_unsync());
+        response_headers(&mut res, route, tls);
+        return Ok(recorded(res));
+    }
+    hop_headers(res.headers_mut(), false);
+    let mut res = res.map(|body| {
+        ObservedBody {
+            inner: body.map_err(BoxError::from).boxed_unsync(),
+            completion: Some(completion),
+        }
+        .boxed_unsync()
+    });
+    response_headers(&mut res, route, tls);
+    Ok(recorded(res))
+}
+
+#[derive(Debug)]
+enum AttemptError {
+    Status(Response<Incoming>, Option<Duration>),
+    Transport(String),
+}

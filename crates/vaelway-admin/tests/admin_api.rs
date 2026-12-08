@@ -1,0 +1,1001 @@
+//! Integration tests for the admin REST API, auth, audit, and dashboard.
+#![allow(deprecated)]
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ed25519_dalek::{Signer, SigningKey};
+use vaelway_admin::external::serde_json::{self, Value, json};
+use vaelway_admin::external::time::OffsetDateTime;
+use vaelway_admin::external::tokio;
+use vaelway_admin::external::tokio::sync::watch;
+use vaelway_admin::external::vaelway_core::config::{
+    AdminConfig, DashboardConfig, JwtAuthConfig, ListenerConfig, ListenerProtocol, ServiceConfig,
+    SlotConfig, TcpServiceConfig, TcpTlsMode, UpstreamConfig, VaelwayConfig,
+};
+use vaelway_admin::external::vaelway_core::error::VaelwayError;
+use vaelway_admin::external::vaelway_core::traits::{
+    AcmeAdminController, CertMetadata, CertSource, CertStoreEvent, CertificateStore,
+    ListenerStatus, ProviderHealth, ProxyRuntimeStatus, ProxyStatusProvider, RevisionKind,
+    RuntimeControl, ServiceHealthReport, SlotHealthChecker, SlotHealthSummary, SlotStatusReport,
+    UpstreamHealthReport,
+};
+use vaelway_admin::external::vaelway_core::types::SecretString;
+use vaelway_admin::external::vaelway_deploy::DeploymentManager;
+use vaelway_admin::external::vaelway_observability::{PrometheusRecorder, VaelwayAuditLog};
+use vaelway_admin::{AdminDependencies, AdminServer, AdminState};
+
+#[tokio::test]
+async fn healthz_and_readyz() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let harness = Harness::start(false, AdminConfig::default(), DashboardConfig::default()).await;
+    let health = harness.get("/healthz").await;
+    assert_eq!(health.status, 200);
+    assert_eq!(health.json["status"], "ok");
+
+    let not_ready = harness.get("/readyz").await;
+    assert_eq!(not_ready.status, 503);
+    assert_eq!(not_ready.json["status"], "not_ready");
+
+    harness.ready.store(true, Ordering::Relaxed);
+    let ready = harness.get("/readyz").await;
+    assert_eq!(ready.status, 200);
+    assert_eq!(ready.json["status"], "ready");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn metrics_and_openapi() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let harness = Harness::start(false, AdminConfig::default(), DashboardConfig::default()).await;
+    let metrics = harness.raw("/metrics", None).await;
+    assert_eq!(metrics.status, 200);
+    let content_type = metrics.content_type;
+    assert!(
+        content_type.contains("text/plain") && content_type.contains("version=0.0.4"),
+        "{content_type}"
+    );
+
+    let spec = harness.get("/api/v1/openapi.json").await;
+    assert_eq!(spec.status, 200);
+    assert_eq!(spec.json["openapi"], "3.1.0");
+    let paths = spec.json["paths"].as_object().expect("paths");
+    for path in vaelway_admin::DOCUMENTED_PATHS {
+        assert!(paths.contains_key(*path), "missing {path}");
+    }
+    assert!(spec.json["components"]["securitySchemes"]["bearerAuth"].is_object());
+    assert!(spec.json["components"]["securitySchemes"]["apiKeyAuth"].is_object());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn bearer_auth_accepts_only_the_configured_token() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let admin = AdminConfig {
+        enabled: true,
+        bearer_tokens: vec![SecretString::new("correct-token")],
+        ..AdminConfig::default()
+    };
+    let harness = Harness::start(
+        false,
+        admin,
+        DashboardConfig {
+            enabled: false,
+            ..DashboardConfig::default()
+        },
+    )
+    .await;
+
+    let missing = harness.get("/api/v1/status").await;
+    assert_eq!(missing.status, 401);
+    assert_eq!(missing.json["error"]["code"], "unauthorized");
+
+    let wrong = harness.authed("/api/v1/status", "nope").await;
+    assert_eq!(wrong.status, 401);
+
+    let ok = harness.authed("/api/v1/status", "correct-token").await;
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.json["version"], "0.0.0-alpha.0");
+
+    let api_key = harness
+        .request(
+            "GET",
+            "/api/v1/status",
+            None,
+            Some(("x-api-key", "correct-token")),
+            None,
+        )
+        .await;
+    assert_eq!(api_key.status, 200);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn ed25519_jwt_auth_verifies_a_real_signature() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let signing_key = SigningKey::from_bytes(&[7_u8; 32]);
+    let jwks = jwks_json(&signing_key);
+    let admin = AdminConfig {
+        enabled: true,
+        jwt: Some(JwtAuthConfig {
+            jwks_json: Some(jwks),
+            issuer: Some("https://auth.vaelway.test".to_owned()),
+            audience: Some("vaelway-admin".to_owned()),
+            required_scopes: vec!["admin".to_owned()],
+            ..JwtAuthConfig::default()
+        }),
+        ..AdminConfig::default()
+    };
+    let harness = Harness::start(
+        false,
+        admin,
+        DashboardConfig {
+            enabled: false,
+            ..DashboardConfig::default()
+        },
+    )
+    .await;
+    let missing = harness.get("/api/v1/status").await;
+    assert_eq!(missing.status, 401);
+
+    let token = sign_jwt(
+        &signing_key,
+        "user-123",
+        "https://auth.vaelway.test",
+        "vaelway-admin",
+        "admin",
+    );
+    let ok = harness.authed("/api/v1/status", &token).await;
+    assert_eq!(ok.status, 200);
+
+    let mut tampered = token.clone();
+    tampered.pop();
+    tampered.push('A');
+    let bad = harness.authed("/api/v1/status", &tampered).await;
+    assert_eq!(bad.status, 401);
+
+    let narrow = sign_jwt(
+        &signing_key,
+        "user-123",
+        "https://auth.vaelway.test",
+        "vaelway-admin",
+        "read",
+    );
+    let forbidden = harness
+        .request(
+            "POST",
+            "/api/v1/config/reload",
+            Some(&narrow),
+            None,
+            Some("{}".to_owned()),
+        )
+        .await;
+    assert_eq!(forbidden.status, 403);
+    assert_eq!(forbidden.json["error"]["code"], "forbidden");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_get_masks_secret_strings() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let harness = Harness::start(false, AdminConfig::default(), DashboardConfig::default()).await;
+    let body = harness.get("/api/v1/config").await;
+    assert_eq!(body.status, 200);
+    let rendered = body.json.to_string();
+    assert!(rendered.contains("[REDACTED]"));
+    assert!(!rendered.contains("super-secret-token"));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn blue_green_flow_revisions_and_config_rollback() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let harness = Harness::start(true, AdminConfig::default(), DashboardConfig::default()).await;
+    let stage = harness
+        .send(
+            "POST",
+            "/api/v1/deployments/api/stage",
+            &json!({
+                "slot": "green",
+                "upstreams": [{ "address": "127.0.0.1:9002", "weight": 1 }],
+                "reason": "stage green"
+            }),
+        )
+        .await;
+    assert_eq!(stage.status, 200, "{}", stage.json);
+
+    let blocked = harness
+        .send(
+            "POST",
+            "/api/v1/deployments/api/promote",
+            &json!({ "slot": "green", "force": false, "reason": "promote early" }),
+        )
+        .await;
+    assert_eq!(blocked.status, 409, "{}", blocked.json);
+    assert_eq!(blocked.json["error"]["code"], "health_gate");
+
+    harness.healthy.store(true, Ordering::Relaxed);
+    let promoted = harness
+        .send(
+            "POST",
+            "/api/v1/deployments/api/promote",
+            &json!({ "slot": "green", "force": false, "reason": "promote healthy" }),
+        )
+        .await;
+    assert_eq!(promoted.status, 200, "{}", promoted.json);
+
+    let rolled = harness
+        .send(
+            "POST",
+            "/api/v1/deployments/api/rollback",
+            &json!({ "reason": "manual rollback" }),
+        )
+        .await;
+    assert_eq!(rolled.status, 200, "{}", rolled.json);
+
+    let mut forwarded = sample_config();
+    forwarded.state_dir = std::path::PathBuf::from("./rolled-forward");
+    let applied = harness
+        .send(
+            "PUT",
+            "/api/v1/config",
+            &serde_json::to_value(&forwarded).expect("config json"),
+        )
+        .await;
+    assert_eq!(applied.status, 200, "{}", applied.json);
+    assert_eq!(
+        harness.get("/api/v1/config").await.json["state_dir"],
+        "./rolled-forward"
+    );
+
+    let revisions = harness.get("/api/v1/revisions?service=api").await;
+    assert_eq!(revisions.status, 200);
+    let names = revisions.json.to_string();
+    assert!(names.contains("service_stage"), "{names}");
+    assert!(names.contains("service_promote"), "{names}");
+    assert!(names.contains("service_rollback"), "{names}");
+
+    let initial = harness.initial_revision.lock().expect("revision").clone();
+    let config_rollback = harness
+        .send(
+            "POST",
+            &format!("/api/v1/revisions/{initial}/rollback"),
+            &json!({ "reason": "restore initial" }),
+        )
+        .await;
+    assert_eq!(config_rollback.status, 200, "{}", config_rollback.json);
+    let current = harness.get("/api/v1/config").await;
+    assert_eq!(current.json["state_dir"], "./vaelway-state");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn certificates_issue_renew_and_self_signed() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let harness = Harness::start(false, AdminConfig::default(), DashboardConfig::default()).await;
+    let issued = harness
+        .send(
+            "POST",
+            "/api/v1/certs/self-signed",
+            &json!({ "domains": ["app.example.com"], "days": 10 }),
+        )
+        .await;
+    assert_eq!(issued.status, 200, "{}", issued.json);
+    let days = issued.json["days_remaining"].as_i64().expect("days");
+    assert!((8..=10).contains(&days), "{days}");
+
+    let acme = harness
+        .send(
+            "POST",
+            "/api/v1/certs/issue",
+            &json!({ "domains": ["api.example.com"] }),
+        )
+        .await;
+    assert_eq!(acme.status, 200, "{}", acme.json);
+
+    let renewed = harness
+        .send("POST", "/api/v1/certs/renew", &json!({ "force": true }))
+        .await;
+    assert_eq!(renewed.status, 200, "{}", renewed.json);
+
+    let listed = harness.get("/api/v1/certs").await;
+    assert_eq!(listed.status, 200);
+    let text = listed.json.to_string();
+    assert!(text.contains("app.example.com"), "{text}");
+    assert!(text.contains("api.example.com"), "{text}");
+    assert!(text.contains("days_remaining"), "{text}");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn audit_chain_contains_mutations() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let harness = Harness::start(true, AdminConfig::default(), DashboardConfig::default()).await;
+    harness.healthy.store(true, Ordering::Relaxed);
+    let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let staged = harness
+        .request(
+            "POST",
+            "/api/v1/deployments/api/stage",
+            None,
+            Some(("traceparent", traceparent)),
+            Some(
+                json!({
+                    "slot": "green",
+                    "upstreams": [{ "address": "127.0.0.1:9002", "weight": 1 }]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(staged.status, 200, "{}", staged.json);
+    let promoted = harness
+        .send(
+            "POST",
+            "/api/v1/deployments/api/promote",
+            &json!({ "slot": "green" }),
+        )
+        .await;
+    assert_eq!(promoted.status, 200, "{}", promoted.json);
+
+    let audit = harness.get("/api/v1/audit?limit=50").await;
+    assert_eq!(audit.status, 200, "{}", audit.json);
+    assert_eq!(audit.json["chain_valid"], true);
+    let records = audit.json["records"].as_array().expect("records");
+    assert!(records.len() >= 2, "{records:?}");
+    let rendered = audit.json.to_string();
+    assert!(rendered.contains("admin.deployments.stage"), "{rendered}");
+    assert!(rendered.contains("admin.deployments.promote"), "{rendered}");
+    assert!(
+        rendered.contains("4bf92f3577b34da6a3ce929d0e0e4736"),
+        "{rendered}"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn dashboard_assets_honor_enabled_flag_and_csp() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let enabled = Harness::start(false, AdminConfig::default(), DashboardConfig::default()).await;
+    for path in ["/ui/", "/ui/styles.css", "/ui/app.js"] {
+        let response = enabled.raw(path, None).await;
+        assert_eq!(response.status, 200, "{path}");
+        let csp = response.csp;
+        assert!(csp.contains("default-src 'self'"), "{path} {csp}");
+        assert!(csp.contains("script-src 'self'"), "{path} {csp}");
+        assert!(csp.contains("style-src 'self'"), "{path} {csp}");
+        assert!(response.extra_headers.contains("nosniff"));
+        assert!(response.extra_headers.contains("DENY"));
+    }
+    enabled.shutdown().await;
+
+    let disabled = Harness::start(
+        false,
+        AdminConfig::default(),
+        DashboardConfig {
+            enabled: false,
+            ..DashboardConfig::default()
+        },
+    )
+    .await;
+    let missing = disabled.raw("/ui/", None).await;
+    assert_eq!(missing.status, 404);
+    disabled.shutdown().await;
+}
+
+struct Harness {
+    base: String,
+    client: reqwest::Client,
+    ready: Arc<AtomicBool>,
+    healthy: Arc<AtomicBool>,
+    initial_revision: Arc<Mutex<String>>,
+    shutdown_tx: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<Result<(), VaelwayError>>,
+}
+
+struct HttpResult {
+    status: u16,
+    json: Value,
+    content_type: String,
+    csp: String,
+    extra_headers: String,
+}
+
+impl Harness {
+    async fn start(seed_revision: bool, admin: AdminConfig, dashboard: DashboardConfig) -> Self {
+        let ready = Arc::new(AtomicBool::new(false));
+        let healthy = Arc::new(AtomicBool::new(false));
+        let deployments = Arc::new(DeploymentManager::in_memory());
+        let mut config = sample_config();
+        config
+            .admin
+            .bearer_tokens
+            .push(SecretString::new("super-secret-token"));
+        let initial = if seed_revision {
+            deployments
+                .record_config_revision(RevisionKind::Initial, "test", "initial", &config)
+                .expect("initial revision")
+                .revision_id
+        } else {
+            String::new()
+        };
+        let runtime = Arc::new(FakeRuntime {
+            config: Mutex::new(config),
+            deployments: Arc::clone(&deployments),
+        });
+        let book = Arc::new(Mutex::new(Vec::new()));
+        let mut admin = admin;
+        admin.bind.set_port(0);
+        let state = AdminState::try_new(
+            admin,
+            dashboard,
+            AdminDependencies {
+                runtime,
+                proxy_status: Arc::new(FakeProxy {
+                    started_at: OffsetDateTime::now_utc(),
+                }),
+                deployments,
+                health_checker: Arc::new(FakeHealth {
+                    healthy: Arc::clone(&healthy),
+                }),
+                cert_store: Arc::new(FakeCerts {
+                    book: Arc::clone(&book),
+                }),
+                acme: Arc::new(FakeAcme { book }),
+                metrics: PrometheusRecorder::new().handle(),
+                audit: Arc::new(VaelwayAuditLog::new(None, "vaelway-admin").expect("audit")),
+                ready: Arc::clone(&ready),
+                started_at: OffsetDateTime::now_utc(),
+            },
+        )
+        .expect("admin state");
+        let (tx, rx) = watch::channel(false);
+        let (addr, handle) = AdminServer::start(Arc::new(state), rx)
+            .await
+            .expect("start");
+        Self {
+            base: format!("http://{addr}"),
+            client: reqwest::Client::builder().build().expect("client"),
+            ready,
+            healthy,
+            initial_revision: Arc::new(Mutex::new(initial)),
+            shutdown_tx: tx,
+            handle,
+        }
+    }
+
+    async fn get(&self, path: &str) -> HttpResult {
+        self.request("GET", path, None, None, None).await
+    }
+
+    async fn authed(&self, path: &str, token: &str) -> HttpResult {
+        self.request("GET", path, Some(token), None, None).await
+    }
+
+    async fn send(&self, method: &str, path: &str, body: &Value) -> HttpResult {
+        self.request(method, path, None, None, Some(body.to_string()))
+            .await
+    }
+
+    async fn raw(&self, path: &str, token: Option<&str>) -> HttpResult {
+        self.request("GET", path, token, None, None).await
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        extra: Option<(&str, &str)>,
+        body: Option<String>,
+    ) -> HttpResult {
+        let url = format!("{}{path}", self.base);
+        let mut builder = self.client.request(method.parse().expect("method"), url);
+        if let Some(token) = bearer {
+            builder = builder.bearer_auth(token);
+        }
+        if let Some((name, value)) = extra {
+            builder = builder.header(name, value);
+        }
+        if let Some(body) = body {
+            builder = builder
+                .header("content-type", "application/json")
+                .body(body);
+        }
+        let response = builder.send().await.expect("request");
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let nosniff = response
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let frame = response
+            .headers()
+            .get("x-frame-options")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let text = response.text().await.expect("body");
+        let json = if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or(Value::String(text))
+        };
+        HttpResult {
+            status,
+            json,
+            content_type,
+            csp,
+            extra_headers: format!("{nosniff} {frame}"),
+        }
+    }
+
+    async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.handle.await;
+    }
+}
+
+fn sample_config() -> VaelwayConfig {
+    let mut config = VaelwayConfig::default();
+    config.listeners.insert(
+        "http".to_owned(),
+        ListenerConfig {
+            bind: "127.0.0.1:8080".parse().expect("bind"),
+            protocol: ListenerProtocol::Http,
+            ..ListenerConfig::default()
+        },
+    );
+    config.listeners.insert(
+        "pg".to_owned(),
+        ListenerConfig {
+            bind: "127.0.0.1:5432".parse().expect("pg bind"),
+            protocol: ListenerProtocol::Tcp,
+            ..ListenerConfig::default()
+        },
+    );
+    let mut slots = BTreeMap::new();
+    slots.insert(
+        "blue".to_owned(),
+        SlotConfig {
+            weight: 100,
+            upstreams: vec![UpstreamConfig {
+                address: "127.0.0.1:9001".to_owned(),
+                weight: 1,
+                max_conns: None,
+            }],
+        },
+    );
+    config.services.insert(
+        "api".to_owned(),
+        ServiceConfig {
+            slots,
+            ..ServiceConfig::default()
+        },
+    );
+    config.tcp_services.insert(
+        "postgres".to_owned(),
+        TcpServiceConfig {
+            listener: "pg".to_owned(),
+            mode: TcpTlsMode::Postgres,
+            upstreams: vec![UpstreamConfig {
+                address: "127.0.0.1:5432".to_owned(),
+                weight: 1,
+                max_conns: None,
+            }],
+            ..TcpServiceConfig::default()
+        },
+    );
+    config
+}
+
+fn jwks_json(signing_key: &SigningKey) -> String {
+    let x = URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes());
+    format!(
+        r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","alg":"EdDSA","use":"sig","kid":"test-key","x":"{x}"}}]}}"#
+    )
+}
+
+fn sign_jwt(signing_key: &SigningKey, sub: &str, iss: &str, aud: &str, scope: &str) -> String {
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","typ":"JWT","kid":"test-key"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(
+        json!({
+            "iss": iss,
+            "sub": sub,
+            "aud": aud,
+            "exp": 2_000_000_000_i64,
+            "iat": 1_700_000_000_i64,
+            "scope": scope
+        })
+        .to_string(),
+    );
+    let signing_input = format!("{header}.{payload}");
+    let signature = signing_key.sign(signing_input.as_bytes());
+    format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(signature.to_bytes())
+    )
+}
+
+struct FakeRuntime {
+    config: Mutex<VaelwayConfig>,
+    deployments: Arc<DeploymentManager>,
+}
+
+struct FakeProxy {
+    started_at: OffsetDateTime,
+}
+
+struct FakeHealth {
+    healthy: Arc<AtomicBool>,
+}
+
+struct FakeCerts {
+    book: Arc<Mutex<Vec<CertMetadata>>>,
+}
+
+struct FakeAcme {
+    book: Arc<Mutex<Vec<CertMetadata>>>,
+}
+
+type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+impl RuntimeControl for FakeRuntime {
+    fn current_config<'life0, 'async_trait>(&'life0 self) -> BoxFut<'async_trait, VaelwayConfig>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    fn apply_config_patch<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        actor: &'life1 str,
+        reason: &'life2 str,
+        new_config: VaelwayConfig,
+    ) -> BoxFut<'async_trait, Result<String, VaelwayError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let revision = self.deployments.record_config_revision(
+                RevisionKind::ConfigApply,
+                actor,
+                reason,
+                &new_config,
+            )?;
+            *self.config.lock().unwrap_or_else(PoisonError::into_inner) = new_config;
+            Ok(revision.revision_id)
+        })
+    }
+
+    fn rollback_config_revision<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        actor: &'life1 str,
+        revision_id: &'life2 str,
+        reason: &'life3 str,
+    ) -> BoxFut<'async_trait, Result<String, VaelwayError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let config = self.deployments.get_config_for_rollback(revision_id)?;
+            let revision = self.deployments.record_config_revision(
+                RevisionKind::ConfigRollback,
+                actor,
+                reason,
+                &config,
+            )?;
+            *self.config.lock().unwrap_or_else(PoisonError::into_inner) = config;
+            Ok(revision.revision_id)
+        })
+    }
+
+    fn trigger_reload<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        actor: &'life1 str,
+    ) -> BoxFut<'async_trait, Result<String, VaelwayError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let config = self
+                .config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let revision = self.deployments.record_config_revision(
+                RevisionKind::ConfigReload,
+                actor,
+                "reload",
+                &config,
+            )?;
+            Ok(revision.revision_id)
+        })
+    }
+
+    fn provider_health<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> BoxFut<'async_trait, Vec<ProviderHealth>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            vec![ProviderHealth {
+                name: "file".to_owned(),
+                healthy: true,
+                degraded: false,
+                message: None,
+                last_sync: Some(OffsetDateTime::now_utc()),
+            }]
+        })
+    }
+}
+
+impl ProxyStatusProvider for FakeProxy {
+    fn snapshot_status<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> BoxFut<'async_trait, ProxyRuntimeStatus>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            ProxyRuntimeStatus {
+                revision_id: "rev-test".to_owned(),
+                generation: 1,
+                started_at: self.started_at,
+                uptime_secs: 42,
+                listeners: vec![ListenerStatus {
+                    name: "http".to_owned(),
+                    bind: "127.0.0.1:8080".parse().expect("listener"),
+                    protocol: ListenerProtocol::Http,
+                    tls: false,
+                    active_connections: 2,
+                    listening: true,
+                }],
+                total_routes: 0,
+                total_services: 1,
+                total_tcp_services: 1,
+            }
+        })
+    }
+
+    fn upstream_health<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> BoxFut<'async_trait, Vec<ServiceHealthReport>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            vec![ServiceHealthReport {
+                name: "api".to_owned(),
+                protocol: vaelway_admin::external::vaelway_core::config::UpstreamProtocol::Http1,
+                lb: vaelway_admin::external::vaelway_core::config::LbAlgorithm::RoundRobin,
+                slots: vec![SlotStatusReport {
+                    name: "blue".to_owned(),
+                    weight: 100,
+                    generation: 1,
+                    upstreams: vec![UpstreamHealthReport {
+                        address: "127.0.0.1:9001".to_owned(),
+                        healthy: true,
+                        active_connections: 0,
+                        consecutive_failures: 0,
+                        circuit_state: "closed".to_owned(),
+                        last_error: None,
+                        last_checked: None,
+                    }],
+                }],
+            }]
+        })
+    }
+}
+
+impl SlotHealthChecker for FakeHealth {
+    fn check_slot_health<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        service: &'life1 str,
+        slot: &'life2 str,
+    ) -> BoxFut<'async_trait, SlotHealthSummary>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let healthy = self.healthy.load(Ordering::Relaxed);
+            SlotHealthSummary {
+                service: service.to_owned(),
+                slot: slot.to_owned(),
+                total_upstreams: 1,
+                healthy_upstreams: usize::from(healthy),
+                open_circuit_breakers: 0,
+                healthy,
+            }
+        })
+    }
+}
+
+impl CertificateStore for FakeCerts {
+    fn get<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _domain_or_id: &'life1 str,
+    ) -> BoxFut<
+        'async_trait,
+        Result<
+            Option<vaelway_admin::external::vaelway_core::traits::StoredCertificate>,
+            VaelwayError,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { Ok(None) })
+    }
+
+    fn put<'life0, 'async_trait>(
+        &'life0 self,
+        cert: vaelway_admin::external::vaelway_core::traits::StoredCertificate,
+    ) -> BoxFut<'async_trait, Result<CertMetadata, VaelwayError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let meta = cert.metadata.clone();
+            self.book
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(meta.clone());
+            Ok(meta)
+        })
+    }
+
+    fn delete<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _domain_or_id: &'life1 str,
+    ) -> BoxFut<'async_trait, Result<bool, VaelwayError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { Ok(false) })
+    }
+
+    fn list<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> BoxFut<'async_trait, Result<Vec<CertMetadata>, VaelwayError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            Ok(self
+                .book
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone())
+        })
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<CertStoreEvent> {
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        rx
+    }
+}
+
+impl AcmeAdminController for FakeAcme {
+    fn issue_domains<'life0, 'async_trait>(
+        &'life0 self,
+        domains: Vec<String>,
+    ) -> BoxFut<'async_trait, Result<Vec<CertMetadata>, VaelwayError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            Ok(vec![self.insert(
+                "issued",
+                domains,
+                CertSource::AcmeHttp01,
+                40,
+            )])
+        })
+    }
+
+    fn renew_all_due<'life0, 'async_trait>(
+        &'life0 self,
+        _force: bool,
+    ) -> BoxFut<'async_trait, Result<Vec<CertMetadata>, VaelwayError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            Ok(vec![self.insert(
+                "renewed",
+                vec!["renewed.example.com".to_owned()],
+                CertSource::AcmeHttp01,
+                60,
+            )])
+        })
+    }
+
+    fn generate_self_signed<'life0, 'async_trait>(
+        &'life0 self,
+        domains: Vec<String>,
+        days: u32,
+    ) -> BoxFut<'async_trait, Result<CertMetadata, VaelwayError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { Ok(self.insert("self", domains, CertSource::SelfSigned, days)) })
+    }
+}
+
+impl FakeAcme {
+    fn insert(
+        &self,
+        id: &str,
+        domains: Vec<String>,
+        source: CertSource,
+        days: u32,
+    ) -> CertMetadata {
+        let now = OffsetDateTime::now_utc();
+        let meta = CertMetadata {
+            id: format!("{id}-{}", domains.first().map_or("cert", String::as_str)),
+            domains,
+            issuer: "Vaelway Test CA".to_owned(),
+            not_before: now,
+            not_after: now + vaelway_admin::external::time::Duration::days(i64::from(days.max(1))),
+            serial_hex: "0a".to_owned(),
+            source,
+            encrypted_at_rest: false,
+        };
+        self.book
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(meta.clone());
+        meta
+    }
+}

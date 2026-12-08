@@ -29,3 +29,9 @@ vaelway-docker.workspace = true
 vaelway-observability.workspace = true
 vaelway-proxy.workspace = true
 vaelway-tls.workspace = true
+vaelx-audit-core.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true

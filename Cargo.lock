@@ -3097,14 +3097,21 @@ name = "vaelway-cli"
 version = "0.0.0-alpha.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "base64 0.23.1",
  "clap",
+ "neotales-x509",
+ "p256",
  "reqwest",
  "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "vaelway-admin",
  "vaelway-config",
@@ -3114,6 +3121,7 @@ dependencies = [
  "vaelway-observability",
  "vaelway-runtime",
  "vaelway-tls",
+ "x509-parser",
 ]
 
 [[package]]
@@ -3260,10 +3268,13 @@ version = "0.0.0-alpha.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "axum",
  "metrics",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "time",
  "tokio",
@@ -3276,6 +3287,7 @@ dependencies = [
  "vaelway-observability",
  "vaelway-proxy",
  "vaelway-tls",
+ "vaelx-audit-core",
 ]
 
 [[package]]

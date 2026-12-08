@@ -1,0 +1,734 @@
+//! Deterministic `OpenAPI` 3.1.0 document for the admin API.
+
+use serde_json::{Map, Value, json};
+use vaelway_core::schema::vaelway_config_json_schema;
+
+use crate::VERSION;
+
+/// Every path documented by [`build_openapi_spec`].
+pub const DOCUMENTED_PATHS: &[&str] = &[
+    "/healthz",
+    "/readyz",
+    "/metrics",
+    "/api/v1/openapi.json",
+    "/api/v1/schema/config",
+    "/api/v1/status",
+    "/api/v1/metrics/summary",
+    "/api/v1/config",
+    "/api/v1/config/reload",
+    "/api/v1/routes",
+    "/api/v1/services",
+    "/api/v1/tcp-services",
+    "/api/v1/deployments",
+    "/api/v1/deployments/{service}/stage",
+    "/api/v1/deployments/{service}/shift",
+    "/api/v1/deployments/{service}/promote",
+    "/api/v1/deployments/{service}/rollback",
+    "/api/v1/revisions",
+    "/api/v1/revisions/{revision_id}/rollback",
+    "/api/v1/certs",
+    "/api/v1/certs/issue",
+    "/api/v1/certs/renew",
+    "/api/v1/certs/self-signed",
+    "/api/v1/audit",
+];
+
+/// Builds the admin `OpenAPI` 3.1.0 document.
+///
+/// Key order is insertion order. `serde_json` is built with `preserve_order`, so repeated calls
+/// produce identical JSON.
+#[must_use]
+pub fn build_openapi_spec() -> Value {
+    let mut paths = Map::new();
+    insert_probe_paths(&mut paths);
+    insert_read_paths(&mut paths);
+    insert_config_paths(&mut paths);
+    insert_deployment_paths(&mut paths);
+    insert_cert_and_audit_paths(&mut paths);
+
+    json!({
+        "openapi": "3.1.0",
+        "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+        "info": {
+            "title": "Vaelway Admin API",
+            "version": VERSION,
+            "summary": "Control-plane REST API for Vaelway.",
+            "description": "Admin REST API for status, configuration, Blue/Green deployments, certificates, and tamper-evident audit."
+        },
+        "servers": [{ "url": "/" }],
+        "tags": [
+            { "name": "health" },
+            { "name": "status" },
+            { "name": "config" },
+            { "name": "deployments" },
+            { "name": "certificates" },
+            { "name": "audit" }
+        ],
+        "paths": paths,
+        "components": components(),
+        "security": [
+            { "bearerAuth": [] },
+            { "apiKeyAuth": [] }
+        ]
+    })
+}
+
+fn insert_probe_paths(paths: &mut Map<String, Value>) {
+    paths.insert(
+        "/healthz".to_owned(),
+        json!({
+            "get": public_op("healthz", "Liveness probe.", ok_status("Service is alive.", json!({"type": "object", "properties": {"status": {"const": "ok"}}})))
+        }),
+    );
+    paths.insert(
+        "/readyz".to_owned(),
+        json!({
+            "get": public_op("readyz", "Readiness probe.", json!({
+                "200": ok_status("Service is ready.", json!({"type": "object", "properties": {"status": {"const": "ready"}}})),
+                "503": ok_status("Service is not ready.", json!({"type": "object", "properties": {"status": {"const": "not_ready"}}}))
+            }))
+        }),
+    );
+    paths.insert(
+        "/metrics".to_owned(),
+        json!({
+            "get": {
+                "operationId": "metrics",
+                "tags": ["status"],
+                "summary": "Prometheus 0.0.4 text exposition.",
+                "description": "Served at admin.metrics_path (default /metrics). Open on loopback; otherwise follows configured auth.",
+                "security": [],
+                "responses": {
+                    "200": {
+                        "description": "Prometheus text exposition.",
+                        "content": {
+                            "text/plain": {
+                                "schema": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+}
+
+fn insert_read_paths(paths: &mut Map<String, Value>) {
+    paths.insert(
+        "/api/v1/openapi.json".to_owned(),
+        json!({ "get": secured_op("openapi", "OpenAPI 3.1 document.", ok_json("OpenAPI document.", json!({"type": "object"}))) }),
+    );
+    paths.insert(
+        "/api/v1/schema/config".to_owned(),
+        json!({ "get": secured_op("configSchema", "JSON Schema 2020-12 for VaelwayConfig.", ok_json("Config schema.", json!({"$ref": "#/components/schemas/VaelwayConfig"}))) }),
+    );
+    paths.insert(
+        "/api/v1/status".to_owned(),
+        json!({ "get": secured_op("status", "Proxy runtime status, provider health, uptime, and version.", ok_json("Runtime status.", json!({"$ref": "#/components/schemas/StatusResponse"}))) }),
+    );
+    paths.insert(
+        "/api/v1/metrics/summary".to_owned(),
+        json!({ "get": secured_op("metricsSummary", "Structured metrics summary.", ok_json("Metrics summary.", json!({"$ref": "#/components/schemas/MetricsSummary"}))) }),
+    );
+    paths.insert(
+        "/api/v1/routes".to_owned(),
+        json!({ "get": secured_op("listRoutes", "Active HTTP routes.", ok_json("Route list.", json!({"type": "array", "items": {"$ref": "#/components/schemas/RouteView"}}))) }),
+    );
+    paths.insert(
+        "/api/v1/services".to_owned(),
+        json!({ "get": secured_op("listServices", "Services and upstream health.", ok_json("Service health.", json!({"$ref": "#/components/schemas/ServicesResponse"}))) }),
+    );
+    paths.insert(
+        "/api/v1/tcp-services".to_owned(),
+        json!({ "get": secured_op("listTcpServices", "Configured L4 TCP and database services.", ok_json("TCP services.", json!({"type": "array", "items": {"type": "object"}}))) }),
+    );
+    paths.insert(
+        "/api/v1/deployments".to_owned(),
+        json!({ "get": secured_op("listDeployments", "Blue/Green slots, weights, and watch windows.", ok_json("Deployments.", json!({"type": "array", "items": {"$ref": "#/components/schemas/ServiceDeploymentView"}}))) }),
+    );
+    paths.insert(
+        "/api/v1/revisions".to_owned(),
+        json!({
+            "get": {
+                "operationId": "listRevisions",
+                "tags": ["deployments"],
+                "summary": "Immutable revision history.",
+                "security": security(),
+                "parameters": [
+                    { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1 } },
+                    { "name": "service", "in": "query", "schema": { "type": "string" } }
+                ],
+                "responses": ok_only("Revision list.", json!({"type": "array", "items": {"$ref": "#/components/schemas/RevisionRecord"}}))
+            }
+        }),
+    );
+    paths.insert(
+        "/api/v1/certs".to_owned(),
+        json!({ "get": secured_op("listCerts", "Certificates with days remaining.", ok_json("Certificate list.", json!({"type": "array", "items": {"$ref": "#/components/schemas/CertView"}}))) }),
+    );
+    paths.insert(
+        "/api/v1/audit".to_owned(),
+        json!({
+            "get": {
+                "operationId": "queryAudit",
+                "tags": ["audit"],
+                "summary": "Query tamper-evident audit events.",
+                "security": security(),
+                "parameters": [
+                    { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 1000 } },
+                    { "name": "cursor", "in": "query", "schema": { "type": "string" }, "description": "Opaque offset cursor." },
+                    { "name": "name_prefix", "in": "query", "schema": { "type": "string" } },
+                    { "name": "outcome", "in": "query", "schema": { "type": "string", "enum": ["ok", "denied", "error"] } }
+                ],
+                "responses": ok_only("Audit page.", json!({"$ref": "#/components/schemas/AuditQueryResponse"}))
+            }
+        }),
+    );
+}
+
+fn insert_config_paths(paths: &mut Map<String, Value>) {
+    paths.insert(
+        "/api/v1/config".to_owned(),
+        json!({
+            "get": secured_op("getConfig", "Current config with secrets masked.", ok_json("Redacted config.", json!({"$ref": "#/components/schemas/VaelwayConfig"}))),
+            "put": mutation_op(
+                "putConfig",
+                "Validate and apply a configuration document.",
+                json!({"$ref": "#/components/schemas/VaelwayConfig"}),
+                json!({"$ref": "#/components/schemas/MutationResult"})
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/config/reload".to_owned(),
+        json!({
+            "post": mutation_op(
+                "reloadConfig",
+                "Trigger an immediate file and conf.d reload.",
+                json!({"$ref": "#/components/schemas/ReasonBody"}),
+                json!({"$ref": "#/components/schemas/RevisionIdResult"})
+            )
+        }),
+    );
+}
+
+fn insert_deployment_paths(paths: &mut Map<String, Value>) {
+    paths.insert(
+        "/api/v1/deployments/{service}/stage".to_owned(),
+        json!({
+            "post": path_mutation(
+                "stageSlot",
+                "Stage upstreams into a slot at weight 0.",
+                "service",
+                json!({"$ref": "#/components/schemas/StageSlotRequest"}),
+                json!({"$ref": "#/components/schemas/RevisionRecord"})
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/deployments/{service}/shift".to_owned(),
+        json!({
+            "post": path_mutation(
+                "shiftWeights",
+                "Shift slot weights. HealthGateFailed is HTTP 409.",
+                "service",
+                json!({"$ref": "#/components/schemas/ShiftWeightsRequest"}),
+                json!({"$ref": "#/components/schemas/RevisionRecord"})
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/deployments/{service}/promote".to_owned(),
+        json!({
+            "post": path_mutation(
+                "promoteSlot",
+                "Promote a slot to weight 100. HealthGateFailed is HTTP 409.",
+                "service",
+                json!({"$ref": "#/components/schemas/PromoteSlotRequest"}),
+                json!({"$ref": "#/components/schemas/RevisionRecord"})
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/deployments/{service}/rollback".to_owned(),
+        json!({
+            "post": path_mutation(
+                "rollbackService",
+                "Roll a service back to previous stable weights or a revision.",
+                "service",
+                json!({"$ref": "#/components/schemas/RollbackRequest"}),
+                json!({"$ref": "#/components/schemas/RevisionRecord"})
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/revisions/{revision_id}/rollback".to_owned(),
+        json!({
+            "post": path_mutation(
+                "rollbackRevision",
+                "Roll the whole proxy configuration back to a revision.",
+                "revision_id",
+                json!({"$ref": "#/components/schemas/RollbackRequest"}),
+                json!({"$ref": "#/components/schemas/RevisionIdResult"})
+            )
+        }),
+    );
+}
+
+fn insert_cert_and_audit_paths(paths: &mut Map<String, Value>) {
+    paths.insert(
+        "/api/v1/certs/issue".to_owned(),
+        json!({
+            "post": mutation_op(
+                "issueCerts",
+                "Trigger ACME issuance for a domain list.",
+                json!({"$ref": "#/components/schemas/CertIssueRequest"}),
+                json!({"type": "array", "items": {"$ref": "#/components/schemas/CertView"}})
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/certs/renew".to_owned(),
+        json!({
+            "post": mutation_op(
+                "renewCerts",
+                "Renew certificates that are due, or all certificates when force is true.",
+                json!({"$ref": "#/components/schemas/CertRenewRequest"}),
+                json!({"type": "array", "items": {"$ref": "#/components/schemas/CertView"}})
+            )
+        }),
+    );
+    paths.insert(
+        "/api/v1/certs/self-signed".to_owned(),
+        json!({
+            "post": mutation_op(
+                "selfSignedCert",
+                "Generate a local self-signed or Dev CA certificate.",
+                json!({"$ref": "#/components/schemas/CertSelfSignedRequest"}),
+                json!({"$ref": "#/components/schemas/CertView"})
+            )
+        }),
+    );
+}
+
+fn components() -> Value {
+    let mut schemas = schema_objects();
+    schemas.insert("VaelwayConfig".to_owned(), vaelway_config_json_schema());
+    json!({
+        "securitySchemes": {
+            "bearerAuth": {
+                "type": "http",
+                "scheme": "bearer",
+                "bearerFormat": "JWT",
+                "description": "Static bearer token or Ed25519 JWT in the Authorization header."
+            },
+            "apiKeyAuth": {
+                "type": "apiKey",
+                "in": "header",
+                "name": "X-API-Key",
+                "description": "Static API key equivalent to a bearer token."
+            }
+        },
+        "schemas": schemas
+    })
+}
+
+fn schema_objects() -> Map<String, Value> {
+    let mut schemas = error_and_status_schemas();
+    for (name, schema) in deployment_and_cert_schemas() {
+        schemas.insert(name, schema);
+    }
+    schemas
+}
+
+#[allow(clippy::too_many_lines)]
+fn error_and_status_schemas() -> Map<String, Value> {
+    let mut schemas = Map::new();
+    schemas.insert(
+        "ErrorEnvelope".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["error"],
+            "properties": {
+                "error": { "$ref": "#/components/schemas/ErrorBody" }
+            }
+        }),
+    );
+    schemas.insert(
+        "ErrorBody".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+                "code": { "type": "string" },
+                "message": { "type": "string" }
+            }
+        }),
+    );
+    schemas.insert(
+        "MutationResult".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["revision_id", "status"],
+            "properties": {
+                "revision_id": { "type": "string" },
+                "status": { "type": "string" }
+            }
+        }),
+    );
+    schemas.insert(
+        "RevisionIdResult".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["revision_id"],
+            "properties": { "revision_id": { "type": "string" } }
+        }),
+    );
+    schemas.insert(
+        "ReasonBody".to_owned(),
+        json!({
+            "type": "object",
+            "properties": { "reason": { "type": "string" } }
+        }),
+    );
+    schemas.insert(
+        "StatusResponse".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["provider_health", "uptime_secs", "version", "revision_id"],
+            "properties": {
+                "revision_id": { "type": "string" },
+                "generation": { "type": "integer" },
+                "uptime_secs": { "type": "integer" },
+                "version": { "type": "string" },
+                "provider_health": { "type": "array", "items": { "type": "object" } },
+                "listeners": { "type": "array", "items": { "type": "object" } }
+            }
+        }),
+    );
+    schemas.insert(
+        "MetricsSummary".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "total_requests": { "type": "integer" },
+                "status_2xx": { "type": "integer" },
+                "status_4xx": { "type": "integer" },
+                "status_5xx": { "type": "integer" },
+                "latency_p50_ms": { "type": "number" },
+                "latency_p95_ms": { "type": "number" },
+                "latency_p99_ms": { "type": "number" },
+                "active_connections": { "type": "integer" }
+            }
+        }),
+    );
+    schemas.insert(
+        "RouteView".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["name", "service"],
+            "properties": {
+                "name": { "type": "string" },
+                "hosts": { "type": "array", "items": { "type": "string" } },
+                "paths": { "type": "array", "items": { "type": "string" } },
+                "methods": { "type": "array", "items": { "type": "string" } },
+                "service": { "type": "string" },
+                "priority": { "type": "integer" }
+            }
+        }),
+    );
+    schemas.insert(
+        "ServicesResponse".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["services", "upstream_health"],
+            "properties": {
+                "services": { "type": "array", "items": { "type": "object" } },
+                "upstream_health": { "type": "array", "items": { "type": "object" } }
+            }
+        }),
+    );
+    schemas.insert(
+        "ServiceDeploymentView".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["service", "state", "weights", "slots"],
+            "properties": {
+                "service": { "type": "string" },
+                "state": { "type": "string" },
+                "weights": { "type": "object", "additionalProperties": { "type": "integer" } },
+                "slots": { "type": "object" },
+                "watch": { "type": ["object", "null"] },
+                "last_revision_id": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    schemas
+}
+
+#[allow(clippy::too_many_lines)]
+fn deployment_and_cert_schemas() -> Map<String, Value> {
+    let mut schemas = Map::new();
+    schemas.insert(
+        "RevisionRecord".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["revision_id", "kind", "actor", "reason"],
+            "properties": {
+                "revision_id": { "type": "string" },
+                "kind": { "type": "string" },
+                "actor": { "type": "string" },
+                "reason": { "type": "string" },
+                "service": { "type": ["string", "null"] },
+                "previous_weights": { "type": ["object", "null"] },
+                "new_weights": { "type": ["object", "null"] }
+            }
+        }),
+    );
+    schemas.insert(
+        "StageSlotRequest".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["slot", "upstreams"],
+            "properties": {
+                "slot": { "type": "string" },
+                "upstreams": { "type": "array", "items": { "type": "object" } },
+                "actor": { "type": "string" },
+                "reason": { "type": "string" }
+            }
+        }),
+    );
+    schemas.insert("ShiftWeightsRequest".to_owned(), json!({
+        "type": "object",
+        "required": ["weights"],
+        "properties": {
+            "weights": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 100 } },
+            "force": { "type": "boolean", "default": false },
+            "actor": { "type": "string" },
+            "reason": { "type": "string" },
+            "auto_rollback": { "type": "object" }
+        }
+    }));
+    schemas.insert(
+        "PromoteSlotRequest".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["slot"],
+            "properties": {
+                "slot": { "type": "string" },
+                "force": { "type": "boolean", "default": false },
+                "actor": { "type": "string" },
+                "reason": { "type": "string" },
+                "auto_rollback": { "type": "object" }
+            }
+        }),
+    );
+    schemas.insert(
+        "RollbackRequest".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "revision_id": { "type": "string" },
+                "actor": { "type": "string" },
+                "reason": { "type": "string" }
+            }
+        }),
+    );
+    schemas.insert(
+        "CertView".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["id", "domains", "issuer", "not_after", "source", "days_remaining"],
+            "properties": {
+                "id": { "type": "string" },
+                "domains": { "type": "array", "items": { "type": "string" } },
+                "issuer": { "type": "string" },
+                "not_before": { "type": "string", "format": "date-time" },
+                "not_after": { "type": "string", "format": "date-time" },
+                "source": { "type": "string" },
+                "days_remaining": { "type": "integer" }
+            }
+        }),
+    );
+    schemas.insert("CertIssueRequest".to_owned(), json!({
+        "type": "object",
+        "required": ["domains"],
+        "properties": { "domains": { "type": "array", "items": { "type": "string" }, "minItems": 1 } }
+    }));
+    schemas.insert(
+        "CertRenewRequest".to_owned(),
+        json!({
+            "type": "object",
+            "properties": { "force": { "type": "boolean", "default": false } }
+        }),
+    );
+    schemas.insert(
+        "CertSelfSignedRequest".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["domains"],
+            "properties": {
+                "domains": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                "days": { "type": "integer", "minimum": 1, "default": 90 }
+            }
+        }),
+    );
+    schemas.insert(
+        "AuditQueryResponse".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["chain_valid", "records"],
+            "properties": {
+                "total": { "type": "integer" },
+                "chain_valid": { "type": "boolean" },
+                "records": { "type": "array", "items": { "type": "object" } },
+                "next_cursor": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    schemas
+}
+
+fn security() -> Value {
+    json!([{ "bearerAuth": [] }, { "apiKeyAuth": [] }])
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn public_op(operation_id: &str, summary: &str, responses: Value) -> Value {
+    json!({
+        "operationId": operation_id,
+        "tags": ["health"],
+        "summary": summary,
+        "security": [],
+        "responses": responses
+    })
+}
+
+fn secured_op(operation_id: &str, summary: &str, responses: Value) -> Value {
+    json!({
+        "operationId": operation_id,
+        "tags": ["status"],
+        "summary": summary,
+        "security": security(),
+        "responses": with_errors(responses)
+    })
+}
+
+fn mutation_op(
+    operation_id: &str,
+    summary: &str,
+    request_schema: Value,
+    response_schema: Value,
+) -> Value {
+    json!({
+        "operationId": operation_id,
+        "tags": ["config"],
+        "summary": summary,
+        "security": security(),
+        "requestBody": json_body(request_schema),
+        "responses": with_errors(ok_json("Mutation accepted.", response_schema))
+    })
+}
+
+fn path_mutation(
+    operation_id: &str,
+    summary: &str,
+    param: &str,
+    request_schema: Value,
+    response_schema: Value,
+) -> Value {
+    json!({
+        "operationId": operation_id,
+        "tags": ["deployments"],
+        "summary": summary,
+        "security": security(),
+        "parameters": [{
+            "name": param,
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+        }],
+        "requestBody": json_body(request_schema),
+        "responses": with_errors(ok_json("Mutation accepted.", response_schema))
+    })
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn json_body(schema: Value) -> Value {
+    json!({
+        "required": false,
+        "content": {
+            "application/json": { "schema": schema }
+        }
+    })
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn ok_json(description: &str, schema: Value) -> Value {
+    json!({
+        "200": {
+            "description": description,
+            "content": {
+                "application/json": { "schema": schema }
+            }
+        }
+    })
+}
+
+fn ok_status(description: &str, schema: Value) -> Value {
+    ok_json(description, schema)
+}
+
+fn ok_only(description: &str, schema: Value) -> Value {
+    with_errors(ok_json(description, schema))
+}
+
+fn with_errors(mut responses: Value) -> Value {
+    if let Some(obj) = responses.as_object_mut() {
+        obj.insert(
+            "400".to_owned(),
+            error_response("Validation or config error."),
+        );
+        obj.insert("401".to_owned(), error_response("Authentication required."));
+        obj.insert(
+            "403".to_owned(),
+            error_response("Authenticated but forbidden."),
+        );
+        obj.insert("404".to_owned(), error_response("Resource not found."));
+        obj.insert(
+            "409".to_owned(),
+            error_response("Conflict or health gate failure."),
+        );
+        obj.insert("500".to_owned(), error_response("Internal error."));
+    }
+    responses
+}
+
+fn error_response(description: &str) -> Value {
+    json!({
+        "description": description,
+        "content": {
+            "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DOCUMENTED_PATHS, build_openapi_spec};
+
+    #[test]
+    fn spec_is_openapi_31_and_lists_every_path() {
+        let spec = build_openapi_spec();
+        assert_eq!(spec["openapi"], "3.1.0");
+        assert!(spec["components"]["securitySchemes"]["bearerAuth"].is_object());
+        assert!(spec["components"]["securitySchemes"]["apiKeyAuth"].is_object());
+        assert!(spec["components"]["schemas"]["VaelwayConfig"].is_object());
+        let paths = spec["paths"].as_object().expect("paths object");
+        for path in DOCUMENTED_PATHS {
+            assert!(paths.contains_key(*path), "missing OpenAPI path {path}");
+        }
+    }
+}
