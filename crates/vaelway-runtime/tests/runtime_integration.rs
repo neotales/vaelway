@@ -1,0 +1,1036 @@
+//! Real loopback control/data-plane integration; no external Docker/ACME services.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::{Json, Router};
+use reqwest::Client;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::task::JoinHandle;
+use vaelway_core::VaelwayError;
+use vaelway_core::config::{
+    AutoRollbackConfig, CertStoreConfig, HttpRouteConfig, ListenerConfig, ListenerProtocol,
+    ServiceConfig, SlotConfig, StaticCertEntry, TcpServiceConfig, UpstreamConfig, VaelwayConfig,
+};
+use vaelway_core::traits::{ConfigPatch, ConfigProvider, ProviderHealth, RevisionKind};
+use vaelway_core::types::{ConfigDuration, SecretString};
+use vaelway_runtime::{RunningVaelway, RuntimeOptions, VaelwayRuntime};
+use vaelway_tls::DevCa;
+
+const TOKEN: &str = "runtime-test-bearer";
+
+struct Server {
+    addr: SocketAddr,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve(router: Router) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    Server { addr, task }
+}
+
+async fn backend(body: &'static str, status: StatusCode) -> Server {
+    serve(Router::new().fallback(get(move || async move { (status, body) }))).await
+}
+
+fn upstream(addr: SocketAddr) -> UpstreamConfig {
+    UpstreamConfig {
+        address: addr.to_string(),
+        ..Default::default()
+    }
+}
+
+fn config(dir: &TempDir, addr: SocketAddr) -> VaelwayConfig {
+    let mut cfg = VaelwayConfig {
+        state_dir: dir.path().join("state"),
+        ..Default::default()
+    };
+    cfg.tls.store = CertStoreConfig::Memory;
+    cfg.listeners.insert(
+        "http".into(),
+        ListenerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        },
+    );
+    cfg.services.insert(
+        "api".into(),
+        ServiceConfig {
+            slots: std::collections::BTreeMap::from([
+                (
+                    "blue".into(),
+                    SlotConfig {
+                        weight: 100,
+                        upstreams: vec![upstream(addr)],
+                    },
+                ),
+                (
+                    "green".into(),
+                    SlotConfig {
+                        weight: 0,
+                        upstreams: vec![upstream(addr)],
+                    },
+                ),
+            ]),
+            ..Default::default()
+        },
+    );
+    cfg.routes
+        .insert("api".into(), HttpRouteConfig::for_service("api"));
+    cfg.admin.enabled = true;
+    cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
+    cfg.admin.bearer_tokens.push(SecretString::new(TOKEN));
+    cfg
+}
+
+fn options(cfg: VaelwayConfig) -> RuntimeOptions {
+    RuntimeOptions {
+        initial_config: Some(cfg),
+        ..Default::default()
+    }
+}
+
+fn client() -> Client {
+    Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap()
+}
+
+fn proxy(running: &RunningVaelway) -> String {
+    format!("http://{}", running.listeners()[0].bind)
+}
+fn admin(running: &RunningVaelway) -> String {
+    format!("http://{}", running.admin_addr().unwrap())
+}
+
+async fn until<F, Fut>(mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if check().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("condition did not converge");
+}
+
+async fn post(client: &Client, base: &str, path: &str, body: Value) -> Value {
+    let response = client
+        .post(format!("{base}{path}"))
+        .bearer_auth(TOKEN)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert!(status.is_success(), "{status}: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+async fn audit(client: &Client, base: &str) -> Value {
+    client
+        .get(format!("{base}/api/v1/audit"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+fn ucl(cfg: &VaelwayConfig, header: &str) -> String {
+    format!(
+        r#"
+        state_dir = "{}";
+        tls {{ store {{ type = memory; }} }}
+        listeners "http" {{ bind = "127.0.0.1:0"; protocol = http; }}
+        services "api" {{
+            slots "blue" {{ weight = 100; upstreams = [{{ address = "{}"; }}]; }}
+            slots "green" {{ weight = 0; upstreams = [{{ address = "{}"; }}]; }}
+        }}
+        routes "api" {{
+            service = api;
+            response_headers {{ set {{ x-reload = "{}"; }} }}
+        }}
+        admin {{ enabled = true; bind = "127.0.0.1:0"; bearer_tokens = ["{TOKEN}"]; }}
+        dashboard {{ enabled = true; }}
+    "#,
+        cfg.state_dir.display(),
+        cfg.services["api"].slots["blue"].upstreams[0].address,
+        cfg.services["api"].slots["green"].upstreams[0].address,
+        header
+    )
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Keep the end-to-end transaction sequence together.
+async fn file_ucl_hot_reload_http_admin_config_rollback_and_audit() {
+    let a = backend("blue", StatusCode::OK).await;
+    let b = backend("alternate", StatusCode::OK).await;
+    let dir = TempDir::new().unwrap();
+    let cfg = config(&dir, a.addr);
+    let path = dir.path().join("vaelway.ucl");
+    tokio::fs::write(&path, ucl(&cfg, "initial")).await.unwrap();
+    let running = VaelwayRuntime::start(RuntimeOptions {
+        config_path: Some(path.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let client = client();
+    let proxy = proxy(&running);
+    let admin = admin(&running);
+    let response = client.get(&proxy).send().await.unwrap();
+    assert_eq!(response.headers()["x-reload"], "initial");
+    assert_eq!(response.text().await.unwrap(), "blue");
+    assert_eq!(
+        client
+            .get(format!("{admin}/readyz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .get(format!("{admin}/api/v1/config"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let metrics = client
+        .get(format!("{admin}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics.contains("vaelway_config_reloads_total"));
+    let ui = client.get(format!("{admin}/ui/")).send().await.unwrap();
+    assert_eq!(ui.status(), StatusCode::OK);
+    assert!(
+        ui.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("script-src 'self'")
+    );
+
+    // Allow the file provider to establish its initial filesystem baseline.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::fs::write(&path, ucl(&cfg, "reloaded"))
+        .await
+        .unwrap();
+    until(|| async {
+        client
+            .get(&proxy)
+            .send()
+            .await
+            .unwrap()
+            .headers()
+            .get("x-reload")
+            .is_some_and(|h| h == "reloaded")
+    })
+    .await;
+    let before_apply = running.deployments().ledger().latest_revision_id().unwrap();
+    let mut changed = running.runtime_control().current_config().await;
+    changed
+        .services
+        .get_mut("api")
+        .unwrap()
+        .slots
+        .get_mut("blue")
+        .unwrap()
+        .upstreams = vec![upstream(b.addr)];
+    let mut payload = serde_json::to_value(&changed).unwrap();
+    payload["admin"]["bearer_tokens"] = json!([TOKEN]);
+    let response = client
+        .put(format!("{admin}/api/v1/config"))
+        .bearer_auth(TOKEN)
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        response.text().await.unwrap()
+    );
+    assert_eq!(
+        client
+            .get(&proxy)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "alternate"
+    );
+    post(
+        &client,
+        &admin,
+        &format!("/api/v1/revisions/{before_apply}/rollback"),
+        json!({"reason":"integration rollback"}),
+    )
+    .await;
+    assert_eq!(
+        client
+            .get(&proxy)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "blue"
+    );
+    let events = audit(&client, &admin).await;
+    assert_eq!(events["chain_valid"], true);
+    assert!(events["records"].as_array().unwrap().len() >= 2);
+
+    // Invalid source edits never disrupt the last good traffic snapshot and are observable.
+    let revision = running.deployments().ledger().latest_revision_id();
+    tokio::fs::write(&path, "version = \"unterminated")
+        .await
+        .unwrap();
+    until(|| async {
+        running
+            .runtime_control()
+            .provider_health()
+            .await
+            .iter()
+            .any(|h| h.name == "file" && !h.healthy && h.degraded)
+    })
+    .await;
+    assert!(
+        running
+            .runtime_control()
+            .trigger_reload("test")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        running.deployments().ledger().latest_revision_id(),
+        revision
+    );
+    assert_eq!(
+        client
+            .get(&proxy)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "blue"
+    );
+    assert!(
+        running
+            .metrics()
+            .render()
+            .contains("vaelway_config_reload_errors_total")
+    );
+    let addresses = [running.listeners()[0].bind, running.admin_addr().unwrap()];
+    running.shutdown().await.unwrap();
+    for addr in addresses {
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn blue_green_stage_promote_auto_rollback_flips_live_traffic() {
+    let a = backend("blue", StatusCode::OK).await;
+    let b = backend("green-failed", StatusCode::INTERNAL_SERVER_ERROR).await;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = config(&dir, a.addr);
+    cfg.services.get_mut("api").unwrap().auto_rollback = Some(AutoRollbackConfig {
+        enabled: true,
+        eval_interval: ConfigDuration::from_millis(100),
+        consecutive_failures: 3,
+        min_requests: 100,
+        ..Default::default()
+    });
+    let running = VaelwayRuntime::start(options(cfg)).await.unwrap();
+    let client = client();
+    let proxy = proxy(&running);
+    let admin = admin(&running);
+    post(&client, &admin, "/api/v1/deployments/api/stage", json!({
+        "slot":"green", "upstreams":[{"address":b.addr.to_string()}], "reason":"stage failing release"
+    })).await;
+    until(|| async {
+        running.runtime_control().current_config().await.services["api"].slots["green"].upstreams[0]
+            .address
+            == b.addr.to_string()
+    })
+    .await;
+    // Config snapshot generations must not become deployment telemetry generations.
+    running
+        .runtime_control()
+        .trigger_reload("test")
+        .await
+        .unwrap();
+    post(
+        &client,
+        &admin,
+        "/api/v1/deployments/api/promote",
+        json!({"slot":"green","force":true}),
+    )
+    .await;
+    until(|| async {
+        running.runtime_control().current_config().await.services["api"].slots["green"].weight
+            == 100
+    })
+    .await;
+    running
+        .runtime_control()
+        .trigger_reload("test")
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        let response = client.get(&proxy).send().await.unwrap();
+        assert!(
+            response.status() == StatusCode::INTERNAL_SERVER_ERROR
+                || response.status() == StatusCode::OK
+        );
+        let _ = response.bytes().await.unwrap();
+    }
+    until(|| async {
+        running.runtime_control().current_config().await.services["api"].slots["blue"].weight == 100
+    })
+    .await;
+    assert_eq!(
+        client
+            .get(&proxy)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "blue"
+    );
+    assert!(
+        running
+            .deployments()
+            .ledger()
+            .list_revisions(None, None)
+            .iter()
+            .any(|r| r.kind == RevisionKind::AutoRollback)
+    );
+    until(|| async {
+        audit(&client, &admin).await["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "deploy.auto_rollback")
+    })
+    .await;
+    assert_eq!(audit(&client, &admin).await["chain_valid"], true);
+    running.shutdown().await.unwrap();
+}
+
+#[derive(Clone)]
+struct Docker {
+    containers: Arc<Mutex<Value>>,
+    event: Arc<Notify>,
+    connected: Arc<AtomicBool>,
+}
+
+async fn docker_list(State(state): State<Docker>) -> Json<Value> {
+    Json(state.containers.lock().await.clone())
+}
+
+async fn docker_events(State(state): State<Docker>) -> &'static str {
+    state.connected.store(true, Ordering::Release);
+    state.event.notified().await;
+    "{\"Type\":\"container\",\"Action\":\"start\",\"Actor\":{\"ID\":\"green\"}}\n"
+}
+
+fn container(slot: &str, weight: u8, addr: SocketAddr) -> Value {
+    json!({
+        "Id":slot, "Names":[format!("/api-{slot}")], "State":"running",
+        "Labels":{
+            "vaelway.enable":"true", "vaelway.service":"api", "vaelway.slot":slot,
+            "vaelway.weight":weight.to_string(), "vaelway.port":addr.port().to_string(),
+            "vaelway.host":"api.local", "vaelway.acme":"true"
+        },
+        "Ports":[{"PrivatePort":addr.port(),"Type":"tcp"}],
+        "NetworkSettings":{"Networks":{"bridge":{"IPAddress":"127.0.0.1"}}}
+    })
+}
+
+#[tokio::test]
+async fn docker_event_preserves_authoritative_promoted_weights_and_updates_endpoints() {
+    let a = backend("blue-container", StatusCode::OK).await;
+    let b = backend("green-container", StatusCode::OK).await;
+    let c = backend("green-replacement", StatusCode::OK).await;
+    let state = Docker {
+        containers: Arc::new(Mutex::new(json!([
+            container("blue", 100, a.addr),
+            container("green", 0, b.addr)
+        ]))),
+        event: Arc::new(Notify::new()),
+        connected: Arc::new(AtomicBool::new(false)),
+    };
+    let docker = serve(
+        Router::new()
+            .route("/containers/json", get(docker_list))
+            .route("/{version}/containers/json", get(docker_list))
+            .route("/events", get(docker_events))
+            .route("/{version}/events", get(docker_events))
+            .with_state(state.clone()),
+    )
+    .await;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = config(&dir, a.addr);
+    cfg.services.clear();
+    cfg.routes.clear();
+    cfg.docker.enabled = true;
+    cfg.docker.endpoint = format!("http://{}", docker.addr);
+    cfg.docker.poll_fallback_interval = ConfigDuration::from_secs(60);
+    let running = VaelwayRuntime::start(options(cfg)).await.unwrap();
+    let client = client();
+    let proxy = proxy(&running);
+    let admin = admin(&running);
+    let request = || client.get(&proxy).header("host", "api.local");
+    assert_eq!(
+        request().send().await.unwrap().text().await.unwrap(),
+        "blue-container"
+    );
+    assert_eq!(
+        running
+            .runtime_control()
+            .current_config()
+            .await
+            .acme
+            .domains,
+        ["api.local"]
+    );
+    assert!(
+        running
+            .runtime_control()
+            .provider_health()
+            .await
+            .iter()
+            .any(|h| h.name == "docker" && h.healthy)
+    );
+    post(
+        &client,
+        &admin,
+        "/api/v1/deployments/api/promote",
+        json!({"slot":"green","force":true}),
+    )
+    .await;
+    until(|| async { request().send().await.unwrap().text().await.unwrap() == "green-container" })
+        .await;
+    until(|| async { state.connected.load(Ordering::Acquire) }).await;
+    *state.containers.lock().await = json!([
+        container("blue", 100, a.addr),
+        container("green", 0, c.addr)
+    ]);
+    state.event.notify_one();
+    until(|| async {
+        request().send().await.unwrap().text().await.unwrap() == "green-replacement"
+    })
+    .await;
+    let active = running.runtime_control().current_config().await;
+    assert_eq!(active.services["api"].slots["green"].weight, 100);
+    assert_eq!(active.services["api"].slots["blue"].weight, 0);
+    running.shutdown().await.unwrap();
+}
+
+struct InjectedProvider {
+    tx: Mutex<Option<mpsc::Sender<ConfigPatch>>>,
+    ready: Notify,
+    shutdown: watch::Sender<bool>,
+}
+
+impl InjectedProvider {
+    fn new() -> Self {
+        let (shutdown, _) = watch::channel(false);
+        Self {
+            tx: Mutex::new(None),
+            ready: Notify::new(),
+            shutdown,
+        }
+    }
+    async fn send(&self, patch: ConfigPatch) {
+        until(|| async { self.tx.lock().await.is_some() }).await;
+        self.tx
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .send(patch)
+            .await
+            .unwrap();
+    }
+}
+
+#[async_trait::async_trait]
+impl ConfigProvider for InjectedProvider {
+    fn name(&self) -> &'static str {
+        "mock"
+    }
+    async fn initial_load(&self) -> Result<ConfigPatch, VaelwayError> {
+        Ok(ConfigPatch::empty("mock", 250))
+    }
+    async fn watch(&self, tx: mpsc::Sender<ConfigPatch>) -> Result<(), VaelwayError> {
+        let mut stop = self.shutdown.subscribe();
+        *self.tx.lock().await = Some(tx);
+        self.ready.notify_waiters();
+        if !*stop.borrow() {
+            let _ = stop.changed().await;
+        }
+        Ok(())
+    }
+    async fn health(&self) -> ProviderHealth {
+        ProviderHealth {
+            name: "mock".into(),
+            healthy: true,
+            degraded: false,
+            message: None,
+            last_sync: None,
+        }
+    }
+    async fn shutdown(&self) -> Result<(), VaelwayError> {
+        self.shutdown.send_replace(true);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn invalid_provider_patch_keeps_snapshot_then_recovers_and_admin_override_wins() {
+    let a = backend("blue", StatusCode::OK).await;
+    let dir = TempDir::new().unwrap();
+    let provider = Arc::new(InjectedProvider::new());
+    let mut opts = options(config(&dir, a.addr));
+    opts.extra_providers.push(provider.clone());
+    let running = VaelwayRuntime::start(opts).await.unwrap();
+    let client = client();
+    let proxy = proxy(&running);
+    let original = running.deployments().ledger().latest_revision_id();
+    let mut invalid = ConfigPatch::empty("mock", 250);
+    invalid
+        .routes
+        .insert("bad".into(), HttpRouteConfig::for_service("does-not-exist"));
+    provider.send(invalid).await;
+    until(|| async {
+        running
+            .runtime_control()
+            .provider_health()
+            .await
+            .iter()
+            .any(|h| !h.healthy && h.degraded)
+    })
+    .await;
+    assert_eq!(
+        running.deployments().ledger().latest_revision_id(),
+        original
+    );
+    assert_eq!(
+        client
+            .get(&proxy)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "blue"
+    );
+    let mut valid = ConfigPatch::empty("mock", 250);
+    valid.fragment = json!({"routes":{"api":{"response_headers":{"set":{"x-source":"provider"}}}}});
+    provider.send(valid).await;
+    until(|| async {
+        client
+            .get(&proxy)
+            .send()
+            .await
+            .unwrap()
+            .headers()
+            .get("x-source")
+            .is_some_and(|h| h == "provider")
+    })
+    .await;
+    assert!(running.runtime_control().provider_health().await[0].healthy);
+    let mut admin_cfg = running.runtime_control().current_config().await;
+    admin_cfg
+        .routes
+        .get_mut("api")
+        .unwrap()
+        .response_headers
+        .set
+        .insert("x-source".into(), "admin".into());
+    running
+        .runtime_control()
+        .apply_config_patch("test", "override", admin_cfg)
+        .await
+        .unwrap();
+    provider.send(ConfigPatch::empty("mock", 250)).await;
+    running
+        .runtime_control()
+        .trigger_reload("test")
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get(&proxy).send().await.unwrap().headers()["x-source"],
+        "admin"
+    );
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn https_fallback_tcp_and_failed_admin_bind_cleanup() {
+    let a = backend("tls-blue", StatusCode::OK).await;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = config(&dir, a.addr);
+    cfg.admin.enabled = false;
+    cfg.listeners.get_mut("http").unwrap().protocol = ListenerProtocol::Https;
+    cfg.listeners.get_mut("http").unwrap().tls = true;
+    cfg.tls.fallback_self_signed = true;
+    let running = VaelwayRuntime::start(options(cfg)).await.unwrap();
+    let client = Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    assert_eq!(
+        client
+            .get(format!("https://{}", running.listeners()[0].bind))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "tls-blue"
+    );
+    running.shutdown().await.unwrap();
+
+    let mut cfg = config(&dir, a.addr);
+    cfg.listeners.get_mut("http").unwrap().protocol = ListenerProtocol::Tcp;
+    cfg.routes.clear();
+    cfg.tcp_services.insert(
+        "raw".into(),
+        TcpServiceConfig {
+            listener: "http".into(),
+            require_tls: false,
+            upstreams: vec![upstream(a.addr)],
+            ..Default::default()
+        },
+    );
+    let running = VaelwayRuntime::start(options(cfg)).await.unwrap();
+    assert_eq!(
+        client
+            .get(proxy(&running))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "tls-blue"
+    );
+    running.shutdown().await.unwrap();
+
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = free.local_addr().unwrap();
+    drop(free);
+    let mut cfg = config(&dir, a.addr);
+    cfg.listeners.get_mut("http").unwrap().bind = proxy_addr;
+    cfg.admin.bind = occupied.local_addr().unwrap();
+    assert!(VaelwayRuntime::start(options(cfg)).await.is_err());
+    assert!(
+        TcpListener::bind(proxy_addr).await.is_ok(),
+        "startup failure leaked proxy socket"
+    );
+}
+
+#[tokio::test]
+async fn static_certificate_reload_and_store_sync_keep_both_sources_live() {
+    let backend = backend("secure", StatusCode::OK).await;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = config(&dir, backend.addr);
+    cfg.admin.enabled = false;
+    let listener = cfg.listeners.get_mut("http").unwrap();
+    listener.protocol = ListenerProtocol::Https;
+    listener.tls = true;
+    let first = DevCa::generate_self_signed(&["localhost".into()], 7).unwrap();
+    let second = DevCa::generate_self_signed(&["localhost".into()], 7).unwrap();
+    let cert_path = dir.path().join("static.crt.pem");
+    let key_path = dir.path().join("static.key.pem");
+    tokio::fs::write(&cert_path, &first.cert_chain_pem)
+        .await
+        .unwrap();
+    tokio::fs::write(&key_path, first.private_key_pem.as_bytes())
+        .await
+        .unwrap();
+    cfg.tls.static_certs.push(StaticCertEntry {
+        domains: vec!["localhost".into()],
+        cert_pem: cert_path.clone(),
+        key_pem: key_path.clone(),
+    });
+    let running = VaelwayRuntime::start(options(cfg)).await.unwrap();
+    let url = format!("https://localhost:{}", running.listeners()[0].bind.port());
+    let trusted = |pem: &str| {
+        Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .resolve("localhost", running.listeners()[0].bind)
+            .timeout(Duration::from_secs(2))
+            .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
+            .build()
+            .unwrap()
+    };
+    assert!(
+        trusted(&first.cert_chain_pem)
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    tokio::fs::write(cert_path, &second.cert_chain_pem)
+        .await
+        .unwrap();
+    tokio::fs::write(key_path, second.private_key_pem.as_bytes())
+        .await
+        .unwrap();
+    running
+        .runtime_control()
+        .trigger_reload("test")
+        .await
+        .unwrap();
+    assert!(
+        trusted(&second.cert_chain_pem)
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(
+        trusted(&first.cert_chain_pem)
+            .get(&url)
+            .send()
+            .await
+            .is_err()
+    );
+    let other = DevCa::generate_self_signed(&["other.local".into()], 7).unwrap();
+    let client = Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(2))
+        .resolve("other.local", running.listeners()[0].bind)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(other.cert_chain_pem.as_bytes()).unwrap(),
+        )
+        .build()
+        .unwrap();
+    let other_url = format!(
+        "https://other.local:{}/",
+        running.listeners()[0].bind.port()
+    );
+    running.cert_store().put(other).await.unwrap();
+    until(|| async { client.get(&other_url).send().await.is_ok() }).await;
+    running.cert_store().delete("other.local").await.unwrap();
+    until(|| async { client.get(&other_url).send().await.is_err() }).await;
+    assert!(
+        trusted(&second.cert_chain_pem)
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Exercise the entire deployment/reload transaction in order.
+async fn staged_endpoints_and_promoted_weights_survive_file_membership_changes() {
+    let a = backend("blue", StatusCode::OK).await;
+    let b = backend("staged-green", StatusCode::OK).await;
+    let dir = TempDir::new().unwrap();
+    let cfg = config(&dir, a.addr);
+    let path = dir.path().join("vaelway.ucl");
+    tokio::fs::write(&path, ucl(&cfg, "initial")).await.unwrap();
+    let running = VaelwayRuntime::start(RuntimeOptions {
+        config_path: Some(path.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let client = client();
+    let proxy = proxy(&running);
+    let admin = admin(&running);
+    post(
+        &client,
+        &admin,
+        "/api/v1/deployments/api/stage",
+        json!({
+            "slot":"green", "upstreams":[{"address":b.addr.to_string()}]
+        }),
+    )
+    .await;
+    until(|| async {
+        running.runtime_control().current_config().await.services["api"].slots["green"].upstreams[0]
+            .address
+            == b.addr.to_string()
+    })
+    .await;
+    post(
+        &client,
+        &admin,
+        "/api/v1/deployments/api/promote",
+        json!({"slot":"green","force":true}),
+    )
+    .await;
+    until(|| async {
+        client
+            .get(&proxy)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            == "staged-green"
+    })
+    .await;
+    // Remove the active slot from the file. API-staged endpoints and operator weights win.
+    let edited = ucl(&cfg, "membership-change")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("slots \"green\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    tokio::fs::write(path, edited).await.unwrap();
+    running
+        .runtime_control()
+        .trigger_reload("test")
+        .await
+        .unwrap();
+    let current = running.runtime_control().current_config().await;
+    assert_eq!(current.services["api"].slots["green"].weight, 100);
+    assert_eq!(
+        current.services["api"].slots["green"].upstreams[0].address,
+        b.addr.to_string()
+    );
+    assert_eq!(
+        client
+            .get(&proxy)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "staged-green"
+    );
+    post(
+        &client,
+        &admin,
+        "/api/v1/deployments/api/shift",
+        json!({"weights":{"blue":50,"green":50},"force":true}),
+    )
+    .await;
+    until(|| async {
+        running.runtime_control().current_config().await.services["api"].slots["blue"].weight == 50
+    })
+    .await;
+    post(
+        &client,
+        &admin,
+        "/api/v1/deployments/api/rollback",
+        json!({}),
+    )
+    .await;
+    until(|| async {
+        running.runtime_control().current_config().await.services["api"].slots["green"].weight
+            == 100
+    })
+    .await;
+    let mut invalid = current;
+    invalid.listeners.get_mut("http").unwrap().bind = "127.0.0.1:12345".parse().unwrap();
+    assert!(
+        running
+            .runtime_control()
+            .apply_config_patch("test", "must restart", invalid)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        client
+            .get(&proxy)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "staged-green"
+    );
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn immediate_shutdown_stops_file_watchers_without_startup_races() {
+    let a = backend("blue", StatusCode::OK).await;
+    let dir = TempDir::new().unwrap();
+    let cfg = config(&dir, a.addr);
+    let path = dir.path().join("vaelway.ucl");
+    tokio::fs::write(&path, ucl(&cfg, "initial")).await.unwrap();
+    for _ in 0..3 {
+        let running = VaelwayRuntime::start(RuntimeOptions {
+            config_path: Some(path.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), running.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

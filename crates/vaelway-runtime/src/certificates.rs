@@ -1,0 +1,220 @@
+//! Live certificate/ACME controller, shared by reloads and the admin API.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use tokio::sync::{Mutex, broadcast, watch};
+use tokio::task::JoinHandle;
+use vaelway_core::VaelwayError;
+use vaelway_core::config::{TlsConfig, VaelwayConfig};
+use vaelway_core::traits::{AcmeAdminController, CertMetadata, CertificateStore};
+use vaelway_tls::{AcmeChallengeRegistry, AcmeClient, AcmeManager, DevCa, DynamicCertResolver};
+
+#[derive(Clone, Debug)]
+pub(crate) struct CertificatePlan {
+    manager: Arc<AcmeManager>,
+    enabled: bool,
+    interval: Duration,
+    tls: TlsConfig,
+}
+
+pub(crate) struct Certificates {
+    current: ArcSwap<AcmeManager>,
+    plans: watch::Sender<CertificatePlan>,
+    pub(crate) resolver: Arc<DynamicCertResolver>,
+    pub(crate) store: Arc<dyn CertificateStore>,
+    challenges: Arc<AcmeChallengeRegistry>,
+    sync: Mutex<()>,
+}
+
+impl std::fmt::Debug for Certificates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Certificates")
+            .field("resolver", &self.resolver)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Certificates {
+    pub(crate) async fn new(
+        cfg: &VaelwayConfig,
+        store: Arc<dyn CertificateStore>,
+        challenges: Arc<AcmeChallengeRegistry>,
+    ) -> Result<Self, VaelwayError> {
+        let resolver = Arc::new(DynamicCertResolver::new_ring());
+        resolver.sync_from_store(store.as_ref()).await?;
+        resolver.load_static_certs(&cfg.tls.static_certs)?;
+        ensure_fallback(&cfg.tls, &resolver, store.as_ref()).await?;
+        let plan = make_plan(cfg, &store, &resolver, &challenges)?;
+        let (plans, _) = watch::channel(plan.clone());
+        Ok(Self {
+            current: ArcSwap::from(plan.manager),
+            plans,
+            resolver,
+            store,
+            challenges,
+            sync: Mutex::new(()),
+        })
+    }
+
+    pub(crate) fn prepare(&self, cfg: &VaelwayConfig) -> Result<CertificatePlan, VaelwayError> {
+        // Preflight file parsing and mTLS construction before publishing anything.
+        let scratch = Arc::new(DynamicCertResolver::new_ring());
+        scratch.load_static_certs(&cfg.tls.static_certs)?;
+        scratch.build_server_config(&cfg.tls, cfg.acme.enabled)?;
+        make_plan(cfg, &self.store, &self.resolver, &self.challenges)
+    }
+
+    pub(crate) async fn apply(
+        &self,
+        cfg: &VaelwayConfig,
+        plan: CertificatePlan,
+    ) -> Result<(), VaelwayError> {
+        let _sync = self.sync.lock().await;
+        self.resolver.sync_from_store(self.store.as_ref()).await?;
+        self.resolver.load_static_certs(&cfg.tls.static_certs)?;
+        ensure_fallback(&cfg.tls, &self.resolver, self.store.as_ref()).await?;
+        self.current.store(plan.manager.clone());
+        self.plans.send_replace(plan);
+        Ok(())
+    }
+
+    pub(crate) fn spawn_store_sync(
+        self: &Arc<Self>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        let certificates = self.clone();
+        let mut events = self.store.subscribe();
+        tokio::spawn(async move {
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => break,
+                    event = events.recv() => {
+                        if matches!(event, Err(broadcast::error::RecvError::Closed)) { break; }
+                        let _sync = certificates.sync.lock().await;
+                        let plan = certificates.plans.borrow().clone();
+                        let result = async {
+                            certificates.resolver.sync_from_store(certificates.store.as_ref()).await?;
+                            // A store-wide resync must not erase configured static certificates.
+                            certificates.resolver.load_static_certs(&plan.tls.static_certs)?;
+                            ensure_fallback(&plan.tls, &certificates.resolver, certificates.store.as_ref()).await
+                        }.await;
+                        if let Err(error) = result {
+                            tracing::error!(%error, "certificate store synchronization failed");
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    pub(crate) async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+        let mut plans = self.plans.subscribe();
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let plan = plans.borrow_and_update().clone();
+            // A new configuration immediately issues missing domains; network work never holds
+            // the runtime mutation lock, and shutdown/reconfiguration cancels in-flight issuance.
+            let renew = async {
+                if let Err(error) = plan.manager.refresh_expiry_metrics().await {
+                    tracing::error!(%error, "certificate expiry sync failed");
+                }
+                if plan.enabled
+                    && let Err(error) = plan.manager.renew_all_due(false).await
+                {
+                    tracing::error!(%error, "ACME renewal failed");
+                }
+                tokio::time::sleep(plan.interval).await;
+            };
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                _ = plans.changed() => {},
+                () = renew => {},
+            }
+        }
+    }
+}
+
+fn make_plan(
+    cfg: &VaelwayConfig,
+    store: &Arc<dyn CertificateStore>,
+    resolver: &Arc<DynamicCertResolver>,
+    challenges: &Arc<AcmeChallengeRegistry>,
+) -> Result<CertificatePlan, VaelwayError> {
+    let dev_ca = if cfg.tls.dev_ca.enabled {
+        Some(Arc::new(DevCa::load_or_create(
+            cfg.state_dir.join("dev-ca"),
+            &cfg.tls.dev_ca,
+        )?))
+    } else {
+        None
+    };
+    let client = if cfg.acme.enabled {
+        Some(Arc::new(AcmeClient::new(
+            cfg.acme.clone(),
+            cfg.state_dir.join("acme"),
+            challenges.clone(),
+            resolver.clone(),
+        )?))
+    } else {
+        None
+    };
+    Ok(CertificatePlan {
+        manager: Arc::new(AcmeManager::new(
+            cfg.acme.clone(),
+            client,
+            store.clone(),
+            resolver.clone(),
+            dev_ca,
+        )),
+        enabled: cfg.acme.enabled,
+        tls: cfg.tls.clone(),
+        interval: cfg
+            .acme
+            .check_interval
+            .as_duration()
+            .max(Duration::from_secs(1)),
+    })
+}
+
+async fn ensure_fallback(
+    cfg: &TlsConfig,
+    resolver: &DynamicCertResolver,
+    store: &dyn CertificateStore,
+) -> Result<(), VaelwayError> {
+    if cfg.fallback_self_signed && store.list().await?.is_empty() && cfg.static_certs.is_empty() {
+        let cert = DevCa::generate_self_signed(&["localhost".into(), "127.0.0.1".into()], 30)?;
+        resolver.set_fallback_from_stored(&cert)?;
+    } else {
+        resolver.set_fallback(None)?;
+    }
+    Ok(())
+}
+
+#[async_trait::async_trait]
+impl AcmeAdminController for Certificates {
+    async fn issue_domains(&self, domains: Vec<String>) -> Result<Vec<CertMetadata>, VaelwayError> {
+        self.current.load_full().issue_domains(domains).await
+    }
+    async fn renew_all_due(&self, force: bool) -> Result<Vec<CertMetadata>, VaelwayError> {
+        self.current.load_full().renew_all_due(force).await
+    }
+    async fn generate_self_signed(
+        &self,
+        domains: Vec<String>,
+        days: u32,
+    ) -> Result<CertMetadata, VaelwayError> {
+        self.current
+            .load_full()
+            .generate_self_signed(domains, days)
+            .await
+    }
+}
