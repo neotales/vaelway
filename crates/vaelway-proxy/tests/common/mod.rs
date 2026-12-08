@@ -108,6 +108,7 @@ impl Running {
         self.stop.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(3), self.engine.wait_for_shutdown())
             .await
+            .unwrap()
             .unwrap();
     }
     pub(crate) fn url(&self, path: &str) -> String {

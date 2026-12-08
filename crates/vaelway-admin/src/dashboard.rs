@@ -41,6 +41,11 @@ pub(crate) fn normalize_base_path(raw: &str) -> Result<String, VaelwayError> {
         )));
     }
     let normalized = with_leading.trim_end_matches('/').to_owned();
+    if vaelway_core::config::normalize_http_path_strict(&normalized)? != normalized {
+        return Err(VaelwayError::Config(
+            "dashboard.base_path must be canonical".into(),
+        ));
+    }
     if normalized.is_empty() || normalized == "/" {
         return Err(VaelwayError::Config(
             "dashboard.base_path cannot be '/'".to_owned(),
@@ -62,9 +67,6 @@ pub(crate) fn validate_dashboard(
         return Err(VaelwayError::Config(format!(
             "admin.metrics_path '{metrics}' collides with a reserved admin route"
         )));
-    }
-    if !dashboard.enabled {
-        return Ok(());
     }
     let base = normalize_base_path(&dashboard.base_path)?;
     if base == "/healthz"
@@ -92,6 +94,37 @@ pub(crate) fn mount_paths(dashboard: &DashboardConfig) -> Option<DashboardPaths>
         js: format!("{base}/app.js"),
         base,
     })
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn disabled_dashboard_cannot_collide_with_api_or_use_noncanonical_paths() {
+        for enabled in [false, true] {
+            for base in [
+                "/",
+                "/api",
+                "/api/v1",
+                "/ui/../api",
+                "/ui/%2e%2e/api",
+                "/ui/..;/api",
+            ] {
+                assert!(
+                    validate_dashboard(
+                        &DashboardConfig {
+                            enabled,
+                            base_path: base.into()
+                        },
+                        &AdminConfig::default()
+                    )
+                    .is_err(),
+                    "{enabled}: {base}"
+                );
+            }
+        }
+    }
 }
 
 /// Concrete dashboard routes derived from [`DashboardConfig::base_path`].

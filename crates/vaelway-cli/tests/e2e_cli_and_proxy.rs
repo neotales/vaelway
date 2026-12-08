@@ -280,6 +280,67 @@ fn offline_validation_errors_doctor_hints_and_explain_rejections() {
     parsed(&cli(dir.path(), &["--json", "--not-a-flag"]), 2);
 }
 
+#[test]
+fn hardening_validate_explain_matchit_ipv6_and_doctor_readonly_certificate_inspection() {
+    let dir = TempDir::new().unwrap();
+    let path = debug_config(dir.path());
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, original.replace("/api/{*rest}", "/{*rest}/tail")).unwrap();
+    let path_arg = path.to_str().unwrap();
+    assert_eq!(
+        parsed(&cli(dir.path(), &["validate", "-c", path_arg, "--json"]), 2)["ok"],
+        false
+    );
+    assert!(
+        !cli(
+            dir.path(),
+            &["explain", "-c", path_arg, "--host", "api.local", "--json"]
+        )
+        .status
+        .success()
+    );
+    fs::write(&path, original.replace("api.local", "[::1]")).unwrap();
+    let explained = parsed(
+        &cli(
+            dir.path(),
+            &[
+                "explain",
+                "-c",
+                path_arg,
+                "--host",
+                "[::1]:8080",
+                "--path",
+                "/api/users",
+                "--json",
+            ],
+        ),
+        0,
+    );
+    assert_eq!(explained["host"], "[::1]");
+    assert_eq!(explained["matched_route"], "api");
+    let certs = dir.path().join("readonly-certs");
+    fs::create_dir(&certs).unwrap();
+    fs::write(
+        &path,
+        format!(
+            r#"
+        state_dir = "{}";
+        tls {{ store {{ type = file; dir = "{}"; age_encrypt = true; }} }}
+    "#,
+            dir.path().join("absent-state").display(),
+            certs.display()
+        ),
+    )
+    .unwrap();
+    let result = cli(dir.path(), &["doctor", "-c", path_arg, "--json"]);
+    assert!(
+        !result.status.success(),
+        "encrypted store without an identity must not be initialized"
+    );
+    assert_eq!(fs::read_dir(certs).unwrap().count(), 0);
+    assert!(!dir.path().join("absent-state").exists());
+}
+
 async fn backend(body: &'static str) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -744,6 +805,7 @@ async fn combined_acme_https_postgres_mysql_redis_logs_and_metrics() {
     mysql_task.await.unwrap();
     let metrics = http
         .get(format!("{admin}/metrics"))
+        .bearer_auth(TOKEN)
         .send()
         .await
         .unwrap()

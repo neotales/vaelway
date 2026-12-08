@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use vaelway_config::{ConfigLoader, LoadOptions};
-use vaelway_core::config::{HeaderMatch, PathRewriteConfig, VaelwayConfig, normalize_http_path};
+use vaelway_core::config::{
+    HeaderMatch, PathRewriteConfig, VaelwayConfig, host_matches_pattern, normalize_http_path,
+    normalize_http_path_strict,
+};
 use vaelway_core::snapshot::{CompiledService, RuntimeSnapshot};
 
 use crate::cli::{Cli, Explain};
@@ -49,15 +52,11 @@ pub(crate) async fn run(args: &Cli, request: &Explain) -> Result<Value> {
 fn explain(config: VaelwayConfig, request: &Explain, origin: &str) -> Result<Value> {
     let method = reqwest::Method::from_bytes(request.method.as_bytes())?;
     ensure!(request.path.starts_with('/'), "--path must start with /");
-    let path = normalize_http_path(request.path.split('?').next().unwrap_or("/"));
-    let host = request
-        .host
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let path = normalize_http_path_strict(request.path.split('?').next().unwrap_or("/"))?;
+    let host = vaelway_runtime::routing_host(&request.host)?;
     let headers: BTreeMap<_, _> = request.header.iter().cloned().collect();
     let snapshot = RuntimeSnapshot::compile("explain", 1, config, &BTreeMap::new())?;
+    vaelway_runtime::CompiledRouter::new(std::sync::Arc::new(snapshot.clone()))?;
     let bucket = snapshot
         .http_hosts
         .exact
@@ -67,9 +66,7 @@ fn explain(config: VaelwayConfig, request: &Explain, origin: &str) -> Result<Val
                 .http_hosts
                 .wildcards
                 .iter()
-                .find(|(pattern, _)| {
-                    host.ends_with(&pattern[1..]) && host.len() > pattern.len() - 1
-                })
+                .find(|(pattern, _)| host_matches_pattern(&host, pattern))
                 .map(|(_, bucket)| bucket)
         })
         .unwrap_or(&snapshot.http_hosts.fallback);
@@ -80,14 +77,10 @@ fn explain(config: VaelwayConfig, request: &Explain, origin: &str) -> Result<Val
         let selected = bucket.routes.iter().find(|route| &route.name == name);
         if selected.is_none() {
             let host_matches = route.hosts.is_empty()
-                || route.hosts.iter().any(|pattern| {
-                    let pattern = pattern.to_ascii_lowercase();
-                    pattern == "*"
-                        || pattern == host
-                        || pattern.strip_prefix('*').is_some_and(|suffix| {
-                            host.ends_with(suffix) && host.len() > suffix.len()
-                        })
-                });
+                || route
+                    .hosts
+                    .iter()
+                    .any(|pattern| host_matches_pattern(&host, pattern));
             reasons.push(if host_matches {
                 "host: shadowed by a more-specific host bucket".to_owned()
             } else {

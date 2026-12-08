@@ -88,7 +88,7 @@ async fn tls<S: AsyncRead + AsyncWrite + Unpin>(
     })
     .unwrap())
     .clone();
-    config.alpn_protocols.clear();
+    config.alpn_protocols = vec![b"postgresql".to_vec()];
     TlsConnector::from(Arc::new(config))
         .connect(ServerName::try_from(host.to_owned()).unwrap(), stream)
         .await
@@ -183,7 +183,13 @@ async fn postgres_gss_sslrequest_and_pg17_direct_tls() {
     assert_eq!(stream.read_u8().await.unwrap(), b'S');
     ping(&mut tls(stream, "localhost").await, b"PONG").await;
     let stream = TcpStream::connect(proxy.address).await.unwrap();
-    ping(&mut tls(stream, "localhost").await, b"PONG").await;
+    let mut direct = tls(stream, "localhost").await;
+    assert_eq!(
+        direct.get_ref().1.alpn_protocol(),
+        Some(b"postgresql".as_slice())
+    );
+    ping(&mut direct, b"PONG").await;
+    drop(direct);
     proxy.shutdown().await;
     backend.abort();
 }
@@ -331,7 +337,10 @@ fn backend_acceptor() -> TlsAcceptor {
     resolver.set_fallback_from_stored(&cert).unwrap();
     TlsAcceptor::from(
         resolver
-            .build_server_config_with_alpn(&vaelway_core::config::TlsConfig::default(), vec![])
+            .build_server_config_with_alpn(
+                &vaelway_core::config::TlsConfig::default(),
+                vec![b"postgresql".to_vec()],
+            )
             .unwrap(),
     )
 }
@@ -350,7 +359,14 @@ async fn postgres_upstream_sslrequest_and_direct_reencryption() {
                 assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
                 stream.write_all(b"S").await.unwrap();
             }
-            exchange_backend(&mut acceptor.accept(stream).await.unwrap(), b"PONG").await;
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            if direct {
+                assert_eq!(
+                    stream.get_ref().1.alpn_protocol(),
+                    Some(b"postgresql".as_slice())
+                );
+            }
+            exchange_backend(&mut stream, b"PONG").await;
         });
         let mut config = config(address, TcpTlsMode::Postgres);
         config.tcp_services.get_mut("db").unwrap().upstream_tls = UpstreamTlsConfig {

@@ -92,7 +92,15 @@ async fn healthz() -> Json<Value> {
 
 #[allow(clippy::unused_async)]
 async fn readyz(State(state): State<Arc<AdminState>>) -> ResponseLike {
-    if state.ready.load(Ordering::Relaxed) {
+    if state.ready.load(Ordering::Relaxed)
+        && state
+            .proxy_status
+            .snapshot_status()
+            .await
+            .listeners
+            .iter()
+            .all(|listener| listener.listening)
+    {
         ResponseLike::Ready
     } else {
         ResponseLike::NotReady
@@ -117,8 +125,16 @@ impl axum::response::IntoResponse for ResponseLike {
     }
 }
 
-#[allow(clippy::unused_async)]
 async fn metrics(State(state): State<Arc<AdminState>>) -> axum::response::Response {
+    if !state
+        .runtime
+        .current_config()
+        .await
+        .observability
+        .prometheus_enabled
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     text_response(PROMETHEUS_CONTENT_TYPE, state.metrics.render())
 }
 
@@ -311,6 +327,7 @@ async fn stage_slot(
     Path(service): Path<String>,
     Json(mut body): Json<StageSlotRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    body.actor = Some(meta.actor.id.clone());
     apply_header_reason(&mut body.reason, &headers);
     let path = format!("/api/v1/deployments/{service}/stage");
     let result = stage_now(&state, &meta, &service, body).await;
@@ -347,6 +364,7 @@ async fn shift_weights(
     Path(service): Path<String>,
     Json(mut body): Json<ShiftWeightsRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    body.actor = Some(meta.actor.id.clone());
     apply_header_reason(&mut body.reason, &headers);
     let path = format!("/api/v1/deployments/{service}/shift");
     let result = shift_now(&state, &meta, &service, body).await;
@@ -383,6 +401,7 @@ async fn promote_slot(
     Path(service): Path<String>,
     Json(mut body): Json<PromoteSlotRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    body.actor = Some(meta.actor.id.clone());
     apply_header_reason(&mut body.reason, &headers);
     let path = format!("/api/v1/deployments/{service}/promote");
     let result = promote_now(&state, &meta, &service, body).await;
@@ -419,6 +438,7 @@ async fn rollback_service(
     Path(service): Path<String>,
     Json(mut body): Json<RollbackRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    body.actor = Some(meta.actor.id.clone());
     apply_header_reason(&mut body.reason, &headers);
     let path = format!("/api/v1/deployments/{service}/rollback");
     let result = rollback_service_now(&state, &meta, &service, body).await;

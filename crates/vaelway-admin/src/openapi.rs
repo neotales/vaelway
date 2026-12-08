@@ -84,8 +84,8 @@ fn insert_probe_paths(paths: &mut Map<String, Value>) {
         "/readyz".to_owned(),
         json!({
             "get": public_op("readyz", "Readiness probe.", json!({
-                "200": ok_status("Service is ready.", json!({"type": "object", "properties": {"status": {"const": "ready"}}})),
-                "503": ok_status("Service is not ready.", json!({"type": "object", "properties": {"status": {"const": "not_ready"}}}))
+                "200": response_object("Service is ready.", json!({"type": "object", "properties": {"status": {"const": "ready"}}})),
+                "503": response_object("Service is not ready.", json!({"type": "object", "properties": {"status": {"const": "not_ready"}}}))
             }))
         }),
     );
@@ -96,8 +96,8 @@ fn insert_probe_paths(paths: &mut Map<String, Value>) {
                 "operationId": "metrics",
                 "tags": ["status"],
                 "summary": "Prometheus 0.0.4 text exposition.",
-                "description": "Served at admin.metrics_path (default /metrics). Open on loopback; otherwise follows configured auth.",
-                "security": [],
+                "description": "Mounted at admin.metrics_path when Prometheus is enabled. Requires configured credentials, including on loopback.",
+                "security": security(),
                 "responses": {
                     "200": {
                         "description": "Prometheus text exposition.",
@@ -120,7 +120,7 @@ fn insert_read_paths(paths: &mut Map<String, Value>) {
     );
     paths.insert(
         "/api/v1/schema/config".to_owned(),
-        json!({ "get": secured_op("configSchema", "JSON Schema 2020-12 for VaelwayConfig.", ok_json("Config schema.", json!({"$ref": "#/components/schemas/VaelwayConfig"}))) }),
+        json!({ "get": secured_op("configSchema", "JSON Schema 2020-12 for VaelwayConfig.", ok_json("Config schema.", json!({"type": "object", "additionalProperties": true}))) }),
     );
     paths.insert(
         "/api/v1/status".to_owned(),
@@ -313,7 +313,24 @@ fn insert_cert_and_audit_paths(paths: &mut Map<String, Value>) {
 
 fn components() -> Value {
     let mut schemas = schema_objects();
-    schemas.insert("VaelwayConfig".to_owned(), vaelway_config_json_schema());
+    let mut config = vaelway_config_json_schema();
+    rewrite_config_refs(&mut config);
+    if let Some(defs) = config.get("$defs").and_then(Value::as_object) {
+        schemas.extend(
+            defs.iter()
+                .map(|(name, schema)| (name.clone(), schema.clone())),
+        );
+    }
+    if let Some(object) = config.as_object_mut() {
+        // Embedded references resolve against the OpenAPI document, not the standalone schema URI.
+        object.remove("$id");
+        object.remove("$defs");
+    }
+    let mut service = schemas["ServiceConfig"].clone();
+    service["properties"]["name"] = json!({"type": "string"});
+    schemas.insert("ServiceView".into(), service);
+    schemas.extend(health_schemas());
+    schemas.insert("VaelwayConfig".to_owned(), config);
     json!({
         "securitySchemes": {
             "bearerAuth": {
@@ -331,6 +348,61 @@ fn components() -> Value {
         },
         "schemas": schemas
     })
+}
+
+fn rewrite_config_refs(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(reference)) = map.get_mut("$ref") {
+                *reference = reference.replace("#/$defs/", "#/components/schemas/");
+            }
+            for value in map.values_mut() {
+                rewrite_config_refs(value);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rewrite_config_refs(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn health_schemas() -> Map<String, Value> {
+    serde_json::from_value(json!({
+        "ListenerStatus": {
+            "type":"object", "properties": {
+                "name":{"type":"string"}, "bind":{"type":"string"}, "protocol":{"type":"string"},
+                "tls":{"type":"boolean"}, "active_connections":{"type":"integer"}, "listening":{"type":"boolean"}
+            }
+        },
+        "ProviderHealth": {
+            "type":"object", "properties": {
+                "name":{"type":"string"}, "healthy":{"type":"boolean"}, "degraded":{"type":"boolean"},
+                "message":{"type":["string","null"]}, "last_sync":{"type":["string","null"],"format":"date-time"}
+            }
+        },
+        "UpstreamHealthReport": {
+            "type":"object", "properties": {
+                "address":{"type":"string"}, "healthy":{"type":"boolean"}, "active_connections":{"type":"integer"},
+                "consecutive_failures":{"type":"integer"}, "circuit_state":{"type":"string"},
+                "last_error":{"type":["string","null"]}, "last_checked":{"type":["string","null"],"format":"date-time"}
+            }
+        },
+        "SlotStatusReport": {
+            "type":"object", "properties": {
+                "name":{"type":"string"}, "weight":{"type":"integer"}, "generation":{"type":"integer"},
+                "upstreams":{"type":"array","items":{"$ref":"#/components/schemas/UpstreamHealthReport"}}
+            }
+        },
+        "ServiceHealthReport": {
+            "type":"object", "properties": {
+                "name":{"type":"string"}, "protocol":{"type":"string"}, "lb":{"type":"string"},
+                "slots":{"type":"array","items":{"$ref":"#/components/schemas/SlotStatusReport"}}
+            }
+        }
+    })).expect("schema map")
 }
 
 fn schema_objects() -> Map<String, Value> {
@@ -388,7 +460,7 @@ fn error_and_status_schemas() -> Map<String, Value> {
         "ReasonBody".to_owned(),
         json!({
             "type": "object",
-            "properties": { "reason": { "type": "string" } }
+            "properties": { "reason": { "type": ["string", "null"] } }
         }),
     );
     schemas.insert(
@@ -401,8 +473,12 @@ fn error_and_status_schemas() -> Map<String, Value> {
                 "generation": { "type": "integer" },
                 "uptime_secs": { "type": "integer" },
                 "version": { "type": "string" },
-                "provider_health": { "type": "array", "items": { "type": "object" } },
-                "listeners": { "type": "array", "items": { "type": "object" } }
+                "started_at": { "type": "string", "format": "date-time" },
+                "total_routes": { "type": "integer" },
+                "total_services": { "type": "integer" },
+                "total_tcp_services": { "type": "integer" },
+                "provider_health": { "type": "array", "items": { "$ref": "#/components/schemas/ProviderHealth" } },
+                "listeners": { "type": "array", "items": { "$ref": "#/components/schemas/ListenerStatus" } }
             }
         }),
     );
@@ -433,7 +509,8 @@ fn error_and_status_schemas() -> Map<String, Value> {
                 "paths": { "type": "array", "items": { "type": "string" } },
                 "methods": { "type": "array", "items": { "type": "string" } },
                 "service": { "type": "string" },
-                "priority": { "type": "integer" }
+                "priority": { "type": "integer" },
+                "websocket": { "type": "boolean" }
             }
         }),
     );
@@ -443,8 +520,8 @@ fn error_and_status_schemas() -> Map<String, Value> {
             "type": "object",
             "required": ["services", "upstream_health"],
             "properties": {
-                "services": { "type": "array", "items": { "type": "object" } },
-                "upstream_health": { "type": "array", "items": { "type": "object" } }
+                "services": { "type": "array", "items": { "$ref": "#/components/schemas/ServiceView" } },
+                "upstream_health": { "type": "array", "items": { "$ref": "#/components/schemas/ServiceHealthReport" } }
             }
         }),
     );
@@ -457,7 +534,7 @@ fn error_and_status_schemas() -> Map<String, Value> {
                 "service": { "type": "string" },
                 "state": { "type": "string" },
                 "weights": { "type": "object", "additionalProperties": { "type": "integer" } },
-                "slots": { "type": "object" },
+                "slots": { "type": "object", "additionalProperties": { "$ref": "#/components/schemas/SlotConfig" } },
                 "watch": { "type": ["object", "null"] },
                 "last_revision_id": { "type": ["string", "null"] }
             }
@@ -481,7 +558,10 @@ fn deployment_and_cert_schemas() -> Map<String, Value> {
                 "reason": { "type": "string" },
                 "service": { "type": ["string", "null"] },
                 "previous_weights": { "type": ["object", "null"] },
-                "new_weights": { "type": ["object", "null"] }
+                "new_weights": { "type": ["object", "null"] },
+                "timestamp": { "type": "string", "format": "date-time" },
+                "config_snapshot": { "type": ["object", "null"] },
+                "deployment_snapshot": { "type": ["object", "null"] }
             }
         }),
     );
@@ -492,9 +572,9 @@ fn deployment_and_cert_schemas() -> Map<String, Value> {
             "required": ["slot", "upstreams"],
             "properties": {
                 "slot": { "type": "string" },
-                "upstreams": { "type": "array", "items": { "type": "object" } },
-                "actor": { "type": "string" },
-                "reason": { "type": "string" }
+                "upstreams": { "type": "array", "items": { "$ref": "#/components/schemas/UpstreamConfig" } },
+                "actor": { "type": ["string", "null"], "description": "Ignored by HTTP handlers; authenticated identity is authoritative." },
+                "reason": { "type": ["string", "null"] }
             }
         }),
     );
@@ -504,9 +584,9 @@ fn deployment_and_cert_schemas() -> Map<String, Value> {
         "properties": {
             "weights": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 100 } },
             "force": { "type": "boolean", "default": false },
-            "actor": { "type": "string" },
-            "reason": { "type": "string" },
-            "auto_rollback": { "type": "object" }
+            "actor": { "type": ["string", "null"] },
+            "reason": { "type": ["string", "null"] },
+            "auto_rollback": { "anyOf": [{ "$ref": "#/components/schemas/AutoRollbackConfig" }, { "type": "null" }] }
         }
     }));
     schemas.insert(
@@ -517,9 +597,9 @@ fn deployment_and_cert_schemas() -> Map<String, Value> {
             "properties": {
                 "slot": { "type": "string" },
                 "force": { "type": "boolean", "default": false },
-                "actor": { "type": "string" },
-                "reason": { "type": "string" },
-                "auto_rollback": { "type": "object" }
+                "actor": { "type": ["string", "null"] },
+                "reason": { "type": ["string", "null"] },
+                "auto_rollback": { "anyOf": [{ "$ref": "#/components/schemas/AutoRollbackConfig" }, { "type": "null" }] }
             }
         }),
     );
@@ -528,9 +608,9 @@ fn deployment_and_cert_schemas() -> Map<String, Value> {
         json!({
             "type": "object",
             "properties": {
-                "revision_id": { "type": "string" },
-                "actor": { "type": "string" },
-                "reason": { "type": "string" }
+                "revision_id": { "type": ["string", "null"] },
+                "actor": { "type": ["string", "null"] },
+                "reason": { "type": ["string", "null"] }
             }
         }),
     );
@@ -625,7 +705,7 @@ fn mutation_op(
         "tags": ["config"],
         "summary": summary,
         "security": security(),
-        "requestBody": json_body(request_schema),
+        "requestBody": json_body(request_schema, operation_id),
         "responses": with_errors(ok_json("Mutation accepted.", response_schema))
     })
 }
@@ -648,15 +728,15 @@ fn path_mutation(
             "required": true,
             "schema": { "type": "string" }
         }],
-        "requestBody": json_body(request_schema),
+        "requestBody": json_body(request_schema, operation_id),
         "responses": with_errors(ok_json("Mutation accepted.", response_schema))
     })
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn json_body(schema: Value) -> Value {
+fn json_body(schema: Value, operation_id: &str) -> Value {
     json!({
-        "required": false,
+        "required": !matches!(operation_id, "reloadConfig" | "rollbackRevision" | "renewCerts"),
         "content": {
             "application/json": { "schema": schema }
         }
@@ -665,14 +745,12 @@ fn json_body(schema: Value) -> Value {
 
 #[allow(clippy::needless_pass_by_value)]
 fn ok_json(description: &str, schema: Value) -> Value {
-    json!({
-        "200": {
-            "description": description,
-            "content": {
-                "application/json": { "schema": schema }
-            }
-        }
-    })
+    json!({ "200": response_object(description, schema) })
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn response_object(description: &str, schema: Value) -> Value {
+    json!({ "description": description, "content": { "application/json": { "schema": schema } } })
 }
 
 fn ok_status(description: &str, schema: Value) -> Value {
@@ -730,5 +808,52 @@ mod tests {
         for path in DOCUMENTED_PATHS {
             assert!(paths.contains_key(*path), "missing OpenAPI path {path}");
         }
+    }
+
+    #[test]
+    fn every_embedded_schema_reference_resolves_and_nullable_requests_match_wire_dtos() {
+        fn walk(value: &serde_json::Value, spec: &serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if let Some(reference) = map.get("$ref").and_then(serde_json::Value::as_str) {
+                        assert!(
+                            spec.pointer(reference.strip_prefix('#').unwrap()).is_some(),
+                            "{reference}"
+                        );
+                    }
+                    for value in map.values() {
+                        walk(value, spec);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for value in items {
+                        walk(value, spec);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let spec = build_openapi_spec();
+        walk(&spec, &spec);
+        for schema in [
+            "StageSlotRequest",
+            "ShiftWeightsRequest",
+            "PromoteSlotRequest",
+            "RollbackRequest",
+        ] {
+            let properties = &spec["components"]["schemas"][schema]["properties"];
+            assert_eq!(
+                properties["actor"]["type"],
+                serde_json::json!(["string", "null"])
+            );
+            assert_eq!(
+                properties["reason"]["type"],
+                serde_json::json!(["string", "null"])
+            );
+        }
+        assert_eq!(
+            spec["components"]["schemas"]["CertView"]["properties"]["not_after"]["format"],
+            "date-time"
+        );
     }
 }

@@ -9,3 +9,4 @@ pub mod runtime;
 pub use runtime::{
     RunningVaelway, RuntimeHandle, RuntimeOptions, VaelwayRuntime, run_until_signal,
 };
+pub use vaelway_proxy::{CompiledRouter, l7::routing_host};

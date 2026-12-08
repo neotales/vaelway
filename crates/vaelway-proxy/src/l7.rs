@@ -17,13 +17,13 @@ use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use neotales_resilience::{GcraRateLimiter, InMemoryRateLimitStore, Permit, RateLimit};
+use neotales_resilience::{GcraRateLimiter, Permit, RateLimit};
 use neotales_resilience_http::{may_retry_method, retry_after, retry_status};
 use neotales_retry::{Delay, RetryPolicy};
 use time::OffsetDateTime;
 use vaelway_core::config::{
     HeaderMatch, HeaderMutationConfig, HealthCheckConfig, JwtAuthConfig, RateLimitKeyBy,
-    UpstreamProtocol, normalize_http_path,
+    UpstreamProtocol, host_matches_pattern, normalize_http_path_strict,
 };
 use vaelway_core::error::VaelwayError;
 use vaelway_core::snapshot::{
@@ -32,9 +32,10 @@ use vaelway_core::snapshot::{
 use vaelway_observability::{AccessLogEntry, SpanKind, SpanRecord, SpanStatusCode, TraceContext};
 use vaelx_auth_verify::TokenVerifier;
 
-use crate::engine::ProxyEngine;
+use crate::engine::{ActiveGeneration, ProxyEngine};
 use crate::health::SelectedUpstream;
 use crate::l4::{connect, io_error};
+use crate::rate_limit::BoundedRateLimitStore;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
@@ -66,6 +67,14 @@ fn insert(headers: &mut HeaderMap, name: &str, value: &str) {
     if let (Ok(name), Ok(value)) = (HeaderName::try_from(name), HeaderValue::try_from(value)) {
         headers.insert(name, value);
     }
+}
+
+/// Parses an HTTP authority using the same rules as production host routing.
+pub fn routing_host(authority: &str) -> Result<String, VaelwayError> {
+    authority
+        .parse::<http::uri::Authority>()
+        .map(|a| a.host().to_ascii_lowercase())
+        .map_err(|error| VaelwayError::Config(format!("invalid host authority: {error}")))
 }
 
 #[derive(Debug)]
@@ -185,14 +194,11 @@ impl CompiledRouter {
             .or_else(|| {
                 self.wildcards
                     .iter()
-                    .find(|(pattern, _)| {
-                        let suffix = &pattern[1..];
-                        host.ends_with(suffix) && host.len() > suffix.len()
-                    })
+                    .find(|(pattern, _)| host_matches_pattern(&host, pattern))
                     .map(|(_, b)| b)
             })
             .unwrap_or(&self.fallback);
-        bucket.find(&normalize_http_path(path), method, headers)
+        bucket.find(&strict_request_path(path).ok()?, method, headers)
     }
 }
 
@@ -204,6 +210,7 @@ pub fn forwarded_headers(
     tls: bool,
     host: &str,
 ) -> IpAddr {
+    let peer = normalize_ip(peer);
     let is_trusted = trusted.iter().any(|net| net.contains(&peer));
     let chain = is_trusted
         .then(|| header(headers, "x-forwarded-for"))
@@ -218,32 +225,26 @@ pub fn forwarded_headers(
             let Ok(ip) = hop.trim().parse::<IpAddr>() else {
                 break;
             };
-            client = ip;
+            client = normalize_ip(ip);
         }
     }
-    if !is_trusted {
-        for name in [
-            "x-forwarded-for",
-            "x-forwarded-proto",
-            "x-forwarded-host",
-            "forwarded",
-        ] {
-            headers.remove(name);
-        }
-    }
+    headers.remove("forwarded");
     let value = chain.map_or_else(|| peer.to_string(), |chain| format!("{chain}, {peer}"));
     insert(headers, "x-forwarded-for", &value);
-    if !is_trusted || !headers.contains_key("x-forwarded-proto") {
-        insert(
-            headers,
-            "x-forwarded-proto",
-            if tls { "https" } else { "http" },
-        );
-    }
-    if !is_trusted || !headers.contains_key("x-forwarded-host") {
-        insert(headers, "x-forwarded-host", host);
-    }
+    insert(
+        headers,
+        "x-forwarded-proto",
+        if tls { "https" } else { "http" },
+    );
+    insert(headers, "x-forwarded-host", host);
     client
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
 }
 
 fn mutate(headers: &mut HeaderMap, config: &HeaderMutationConfig) {
@@ -263,7 +264,7 @@ fn mutate(headers: &mut HeaderMap, config: &HeaderMutationConfig) {
     }
 }
 
-fn hop_headers(headers: &mut HeaderMap, upgrade: bool) {
+fn hop_headers(headers: &mut HeaderMap, upgrade: bool, protected: &[HeaderName]) {
     let connection: Vec<_> = headers
         .get_all("connection")
         .iter()
@@ -272,7 +273,7 @@ fn hop_headers(headers: &mut HeaderMap, upgrade: bool) {
         .map(|s| s.trim().to_ascii_lowercase())
         .collect();
     for name in connection {
-        if !upgrade || name != "upgrade" {
+        if (!upgrade || name != "upgrade") && !protected.iter().any(|p| p.as_str() == name) {
             headers.remove(name);
         }
     }
@@ -282,6 +283,7 @@ fn hop_headers(headers: &mut HeaderMap, upgrade: bool) {
         "proxy-authorization",
         "proxy-connection",
         "transfer-encoding",
+        "content-length",
     ] {
         headers.remove(name);
     }
@@ -295,8 +297,8 @@ fn hop_headers(headers: &mut HeaderMap, upgrade: bool) {
     }
 }
 
-fn rewrite(route: &CompiledRoute, path: &str) -> String {
-    let mut path = normalize_http_path(path);
+fn rewrite(route: &CompiledRoute, path: &str) -> Result<String, ()> {
+    let mut path = normalize_http_path_strict(path).map_err(|_| ())?;
     if let Some(rewrite) = &route.rewrite {
         if let Some(prefix) = &rewrite.strip_prefix
             && (path == *prefix
@@ -322,9 +324,9 @@ fn rewrite(route: &CompiledRoute, path: &str) -> String {
         }
     }
     if path.is_empty() {
-        "/".into()
+        Ok("/".into())
     } else {
-        normalize_http_path(&path)
+        normalize_http_path_strict(&path).map_err(|_| ())
     }
 }
 
@@ -482,7 +484,8 @@ pub(crate) async fn probe(
     address: &str,
     config: &HealthCheckConfig,
 ) -> bool {
-    let uri = format!("http://{address}{}", config.path);
+    let scheme = upstream_scheme(service);
+    let uri = format!("{scheme}://{address}{}", config.path);
     let Ok(mut request) = Request::builder().uri(uri).body(full("")) else {
         return false;
     };
@@ -496,15 +499,58 @@ pub(crate) async fn probe(
     })
 }
 
+fn upstream_scheme(service: &CompiledService) -> &'static str {
+    if service.protocol == UpstreamProtocol::Https || service.tls_upstream.enabled {
+        "https"
+    } else {
+        "http"
+    }
+}
+
+fn valid_framing(headers: &HeaderMap) -> bool {
+    let mut expected = None;
+    for value in headers.get_all("content-length") {
+        let Ok(value) = value.to_str() else {
+            return false;
+        };
+        for length in value.split(',') {
+            let length = length.trim();
+            if length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            let Ok(length) = length.parse::<u64>() else {
+                return false;
+            };
+            if expected.is_some_and(|old| old != length) {
+                return false;
+            }
+            expected = Some(length);
+        }
+    }
+    expected.is_none() || !headers.contains_key("transfer-encoding")
+}
+
+fn valid_websocket(headers: &HeaderMap) -> bool {
+    header(headers, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        && header(headers, "sec-websocket-key").is_some_and(|v| !v.trim().is_empty())
+        && header(headers, "sec-websocket-version").as_deref() == Some("13")
+        && headers
+            .get_all("connection")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|v| v.trim().eq_ignore_ascii_case("upgrade"))
+}
+
 #[derive(Debug)]
 pub(crate) struct Middleware {
-    limiter: GcraRateLimiter<InMemoryRateLimitStore>,
+    limiter: GcraRateLimiter<BoundedRateLimitStore>,
     jwks: tokio::sync::Mutex<BTreeMap<String, (Instant, TokenVerifier)>>,
 }
 impl Default for Middleware {
     fn default() -> Self {
         Self {
-            limiter: GcraRateLimiter::new(InMemoryRateLimitStore::new()),
+            limiter: GcraRateLimiter::new(BoundedRateLimitStore::default()),
             jwks: tokio::sync::Mutex::new(BTreeMap::new()),
         }
     }
@@ -592,6 +638,7 @@ impl Middleware {
         headers: &mut HeaderMap,
         ip: IpAddr,
     ) -> Result<(), Response<ProxyBody>> {
+        let ip = normalize_ip(ip);
         if let Some(filter) = &route.ip_filter
             && (filter.deny.iter().any(|net| net.contains(&ip))
                 || (!filter.allow.is_empty() && !filter.allow.iter().any(|net| net.contains(&ip))))
@@ -813,7 +860,8 @@ pub(crate) async fn handle(
     peer: SocketAddr,
     listener: CompiledListener,
 ) -> Result<Response<ProxyBody>, Infallible> {
-    let router = engine.router.load_full();
+    let generation = engine.active.load_full();
+    let router = &generation.router;
     let started = Instant::now();
     let wall = SystemTime::now();
     let method = request.method().clone();
@@ -821,7 +869,9 @@ pub(crate) async fn handle(
         || header(request.headers(), "host").unwrap_or_default(),
         ToString::to_string,
     );
-    let path = normalize_http_path(request.uri().path());
+    let Ok(path) = strict_request_path(request.uri().path()) else {
+        return Ok(response(StatusCode::BAD_REQUEST, "invalid path"));
+    };
     let mut headers = request.headers().clone();
     let ip = forwarded_headers(
         &mut headers,
@@ -842,7 +892,7 @@ pub(crate) async fn handle(
         request,
         peer,
         listener.clone(),
-        router,
+        generation,
         started,
         wall,
     )
@@ -918,16 +968,29 @@ async fn dispatch(
     mut request: Request<Incoming>,
     peer: SocketAddr,
     listener: CompiledListener,
-    router: Arc<CompiledRouter>,
+    generation: Arc<ActiveGeneration>,
     started: Instant,
     wall: SystemTime,
 ) -> Result<Response<ProxyBody>, Infallible> {
-    let snapshot = &router.snapshot;
+    let router = &generation.router;
+    let snapshot = &generation.snapshot;
     let tls = listener.tls;
     let host = request.uri().authority().map_or_else(
         || header(request.headers(), "host").unwrap_or_default(),
         ToString::to_string,
     );
+    let Ok(authority) = host.parse::<http::uri::Authority>() else {
+        return Ok(response(StatusCode::BAD_REQUEST, "invalid host"));
+    };
+    if host.contains('@') {
+        return Ok(response(StatusCode::BAD_REQUEST, "invalid host"));
+    }
+    let Ok(path) = strict_request_path(request.uri().path()) else {
+        return Ok(response(StatusCode::BAD_REQUEST, "invalid path"));
+    };
+    if !valid_framing(request.headers()) {
+        return Ok(response(StatusCode::BAD_REQUEST, "ambiguous framing"));
+    }
     if request.method() == Method::GET
         && let Some(token) = request
             .uri()
@@ -944,10 +1007,15 @@ async fn dispatch(
         return Ok(res);
     }
     if !tls && let Some(port) = listener.redirect_https_port {
-        let authority = host.parse::<http::uri::Authority>();
-        let Ok(authority) = authority else {
-            return Ok(response(StatusCode::BAD_REQUEST, "invalid host"));
-        };
+        if !snapshot.config.routes.values().any(|route| {
+            route.hosts.is_empty()
+                || route
+                    .hosts
+                    .iter()
+                    .any(|pattern| host_matches_pattern(authority.host(), pattern))
+        }) {
+            return Ok(response(StatusCode::BAD_REQUEST, "unknown host"));
+        }
         let target = format!(
             "https://{}{}{}",
             authority.host(),
@@ -965,6 +1033,50 @@ async fn dispatch(
         insert(res.headers_mut(), "location", &target);
         return Ok(res);
     }
+    let route_host = authority.host();
+    let Some(route) = router.route(route_host, &path, request.method(), request.headers()) else {
+        return Ok(response(StatusCode::NOT_FOUND, "not found"));
+    };
+    let upgrade_requested = request.headers().contains_key("upgrade");
+    let upgrade = route.websocket && valid_websocket(request.headers());
+    if route.websocket && upgrade_requested && !upgrade {
+        return Ok(response(
+            StatusCode::BAD_REQUEST,
+            "invalid websocket upgrade",
+        ));
+    }
+    let content_length =
+        header(request.headers(), "content-length").and_then(|v| v.parse::<u64>().ok());
+    // Strip caller-controlled connection tokens before injecting trusted metadata.
+    // Protected input headers remain available to routing/authentication.
+    let mut protected: Vec<HeaderName> = [
+        "host",
+        "authorization",
+        "cookie",
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+        "sec-websocket-key",
+        "sec-websocket-version",
+    ]
+    .into_iter()
+    .map(HeaderName::from_static)
+    .collect();
+    protected.extend(
+        route
+            .request_headers
+            .set
+            .keys()
+            .filter_map(|name| name.parse().ok()),
+    );
+    if let Some(auth) = &route.jwt_auth {
+        protected.extend(
+            auth.forward_claims_headers
+                .values()
+                .filter_map(|name| name.parse().ok()),
+        );
+    }
+    hop_headers(request.headers_mut(), upgrade, &protected);
     let ip = forwarded_headers(
         request.headers_mut(),
         peer.ip(),
@@ -972,13 +1084,6 @@ async fn dispatch(
         tls,
         &host,
     );
-    let path = normalize_http_path(request.uri().path());
-    let route_host = host
-        .parse::<http::uri::Authority>()
-        .map_or_else(|_| host.clone(), |a| a.host().to_owned());
-    let Some(route) = router.route(&route_host, &path, request.method(), request.headers()) else {
-        return Ok(response(StatusCode::NOT_FOUND, "not found"));
-    };
     if let Err(res) = engine
         .middleware
         .security(route, request.headers_mut(), ip)
@@ -992,25 +1097,16 @@ async fn dispatch(
             "service unavailable",
         ));
     };
-    if header(request.headers(), "content-length")
-        .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|n| n > route.max_body_bytes)
-    {
+    if content_length.is_some_and(|n| n > route.max_body_bytes) {
         return Ok(response(StatusCode::PAYLOAD_TOO_LARGE, "body too large"));
     }
-    let Ok(permit) = engine
+    let Ok(permit) = generation
         .health
         .acquire_bulkhead(&service.name, service.request_timeout)
         .await
     else {
         return Ok(response(StatusCode::SERVICE_UNAVAILABLE, "service busy"));
     };
-    let upgrade = route.websocket
-        && request.headers().contains_key("upgrade")
-        && header(request.headers(), "connection").is_some_and(|v| {
-            v.split(',')
-                .any(|s| s.trim().eq_ignore_ascii_case("upgrade"))
-        });
     let downstream_upgrade = upgrade.then(|| hyper::upgrade::on(&mut request));
     let trace = TraceContext::from_headers(
         header(request.headers(), "traceparent").as_deref(),
@@ -1064,13 +1160,14 @@ async fn dispatch(
         span,
         route: route.name.clone(),
     };
-    let rewritten = rewrite(route, &path);
+    let Ok(rewritten) = rewrite(route, &path) else {
+        return Ok(response(StatusCode::BAD_REQUEST, "invalid rewritten path"));
+    };
     let rewritten = request
         .uri()
         .query()
         .map_or_else(|| rewritten.clone(), |q| format!("{rewritten}?{q}"));
     mutate(request.headers_mut(), &route.request_headers);
-    hop_headers(request.headers_mut(), upgrade);
     let mut retry = route
         .retry
         .as_ref()
@@ -1112,7 +1209,7 @@ async fn dispatch(
     let selected_final = Mutex::new(None);
     let retry_delay = Mutex::new(None);
     let result = policy.run_async(|| {
-        let selected = engine.health.select_slot_and_upstream(service, &parts.headers, ip);
+        let selected = generation.health.select_slot_and_upstream(service, &parts.headers, ip);
         let body = buffered.as_ref().map_or_else(
             || streaming.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_else(|| full("")),
             |(bytes, trailers)| {
@@ -1128,7 +1225,7 @@ async fn dispatch(
         async move {
             let selected = selected.ok_or_else(|| AttemptError::Transport("no healthy upstream".into()))?;
             let address = &selected.upstream.target.address;
-            let scheme = if service.protocol == UpstreamProtocol::Https || service.tls_upstream.enabled { "https" } else { "http" };
+            let scheme = upstream_scheme(service);
             *req.uri_mut() = format!("{scheme}://{address}{rewritten}").parse().map_err(|e| AttemptError::Transport(io_error(e).to_string()))?;
             *req.version_mut() = if matches!(service.protocol, UpstreamProtocol::H2c | UpstreamProtocol::Grpc) { Version::HTTP_2 } else { Version::HTTP_11 };
             let timeout = route.timeouts.as_ref().and_then(|t| t.request).map_or(service.request_timeout, |t| t.0);
@@ -1184,14 +1281,21 @@ async fn dispatch(
     };
     completion.entry.status = res.status().as_u16();
     if res.status() == StatusCode::SWITCHING_PROTOCOLS
+        && (!upgrade
+            || !header(res.headers(), "upgrade")
+                .is_some_and(|value| value.eq_ignore_ascii_case("websocket")))
+    {
+        return Ok(response(StatusCode::BAD_GATEWAY, "unsolicited upgrade"));
+    }
+    if res.status() == StatusCode::SWITCHING_PROTOCOLS
         && let Some(downstream) = downstream_upgrade
     {
         let upstream = hyper::upgrade::on(&mut res);
         engine.spawn_tunnel(listener.drain_timeout, async move {
             if let (Ok(client), Ok(server)) = tokio::join!(downstream, upstream) {
                 let _ = tokio::io::copy_bidirectional(
-                    &mut TokioIo::new(client),
-                    &mut TokioIo::new(server),
+                    &mut crate::l4::IdleStream::new(TokioIo::new(client), listener.idle_timeout),
+                    &mut crate::l4::IdleStream::new(TokioIo::new(server), listener.idle_timeout),
                 )
                 .await;
             }
@@ -1201,7 +1305,7 @@ async fn dispatch(
         response_headers(&mut res, route, tls);
         return Ok(recorded(res));
     }
-    hop_headers(res.headers_mut(), false);
+    hop_headers(res.headers_mut(), false, &[]);
     let mut res = res.map(|body| {
         ObservedBody {
             inner: body.map_err(BoxError::from).boxed_unsync(),
@@ -1213,8 +1317,98 @@ async fn dispatch(
     Ok(recorded(res))
 }
 
+fn strict_request_path(path: &str) -> Result<String, ()> {
+    let normalized = normalize_http_path_strict(path).map_err(|_| ())?;
+    for segment in path.split('/') {
+        let decoded = segment
+            .to_ascii_lowercase()
+            .replace("%2e", ".")
+            .replace("%3b", ";");
+        if let Some((dots, _)) = decoded.split_once(';')
+            && matches!(dots, "." | "..")
+        {
+            return Err(());
+        }
+    }
+    Ok(normalized)
+}
+
 #[derive(Debug)]
 enum AttemptError {
     Status(Response<Incoming>, Option<Duration>),
     Transport(String),
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn mapped_ipv6_trusted_peer_and_client_are_normalized_before_cidr_checks() {
+        let mut headers = HeaderMap::new();
+        insert(&mut headers, "x-forwarded-for", "::ffff:192.0.2.10");
+        let client = forwarded_headers(
+            &mut headers,
+            "::ffff:127.0.0.1".parse().unwrap(),
+            &["127.0.0.0/8".parse().unwrap()],
+            true,
+            "example.com",
+        );
+        assert_eq!(client, "192.0.2.10".parse::<IpAddr>().unwrap());
+        assert!(("192.0.2.0/24".parse::<ipnet::IpNet>().unwrap()).contains(&client));
+    }
+
+    #[test]
+    fn framing_and_websocket_validation_are_explicit() {
+        let mut headers = HeaderMap::new();
+        headers.append("content-length", HeaderValue::from_static("1"));
+        headers.append("content-length", HeaderValue::from_static("2"));
+        assert!(!valid_framing(&headers));
+        headers.remove("content-length");
+        headers.insert("content-length", HeaderValue::from_static("1"));
+        headers.insert("transfer-encoding", HeaderValue::from_static("chunked"));
+        assert!(!valid_framing(&headers));
+        for (name, value) in [
+            ("upgrade", "WebSocket"),
+            ("connection", "keep-alive, Upgrade"),
+            ("sec-websocket-key", "key"),
+            ("sec-websocket-version", "13"),
+        ] {
+            insert(&mut headers, name, value);
+        }
+        assert!(valid_websocket(&headers));
+    }
+
+    #[tokio::test]
+    async fn mapped_ipv6_cannot_bypass_route_deny_cidrs_and_matches_ipv4_allow_cidrs() {
+        for deny in [false, true] {
+            let mut cfg = vaelway_core::VaelwayConfig::default();
+            cfg.services.insert(
+                "app".into(),
+                vaelway_core::config::ServiceConfig {
+                    upstreams: vec![vaelway_core::config::UpstreamConfig {
+                        address: "127.0.0.1:9000".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+            let mut route = vaelway_core::config::HttpRouteConfig::for_service("app");
+            let nets = vec!["192.0.2.0/24".parse().unwrap()];
+            route.ip_filter = Some(vaelway_core::config::IpFilterConfig {
+                allow: if deny { Vec::new() } else { nets.clone() },
+                deny: if deny { nets } else { Vec::new() },
+            });
+            cfg.routes.insert("app".into(), route);
+            let snapshot = RuntimeSnapshot::compile("test", 1, cfg, &BTreeMap::new()).unwrap();
+            let result = Middleware::default()
+                .security(
+                    &snapshot.http_hosts.fallback.routes[0],
+                    &mut HeaderMap::new(),
+                    "::ffff:192.0.2.1".parse().unwrap(),
+                )
+                .await;
+            assert_eq!(result.is_err(), deny);
+        }
+    }
 }

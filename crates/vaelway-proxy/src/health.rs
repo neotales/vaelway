@@ -223,6 +223,28 @@ pub struct HealthRegistry {
 }
 
 impl HealthRegistry {
+    // Freeze membership and policy for a retained engine generation. Mutable endpoint
+    // health is shared only when the configuration that governs it is unchanged.
+    pub(crate) fn fork(&self, snapshot: Arc<RuntimeSnapshot>) -> Self {
+        let next = Self {
+            pools: ArcSwap::from(self.pools.load_full()),
+            snapshot: ArcSwap::from(self.snapshot.load_full()),
+            cursor: AtomicUsize::new(0),
+            bulkheads: ArcSwap::from(self.bulkheads.load_full()),
+            cursors: ArcSwap::from(self.cursors.load_full()),
+            probes: Mutex::new(Vec::new()),
+        };
+        next.update(snapshot);
+        next
+    }
+
+    pub(crate) fn follow(&self, generation: &Self) {
+        self.pools.store(generation.pools.load_full());
+        self.bulkheads.store(generation.bulkheads.load_full());
+        self.cursors.store(generation.cursors.load_full());
+        self.snapshot.store(generation.snapshot.load_full());
+    }
+
     /// Creates health state from a validated snapshot.
     pub fn new(snapshot: Arc<RuntimeSnapshot>) -> Self {
         crate::install_ring();
@@ -241,6 +263,7 @@ impl HealthRegistry {
     /// Updates membership, retaining health state for unchanged endpoints.
     pub fn update(&self, snapshot: Arc<RuntimeSnapshot>) {
         let old = self.pools.load();
+        let old_snapshot = self.snapshot.load();
         let mut pools = BTreeMap::new();
         let mut bulkheads = BTreeMap::new();
         let old_bulkheads = self.bulkheads.load();
@@ -259,6 +282,15 @@ impl HealthRegistry {
                                     s.target == *target
                                         && s.breaker_config == service.circuit_breaker
                                         && s.passive == service.passive_health
+                                        && old_snapshot.services.get(name).is_some_and(
+                                            |old_service| {
+                                                old_service.protocol == service.protocol
+                                                    && old_service.tls_upstream
+                                                        == service.tls_upstream
+                                                    && old_service.health_check
+                                                        == service.health_check
+                                            },
+                                        )
                                 })
                             })
                             .cloned()
@@ -640,5 +672,60 @@ impl SlotHealthChecker for HealthRegistry {
             open_circuit_breakers: open,
             healthy: healthy > 0 && open == 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use vaelway_core::config::{ServiceConfig, UpstreamConfig, VaelwayConfig};
+
+    fn snapshot(address: &str, generation: u64) -> Arc<RuntimeSnapshot> {
+        let mut config = VaelwayConfig::default();
+        config.services.insert(
+            "same-name".into(),
+            ServiceConfig {
+                upstreams: vec![UpstreamConfig {
+                    address: address.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        Arc::new(RuntimeSnapshot::compile("test", generation, config, &BTreeMap::new()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn retained_generation_selects_old_membership_after_new_pool_is_published() {
+        let a = snapshot("127.0.0.1:9001", 1);
+        let b = snapshot("127.0.0.1:9002", 2);
+        let registry = Arc::new(HealthRegistry::new(a.clone()));
+        let retained = Arc::new(registry.fork(a.clone()));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let request_barrier = barrier.clone();
+        let request = tokio::spawn(async move {
+            request_barrier.wait().await;
+            request_barrier.wait().await;
+            retained
+                .select_slot_and_upstream(
+                    &a.services["same-name"],
+                    &HeaderMap::new(),
+                    "127.0.0.1".parse().unwrap(),
+                )
+                .unwrap()
+        });
+        barrier.wait().await;
+        registry.follow(&registry.fork(b.clone()));
+        barrier.wait().await;
+        let old = request.await.unwrap();
+        assert_eq!(old.upstream.target.address, "127.0.0.1:9001");
+        let new = registry
+            .select_slot_and_upstream(
+                &b.services["same-name"],
+                &HeaderMap::new(),
+                "127.0.0.1".parse().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(new.upstream.target.address, "127.0.0.1:9002");
     }
 }

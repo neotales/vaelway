@@ -85,7 +85,7 @@ async fn acme_precedes_redirect_and_routing() {
         .get_mut("test")
         .unwrap()
         .redirect_https_port = Some(8443);
-    config.routes.clear();
+    config.routes.get_mut("app").unwrap().hosts = vec!["example.com".into()];
     let proxy = common::Running::new(config).await;
     let _guard = proxy.acme.register_http01("token", "token.key");
     let client = reqwest::Client::builder()
@@ -301,7 +301,7 @@ async fn blue_green_header_cookie_and_weighted_split() {
     assert_eq!(health[0].slots.len(), 2);
     let mut blue = 0;
     let mut green = 0;
-    let snapshot = proxy.engine.snapshot.load();
+    let snapshot = proxy.engine.snapshot();
     for _ in 0..100 {
         let selected = proxy
             .engine
@@ -482,6 +482,8 @@ async fn websocket_upgrade_bidirectional_echo() {
         .header("host", "localhost")
         .header("connection", "upgrade")
         .header("upgrade", "websocket")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
         .body(Full::new(Bytes::new()))
         .unwrap();
     let mut response = sender.send_request(request).await.unwrap();
@@ -523,7 +525,7 @@ async fn graceful_shutdown_finishes_in_flight_response() {
     started.notified().await;
     proxy.stop.send(true).unwrap();
     assert_eq!(request.await.unwrap(), "complete");
-    proxy.engine.wait_for_shutdown().await;
+    proxy.engine.wait_for_shutdown().await.unwrap();
     assert!(!proxy.engine.snapshot_status().await.listeners[0].listening);
     assert_eq!(
         proxy.engine.snapshot_status().await.listeners[0].active_connections,
@@ -702,7 +704,7 @@ fn trusted_proxy_walk_ignores_spoofed_leftmost_client() {
         headers["x-forwarded-for"],
         "1.2.3.4, 192.0.2.4, 10.0.0.2, 10.0.0.1"
     );
-    assert!(headers.contains_key("forwarded"));
+    assert!(!headers.contains_key("forwarded"));
     let client = vaelway_proxy::l7::forwarded_headers(
         &mut headers,
         "203.0.113.2".parse().unwrap(),
@@ -829,6 +831,8 @@ async fn upgraded_tunnel_is_counted_and_cancelled_at_drain_deadline() {
         .header("host", "localhost")
         .header("connection", "upgrade")
         .header("upgrade", "websocket")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
         .body(Full::new(Bytes::new()))
         .unwrap();
     let mut response = sender.send_request(request).await.unwrap();

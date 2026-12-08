@@ -234,6 +234,7 @@ async fn file_ucl_hot_reload_http_admin_config_rollback_and_audit() {
     );
     let metrics = client
         .get(format!("{admin}/metrics"))
+        .bearer_auth(TOKEN)
         .send()
         .await
         .unwrap()
