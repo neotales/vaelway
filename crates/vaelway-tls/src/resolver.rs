@@ -366,7 +366,7 @@ impl ResolvesServerCert for DynamicCertResolver {
         let table = self.table.load();
         let is_acme_tls = client_hello
             .alpn()
-            .is_some_and(|mut alpns| alpns.any(|proto| proto == ACME_TLS_ALPN));
+            .is_some_and(|mut alpns| alpns.next() == Some(ACME_TLS_ALPN) && alpns.next().is_none());
         let sni = client_hello.server_name().map(str::to_ascii_lowercase);
 
         if is_acme_tls {
@@ -422,6 +422,16 @@ pub fn build_upstream_tls_config(
     cfg: &UpstreamTlsConfig,
 ) -> Result<Arc<ClientConfig>, VaelwayError> {
     build_upstream_tls_config_with_provider(cfg, ring_provider())
+}
+
+/// Builds a protocol-specific upstream TLS configuration (e.g. PG17 `postgresql`).
+pub fn build_upstream_tls_config_with_alpn(
+    cfg: &UpstreamTlsConfig,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<Arc<ClientConfig>, VaelwayError> {
+    let mut config = build_upstream_tls_config(cfg)?;
+    Arc::make_mut(&mut config).alpn_protocols = alpn_protocols;
+    Ok(config)
 }
 
 #[allow(deprecated)]
@@ -670,6 +680,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // One live server exercises the complete certificate selection matrix.
     async fn resolver_exact_wildcard_fallback_and_acme_alpn_isolation() {
         let resolver = Arc::new(DynamicCertResolver::new_ring());
 
@@ -749,6 +760,26 @@ mod tests {
                 &challenge_cert.private_key_pem,
             )
             .expect("upsert alpn challenge");
+        for alpns in [
+            vec![b"http/1.1".to_vec(), ACME_TLS_ALPN.to_vec()],
+            vec![ACME_TLS_ALPN.to_vec(), b"http/1.1".to_vec()],
+            vec![
+                ACME_TLS_ALPN.to_vec(),
+                ACME_TLS_ALPN.to_vec(),
+                b"http/1.1".to_vec(),
+            ],
+        ] {
+            assert!(
+                tls_probe(
+                    addr,
+                    "api.example.com",
+                    alpns,
+                    Some(&exact_cert.cert_chain_pem)
+                )
+                .await
+                .is_ok()
+            );
+        }
         assert!(
             tls_probe(
                 addr,
@@ -769,5 +800,38 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn postgres_direct_tls_negotiates_postgresql_on_both_sides() {
+        let resolver = Arc::new(DynamicCertResolver::new_ring());
+        let cert = DevCa::generate_self_signed(&["db.example.com".to_owned()], 30).unwrap();
+        resolver.upsert_cert(&cert).unwrap();
+        let server = resolver
+            .build_server_config_with_alpn(&TlsConfig::default(), vec![b"postgresql".to_vec()])
+            .unwrap();
+        let client = build_upstream_tls_config_with_alpn(
+            &UpstreamTlsConfig {
+                insecure_skip_verify: true,
+                ..Default::default()
+            },
+            vec![b"postgresql".to_vec()],
+        )
+        .unwrap();
+        let (a, b) = tokio::io::duplex(65536);
+        let acceptor = TlsAcceptor::from(server);
+        let connector = TlsConnector::from(client);
+        let (server, client) = tokio::join!(
+            acceptor.accept(a),
+            connector.connect(ServerName::try_from("db.example.com").unwrap(), b),
+        );
+        assert_eq!(
+            server.unwrap().get_ref().1.alpn_protocol(),
+            Some(b"postgresql".as_slice())
+        );
+        assert_eq!(
+            client.unwrap().get_ref().1.alpn_protocol(),
+            Some(b"postgresql".as_slice())
+        );
     }
 }

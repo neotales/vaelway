@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
+use crate::VaelwayError;
 pub use crate::error::ValidationIssue;
-use crate::types::{ConfigByteSize, ConfigDuration, SecretString};
+use crate::types::{ConfigByteSize, ConfigDuration, REDACTED_SENTINEL, SecretString};
 
 /// Top-level declarative configuration for Vaelway.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,6 +64,37 @@ impl Default for VaelwayConfig {
 }
 
 impl VaelwayConfig {
+    /// Resolves redaction markers against live credentials, never against public snapshots.
+    pub fn preserve_redacted_secrets_from(&mut self, live: &VaelwayConfig) {
+        if !self.admin.bearer_tokens.is_empty()
+            && self
+                .admin
+                .bearer_tokens
+                .iter()
+                .all(|s| s.expose() == REDACTED_SENTINEL)
+        {
+            self.admin
+                .bearer_tokens
+                .clone_from(&live.admin.bearer_tokens);
+        } else {
+            for (idx, secret) in self.admin.bearer_tokens.iter_mut().enumerate() {
+                if secret.expose() == REDACTED_SENTINEL
+                    && let Some(original) = live.admin.bearer_tokens.get(idx)
+                {
+                    secret.clone_from(original);
+                }
+            }
+        }
+        if self
+            .acme
+            .eab_hmac_key
+            .as_ref()
+            .is_some_and(|s| s.expose() == REDACTED_SENTINEL)
+        {
+            self.acme.eab_hmac_key.clone_from(&live.acme.eab_hmac_key);
+        }
+    }
+
     /// Serializes the configuration to a JSON value with all [`SecretString`] fields masked.
     pub fn redacted_json(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
@@ -71,6 +103,25 @@ impl VaelwayConfig {
     /// Validates the full configuration, returning all discovered [`ValidationIssue`]s.
     pub fn validate(&self) -> Result<(), Vec<ValidationIssue>> {
         let mut issues = Vec::new();
+        for (idx, secret) in self.admin.bearer_tokens.iter().enumerate() {
+            if secret.expose() == REDACTED_SENTINEL {
+                issues.push(ValidationIssue::new(
+                    format!("admin.bearer_tokens[{idx}]"),
+                    "redaction marker is not a credential; preserve the live secret or supply a new token",
+                ));
+            }
+        }
+        if self
+            .acme
+            .eab_hmac_key
+            .as_ref()
+            .is_some_and(|s| s.expose() == REDACTED_SENTINEL)
+        {
+            issues.push(ValidationIssue::new(
+                "acme.eab_hmac_key",
+                "redaction marker is not a credential; preserve the live secret or supply a new key",
+            ));
+        }
 
         if self.version != 1 {
             issues.push(ValidationIssue::new(
@@ -136,7 +187,7 @@ impl Default for ListenerConfig {
             write_timeout: ConfigDuration::from_secs(30),
             idle_timeout: ConfigDuration::from_secs(60),
             drain_timeout: ConfigDuration::from_secs(15),
-            max_connections: None,
+            max_connections: Some(4096),
         }
     }
 }
@@ -155,7 +206,7 @@ pub enum ListenerProtocol {
 }
 
 /// L7 HTTP route rule.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HttpRouteConfig {
     /// Route matching priority (higher wins on tie).
@@ -192,6 +243,30 @@ pub struct HttpRouteConfig {
     pub response_headers: HeaderMutationConfig,
     /// Whether HTTP `Upgrade` / WebSocket tunneling is allowed (default `true`).
     pub websocket: bool,
+}
+
+impl Default for HttpRouteConfig {
+    fn default() -> Self {
+        Self {
+            priority: 0,
+            hosts: Vec::new(),
+            paths: Vec::new(),
+            methods: Vec::new(),
+            headers: BTreeMap::new(),
+            service: String::new(),
+            rewrite: None,
+            timeouts: None,
+            retry: None,
+            rate_limit: None,
+            jwt_auth: None,
+            ip_filter: None,
+            max_body_bytes: None,
+            security_headers: None,
+            request_headers: HeaderMutationConfig::default(),
+            response_headers: HeaderMutationConfig::default(),
+            websocket: true,
+        }
+    }
 }
 
 impl HttpRouteConfig {
@@ -937,10 +1012,10 @@ impl Default for AcmeConfig {
 pub enum AcmeChallengeType {
     /// HTTP-01 challenge served under `/.well-known/acme-challenge/{token}`.
     #[default]
-    #[serde(alias = "http01")]
+    #[serde(rename = "http-01", alias = "http01")]
     Http01,
     /// TLS-ALPN-01 challenge (RFC 8737) negotiated via ALPN `acme-tls/1`.
-    #[serde(alias = "tls_alpn01")]
+    #[serde(rename = "tls-alpn-01", alias = "tls-alpn01", alias = "tls_alpn01")]
     TlsAlpn01,
 }
 
@@ -1164,11 +1239,12 @@ pub fn normalize_http_path(path: &str) -> String {
             ends_with_slash_like = true;
             continue;
         }
-        if is_single_dot_segment(raw_seg) {
+        let seg = without_path_parameters(raw_seg);
+        if is_single_dot_segment(seg) {
             ends_with_slash_like = true;
             continue;
         }
-        if is_double_dot_segment(raw_seg) {
+        if is_double_dot_segment(seg) {
             stack.pop();
             ends_with_slash_like = true;
             continue;
@@ -1194,6 +1270,63 @@ pub fn normalize_http_path(path: &str) -> String {
 
 fn is_single_dot_segment(seg: &str) -> bool {
     seg == "." || seg.eq_ignore_ascii_case("%2e")
+}
+
+fn without_path_parameters(seg: &str) -> &str {
+    let end = seg
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .find_map(|(i, b)| {
+            (*b == b';'
+                || (*b == b'%'
+                    && seg
+                        .get(i..i + 3)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("%3b"))))
+            .then_some(i)
+        })
+        .unwrap_or(seg.len());
+    &seg[..end]
+}
+
+/// Rejects ambiguous separators, NULs and invalid escapes before lexical normalization.
+pub fn normalize_http_path_strict(raw: &str) -> Result<String, VaelwayError> {
+    let invalid = || VaelwayError::Config("invalid or ambiguous HTTP path encoding".to_owned());
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' || b == 0 {
+            return Err(invalid());
+        }
+        if b == b'%' {
+            let escape = raw.get(i + 1..i + 3).ok_or_else(invalid)?;
+            let value = u8::from_str_radix(escape, 16).map_err(|_| invalid())?;
+            if matches!(value, 0 | b'/' | b'\\') {
+                return Err(invalid());
+            }
+            decoded.push(value);
+            i += 3;
+        } else {
+            decoded.push(b);
+            i += 1;
+        }
+    }
+    // Also rejects invalid/overlong percent-encoded UTF-8.
+    std::str::from_utf8(&decoded).map_err(|_| invalid())?;
+    Ok(normalize_http_path(raw))
+}
+
+/// Case-insensitive exact, universal, or strictly single-label wildcard host match.
+pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
+    if pattern == "*" || host.eq_ignore_ascii_case(pattern) {
+        return true;
+    }
+    pattern.strip_prefix("*.").is_some_and(|parent| {
+        host.split_once('.')
+            .is_some_and(|(label, suffix)| !label.is_empty() && suffix.eq_ignore_ascii_case(parent))
+    })
 }
 
 fn is_double_dot_segment(seg: &str) -> bool {
@@ -1505,6 +1638,26 @@ fn validate_tcp_services(
     listeners: &BTreeMap<String, ListenerConfig>,
     issues: &mut Vec<ValidationIssue>,
 ) {
+    for listener in listeners.keys() {
+        let services: Vec<_> = tcp_services
+            .values()
+            .filter(|s| &s.listener == listener)
+            .collect();
+        if services.len() > 1
+            && services.iter().any(|s| {
+                s.sni.is_empty()
+                    || !matches!(
+                        s.mode,
+                        TcpTlsMode::RawTls | TcpTlsMode::Redis | TcpTlsMode::SniPassthrough
+                    )
+            })
+        {
+            issues.push(ValidationIssue::new(
+                format!("listeners.{listener}"),
+                "multiple TCP services require SNI-dispatchable TLS modes and explicit SNI patterns",
+            ));
+        }
+    }
     for (name, tcp) in tcp_services {
         if name.trim().is_empty() {
             issues.push(ValidationIssue::new(

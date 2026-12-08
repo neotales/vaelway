@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 /// Canonical Prometheus metric names emitted across Vaelway crates.
 pub mod metric_names {
+    /// Access-log entries lost to queue pressure or sink/serialization failures.
+    pub const ACCESS_LOG_ERRORS_TOTAL: &str = "vaelway_access_log_errors_total";
     /// Total L7 HTTP requests handled (`labels: route, service, method, status`).
     pub const HTTP_REQUESTS_TOTAL: &str = "vaelway_http_requests_total";
     /// L7 HTTP request latency histogram in seconds (`labels: route, service, method`).

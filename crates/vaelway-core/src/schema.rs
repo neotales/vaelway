@@ -121,7 +121,7 @@ fn schema_defs_scalars_and_listeners() -> Value {
                 "write_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "30s" },
                 "idle_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "60s" },
                 "drain_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "15s" },
-                "max_connections": { "type": ["integer", "null"], "minimum": 1, "default": null }
+                "max_connections": { "type": ["integer", "null"], "minimum": 1, "default": 4096 }
             }
         }
     })

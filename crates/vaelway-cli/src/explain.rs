@@ -21,6 +21,11 @@ pub(crate) async fn run(args: &Cli, request: &Explain) -> Result<Value> {
         let client = Client::new(args)?;
         let mut config: VaelwayConfig =
             serde_json::from_value(client.get(&["config"], &[]).await?)?;
+        // This is a read-only routing projection, not an operational config. Public
+        // redaction markers must never be passed through operational validation.
+        config.admin.enabled = false;
+        config.admin.bearer_tokens.clear();
+        config.acme.eab_hmac_key = None;
         // GET /config retains file weights. Overlay the authoritative deployment ledger.
         let deployments: Vec<vaelway_core::traits::ServiceDeploymentView> =
             serde_json::from_value(client.get(&["deployments"], &[]).await?)?;

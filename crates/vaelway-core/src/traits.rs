@@ -60,6 +60,7 @@ pub struct ProviderHealth {
     /// Optional status/error message.
     pub message: Option<String>,
     /// Timestamp of the last successful sync.
+    #[serde(default, with = "time::serde::rfc3339::option")]
     pub last_sync: Option<OffsetDateTime>,
 }
 
@@ -112,8 +113,10 @@ pub struct CertMetadata {
     /// Certificate issuer Common Name / Distinguished Name.
     pub issuer: String,
     /// Validity start timestamp (UTC).
+    #[serde(with = "time::serde::rfc3339")]
     pub not_before: OffsetDateTime,
     /// Validity expiration timestamp (UTC).
+    #[serde(with = "time::serde::rfc3339")]
     pub not_after: OffsetDateTime,
     /// Hex-encoded X.509 serial number.
     pub serial_hex: String,
@@ -222,6 +225,7 @@ pub struct ProxyRuntimeStatus {
     /// Currently active snapshot generation.
     pub generation: u64,
     /// Proxy process start timestamp (UTC).
+    #[serde(with = "time::serde::rfc3339")]
     pub started_at: OffsetDateTime,
     /// Elapsed uptime in seconds.
     pub uptime_secs: u64,
@@ -294,6 +298,7 @@ pub struct UpstreamHealthReport {
     /// Most recent health/transport error message if unhealthy.
     pub last_error: Option<String>,
     /// Timestamp of the last active health probe.
+    #[serde(default, with = "time::serde::rfc3339::option")]
     pub last_checked: Option<OffsetDateTime>,
 }
 
@@ -384,6 +389,7 @@ pub struct DeploymentWatchStatus {
     /// Newly promoted/shifted slot under observation.
     pub active_slot: Option<String>,
     /// UTC timestamp when the watch window completes.
+    #[serde(default, with = "time::serde::rfc3339::option")]
     pub watch_until: Option<OffsetDateTime>,
     /// Configured `5xx`/error fraction threshold.
     pub error_rate_threshold: f64,
@@ -411,6 +417,7 @@ pub struct ServiceDeploymentView {
     /// Most recent revision ID affecting this service.
     pub last_revision_id: Option<String>,
     /// Timestamp of the last deployment state update.
+    #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -441,9 +448,13 @@ pub enum RevisionKind {
 /// Append-only revision record persisted in `<state_dir>/ledger/deployments.jsonl`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RevisionRecord {
+    /// Authoritative deployment state at this revision, including staged endpoint identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_snapshot: Option<serde_json::Value>,
     /// Monotonic revision identifier (e.g., `"rev-0001"`).
     pub revision_id: String,
     /// UTC timestamp when the revision was recorded.
+    #[serde(with = "time::serde::rfc3339")]
     pub timestamp: OffsetDateTime,
     /// Revision event kind.
     pub kind: RevisionKind,

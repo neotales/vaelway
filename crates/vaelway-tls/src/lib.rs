@@ -12,7 +12,8 @@ pub use acme::{
 pub use dev_ca::DevCa;
 pub use resolver::{
     ACME_TLS_ALPN, DynamicCertResolver, build_upstream_tls_config,
-    build_upstream_tls_config_with_provider, certified_key_from_pem,
+    build_upstream_tls_config_with_alpn, build_upstream_tls_config_with_provider,
+    certified_key_from_pem,
 };
 pub use store::{
     AgeEncryptionConfig, FileCertificateStore, MemoryCertificateStore, VaelguardStoreStub,

@@ -12,8 +12,9 @@ use std::sync::Arc;
 use neotales_age::{
     AgeFile, AgeIdentity, AgeKey, AgeRecipient, parse_identities, parse_recipients,
 };
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast};
 use vaelway_core::config::CertStoreConfig;
 use vaelway_core::error::VaelwayError;
 use vaelway_core::traits::{
@@ -245,20 +246,19 @@ impl fmt::Debug for AgeEncryptionConfig {
 #[derive(Clone, Debug)]
 struct StoredEntry {
     sanitized_id: String,
+    bundle: PathBuf,
     metadata: CertMetadata,
 }
 
 /// Atomic filesystem [`CertificateStore`] with `0600` key permissions and optional `neotales-age` encryption at rest.
 ///
-/// Each certificate is persisted under `<dir>` as:
-/// - `<sanitized_id>.crt.pem`
-/// - `<sanitized_id>.key.pem` (plaintext, mode `0600`) or `<sanitized_id>.key.age` (age-encrypted, mode `0600`)
-/// - `<sanitized_id>.meta.json`
+/// Immutable generations live in `bundles/`; a synced atomic `.current` pointer commits a bundle.
 pub struct FileCertificateStore {
     dir: PathBuf,
     age: Option<AgeEncryptionConfig>,
     index: RwLock<BTreeMap<String, StoredEntry>>,
     events: broadcast::Sender<CertStoreEvent>,
+    mutation: Mutex<()>,
 }
 
 impl fmt::Debug for FileCertificateStore {
@@ -283,6 +283,7 @@ impl FileCertificateStore {
     ) -> Result<Self, VaelwayError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
 
         if let Some(ref cfg) = age
             && cfg.recipients.is_empty()
@@ -299,7 +300,58 @@ impl FileCertificateStore {
             age,
             index: RwLock::new(index),
             events,
+            mutation: Mutex::new(()),
         })
+    }
+
+    /// Inspects existing material without creating directories, identities, or migration files.
+    pub fn inspect_readonly(cfg: &CertStoreConfig) -> Result<Vec<CertMetadata>, VaelwayError> {
+        let CertStoreConfig::File {
+            dir,
+            age_encrypt,
+            age_identity_file,
+            ..
+        } = cfg
+        else {
+            return Ok(Vec::new());
+        };
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let age = if *age_encrypt {
+            let identity_path = age_identity_file
+                .clone()
+                .unwrap_or_else(|| dir.join(".age-identity.txt"));
+            let raw = Zeroizing::new(fs::read_to_string(&identity_path)?);
+            let identities = parse_identities(&raw)
+                .map_err(|err| VaelwayError::Tls(format!("invalid age identity: {err}")))?;
+            Some(AgeEncryptionConfig {
+                recipients: Vec::new(),
+                identities,
+            })
+        } else {
+            None
+        };
+        let index = load_existing_entries(dir)?;
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let store = Self {
+            dir: dir.clone(),
+            age,
+            index: RwLock::new(BTreeMap::new()),
+            events,
+            mutation: Mutex::new(()),
+        };
+        let mut result = Vec::new();
+        for entry in index.values() {
+            let cert = store.read_entry_from_disk(entry)?;
+            crate::resolver::certified_key_from_pem(
+                &cert.cert_chain_pem,
+                &cert.private_key_pem,
+                &crate::resolver::ring_provider(),
+            )?;
+            result.push(cert.metadata);
+        }
+        Ok(result)
     }
 
     /// Opens a [`FileCertificateStore`] from a declarative [`CertStoreConfig::File`].
@@ -414,26 +466,10 @@ impl FileCertificateStore {
         self.age.is_some()
     }
 
-    fn cert_path(&self, sanitized_id: &str) -> PathBuf {
-        self.dir.join(format!("{sanitized_id}.crt.pem"))
-    }
-
-    fn key_pem_path(&self, sanitized_id: &str) -> PathBuf {
-        self.dir.join(format!("{sanitized_id}.key.pem"))
-    }
-
-    fn key_age_path(&self, sanitized_id: &str) -> PathBuf {
-        self.dir.join(format!("{sanitized_id}.key.age"))
-    }
-
-    fn meta_path(&self, sanitized_id: &str) -> PathBuf {
-        self.dir.join(format!("{sanitized_id}.meta.json"))
-    }
-
     fn read_entry_from_disk(&self, entry: &StoredEntry) -> Result<StoredCertificate, VaelwayError> {
-        let cert_chain_pem = fs::read_to_string(self.cert_path(&entry.sanitized_id))?;
-        let key_age_path = self.key_age_path(&entry.sanitized_id);
-        let key_pem_path = self.key_pem_path(&entry.sanitized_id);
+        let cert_chain_pem = fs::read_to_string(entry.bundle.join("cert.pem"))?;
+        let key_age_path = entry.bundle.join("key.age");
+        let key_pem_path = entry.bundle.join("key.pem");
 
         let private_key_pem = if entry.metadata.encrypted_at_rest || key_age_path.exists() {
             let ciphertext = fs::read(&key_age_path)?;
@@ -473,6 +509,7 @@ impl FileCertificateStore {
 #[async_trait::async_trait]
 impl CertificateStore for FileCertificateStore {
     async fn get(&self, domain_or_id: &str) -> Result<Option<StoredCertificate>, VaelwayError> {
+        let _mutation = self.mutation.lock().await;
         let entry = {
             let guard = self.index.read().await;
             if let Some(exact) = guard.get(domain_or_id) {
@@ -503,14 +540,39 @@ impl CertificateStore for FileCertificateStore {
     }
 
     async fn put(&self, cert: StoredCertificate) -> Result<CertMetadata, VaelwayError> {
+        let _mutation = self.mutation.lock().await;
+        crate::resolver::certified_key_from_pem(
+            &cert.cert_chain_pem,
+            &cert.private_key_pem,
+            &crate::resolver::ring_provider(),
+        )?;
         let sanitized_id = sanitize_cert_id(&cert.metadata.id)?;
+        // A short hash is not mathematically collision-free: refuse, rather than overwrite,
+        // a different ID even in the event of a digest-prefix collision.
+        if self.index.read().await.values().any(|entry| {
+            entry.sanitized_id == sanitized_id && entry.metadata.id != cert.metadata.id
+        }) {
+            return Err(VaelwayError::Conflict(
+                "certificate filename hash collision".to_owned(),
+            ));
+        }
         let mut metadata = cert.metadata.clone();
         metadata.encrypted_at_rest = self.age.is_some();
 
-        let cert_path = self.cert_path(&sanitized_id);
-        let key_pem_path = self.key_pem_path(&sanitized_id);
-        let key_age_path = self.key_age_path(&sanitized_id);
-        let meta_path = self.meta_path(&sanitized_id);
+        let mut generation = [0u8; 16];
+        getrandom::fill(&mut generation).map_err(|err| VaelwayError::Tls(err.to_string()))?;
+        let generation = u128::from_be_bytes(generation);
+        let name = format!("{sanitized_id}-{generation:032x}");
+        let bundles = self.dir.join("bundles");
+        fs::create_dir_all(&bundles)?;
+        fs::set_permissions(&bundles, fs::Permissions::from_mode(0o700))?;
+        let bundle = bundles.join(&name);
+        fs::create_dir(&bundle)?;
+        fs::set_permissions(&bundle, fs::Permissions::from_mode(0o700))?;
+        let cert_path = bundle.join("cert.pem");
+        let key_pem_path = bundle.join("key.pem");
+        let key_age_path = bundle.join("key.age");
+        let meta_path = bundle.join("meta.json");
 
         write_atomic_file(&cert_path, cert.cert_chain_pem.as_bytes(), false)?;
 
@@ -533,11 +595,20 @@ impl CertificateStore for FileCertificateStore {
             VaelwayError::Tls(format!("failed to serialize cert metadata: {err}"))
         })?;
         write_atomic_file(&meta_path, &meta_bytes, false)?;
+        fs::File::open(&bundle)?.sync_all()?;
+        fs::File::open(&bundles)?.sync_all()?;
+        // No fallible operations after the atomic pointer commit.
+        write_atomic_file(
+            &self.dir.join(format!("{sanitized_id}.current")),
+            name.as_bytes(),
+            true,
+        )?;
 
         self.index.write().await.insert(
             metadata.id.clone(),
             StoredEntry {
                 sanitized_id,
+                bundle,
                 metadata: metadata.clone(),
             },
         );
@@ -546,16 +617,17 @@ impl CertificateStore for FileCertificateStore {
     }
 
     async fn delete(&self, domain_or_id: &str) -> Result<bool, VaelwayError> {
+        let _mutation = self.mutation.lock().await;
         let removed = {
-            let mut guard = self.index.write().await;
-            if let Some(entry) = guard.remove(domain_or_id) {
-                Some(entry)
+            let guard = self.index.read().await;
+            if let Some(entry) = guard.get(domain_or_id) {
+                Some(entry.clone())
             } else {
                 let target_id = guard
                     .iter()
                     .find(|(_, e)| cert_matches_domain(&e.metadata.domains, domain_or_id))
                     .map(|(id, _)| id.clone());
-                target_id.and_then(|id| guard.remove(&id))
+                target_id.and_then(|id| guard.get(&id).cloned())
             }
         };
 
@@ -563,10 +635,22 @@ impl CertificateStore for FileCertificateStore {
             return Ok(false);
         };
 
-        remove_if_exists(&self.cert_path(&entry.sanitized_id))?;
-        remove_if_exists(&self.key_pem_path(&entry.sanitized_id))?;
-        remove_if_exists(&self.key_age_path(&entry.sanitized_id))?;
-        remove_if_exists(&self.meta_path(&entry.sanitized_id))?;
+        remove_if_exists(&self.dir.join(format!("{}.current", entry.sanitized_id)))?;
+        fs::File::open(&self.dir)?.sync_all()?;
+        self.index.write().await.remove(&entry.metadata.id);
+        // Orphan cleanup is postcommit and must not turn a committed delete into an error.
+        if let Ok(bundles) = fs::read_dir(self.dir.join("bundles")) {
+            for bundle in bundles.flatten() {
+                if bundle
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{}-", entry.sanitized_id))
+                    && let Err(error) = fs::remove_dir_all(bundle.path())
+                {
+                    tracing::warn!(%error, "failed to clean deleted certificate generation");
+                }
+            }
+        }
 
         let _ = self.events.send(CertStoreEvent::Deleted {
             id: entry.metadata.id,
@@ -605,24 +689,39 @@ fn load_existing_entries(dir: &Path) -> Result<BTreeMap<String, StoredEntry>, Va
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Some(stem) = file_name.strip_suffix(".meta.json") else {
+        let Some(stem) = file_name.strip_suffix(".current") else {
             continue;
         };
         if stem.starts_with('.') {
             continue;
         }
-        let raw_meta = fs::read(&path)?;
+        let name = fs::read_to_string(&path)?;
+        if name.contains(['/', '\\'])
+            || !name.starts_with(&format!("{stem}-"))
+            || name.contains("..")
+        {
+            return Err(VaelwayError::Tls(
+                "invalid certificate generation pointer".to_owned(),
+            ));
+        }
+        let bundle = dir.join("bundles").join(&name);
+        let raw_meta = fs::read(bundle.join("meta.json"))?;
         let metadata: CertMetadata = serde_json::from_slice(&raw_meta).map_err(|err| {
             VaelwayError::Tls(format!(
                 "corrupt certificate metadata {}: {err}",
                 path.display()
             ))
         })?;
-        let cert_path = dir.join(format!("{stem}.crt.pem"));
+        if sanitize_cert_id(&metadata.id)? != stem {
+            return Err(VaelwayError::Tls(
+                "certificate pointer/id mismatch".to_owned(),
+            ));
+        }
+        let cert_path = bundle.join("cert.pem");
         let key_path = if metadata.encrypted_at_rest {
-            dir.join(format!("{stem}.key.age"))
+            bundle.join("key.age")
         } else {
-            dir.join(format!("{stem}.key.pem"))
+            bundle.join("key.pem")
         };
         if !cert_path.exists() || !key_path.exists() {
             return Err(VaelwayError::Tls(format!(
@@ -635,6 +734,7 @@ fn load_existing_entries(dir: &Path) -> Result<BTreeMap<String, StoredEntry>, Va
             metadata.id.clone(),
             StoredEntry {
                 sanitized_id: stem.to_owned(),
+                bundle,
                 metadata,
             },
         );
@@ -669,7 +769,13 @@ pub(crate) fn sanitize_cert_id(id: &str) -> Result<String, VaelwayError> {
             "certificate identifier '{id}' sanitized to empty path"
         )));
     }
-    Ok(out)
+    let digest = Sha256::digest(id.as_bytes());
+    // Bound component length; hash the original (untrimmed) ID.
+    let prefix = &out[..out.len().min(120)];
+    Ok(format!(
+        "{prefix}_{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    ))
 }
 
 /// Atomically writes `contents` to `dest` via a temporary file in the same directory and `fs::rename`.
@@ -704,6 +810,7 @@ pub(crate) fn write_atomic_file(
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.sync_all()?;
         fs::rename(&tmp_path, dest)?;
+        fs::File::open(parent)?.sync_all()?;
         Ok(())
     })();
 
@@ -874,7 +981,9 @@ mod tests {
         assert!(!meta.encrypted_at_rest);
 
         let sanitized = sanitize_cert_id(&meta.id).expect("sanitized");
-        let key_path = dir.path().join(format!("{sanitized}.key.pem"));
+        let generation =
+            fs::read_to_string(dir.path().join(format!("{sanitized}.current"))).unwrap();
+        let key_path = dir.path().join("bundles").join(generation).join("key.pem");
         let perms = fs::metadata(&key_path).expect("key metadata").permissions();
         assert_eq!(perms.mode() & 0o777, 0o600);
 
@@ -919,8 +1028,11 @@ mod tests {
         let meta = store.put(cert.clone()).await.expect("put encrypted");
         assert!(meta.encrypted_at_rest);
 
-        let key_age_path = dir.path().join("vault.example.com.key.age");
-        let key_pem_path = dir.path().join("vault.example.com.key.pem");
+        let safe = sanitize_cert_id(&meta.id).unwrap();
+        let generation = fs::read_to_string(dir.path().join(format!("{safe}.current"))).unwrap();
+        let bundle = dir.path().join("bundles").join(generation);
+        let key_age_path = bundle.join("key.age");
+        let key_pem_path = bundle.join("key.pem");
         assert!(key_age_path.exists());
         assert!(!key_pem_path.exists());
         assert_eq!(

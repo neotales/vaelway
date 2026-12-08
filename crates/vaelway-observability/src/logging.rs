@@ -3,12 +3,16 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use serde::{Deserialize, Serialize};
 use time::format_description::FormatItem;
 use time::macros::format_description;
 use time::{OffsetDateTime, UtcOffset};
-use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
+use tracing_appender::non_blocking::{ErrorCounter, NonBlocking, WorkerGuard};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -104,15 +108,21 @@ pub struct AccessLogger {
     format: LogFormat,
     writer: Option<NonBlocking>,
     _guard: Option<WorkerGuard>,
+    failures: Arc<AtomicU64>,
+    queue_errors: Option<ErrorCounter>,
+    observed_queue_errors: AtomicU64,
 }
 
 impl AccessLogger {
     /// Creates a disabled no-op access logger.
-    pub const fn noop() -> Self {
+    pub fn noop() -> Self {
         Self {
             format: LogFormat::Json,
             writer: None,
             _guard: None,
+            failures: Arc::new(AtomicU64::new(0)),
+            queue_errors: None,
+            observed_queue_errors: AtomicU64::new(0),
         }
     }
 
@@ -124,17 +134,45 @@ impl AccessLogger {
             return Ok(Self::noop());
         }
         let appender = build_rolling_appender(config)?;
-        let (non_blocking, guard) = tracing_appender::non_blocking(appender);
+        let failures = Arc::new(AtomicU64::new(0));
+        let (non_blocking, guard) = tracing_appender::non_blocking(CountingWriter {
+            inner: appender,
+            failures: Arc::clone(&failures),
+        });
+        let queue_errors = Some(non_blocking.error_counter());
         Ok(Self {
             format: config.format,
             writer: Some(non_blocking),
             _guard: Some(guard),
+            failures,
+            queue_errors,
+            observed_queue_errors: AtomicU64::new(0),
         })
     }
 
     /// Returns `true` when file access logging is active.
     pub const fn is_enabled(&self) -> bool {
         self.writer.is_some()
+    }
+
+    /// Number of entries dropped by queue pressure, serialization, or sink write failures.
+    pub fn dropped_entries(&self) -> u64 {
+        let queued = self
+            .queue_errors
+            .as_ref()
+            .map_or(0, |counter| counter.dropped_lines() as u64);
+        let previous = self
+            .observed_queue_errors
+            .fetch_max(queued, Ordering::Relaxed);
+        if queued > previous {
+            metrics::counter!("vaelway_access_log_errors_total").increment(queued - previous);
+        }
+        self.failures.load(Ordering::Relaxed).saturating_add(queued)
+    }
+
+    fn record_failure(&self) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        metrics::counter!("vaelway_access_log_errors_total").increment(1);
     }
 
     /// Writes a formatted access log line to the non-blocking rotating writer.
@@ -146,6 +184,7 @@ impl AccessLogger {
             LogFormat::Json => match entry.to_json_line() {
                 Ok(json) => json,
                 Err(err) => {
+                    self.record_failure();
                     tracing::warn!(error = %err, "failed to serialize access log entry");
                     return;
                 }
@@ -155,7 +194,124 @@ impl AccessLogger {
         let mut handle = writer.clone();
         let mut bytes = line.into_bytes();
         bytes.push(b'\n');
-        let _ = handle.write_all(&bytes);
+        if handle.write_all(&bytes).is_err() {
+            self.record_failure();
+        }
+        self.dropped_entries();
+    }
+}
+
+struct CountingWriter<W> {
+    inner: W,
+    failures: Arc<AtomicU64>,
+}
+
+impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self.inner.write_all(bytes) {
+            Ok(()) => Ok(bytes.len()),
+            Err(error) => {
+                self.failures.fetch_add(1, Ordering::Relaxed);
+                metrics::counter!("vaelway_access_log_errors_total").increment(1);
+                Err(error)
+            }
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn sink_write_failures_are_counted_and_exported() {
+        struct Failing;
+        impl std::io::Write for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("injected write failure"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let recorder = crate::prometheus::PrometheusRecorder::new();
+        let mut logger = AccessLogger::noop();
+        let mut writer = CountingWriter {
+            inner: Failing,
+            failures: Arc::clone(&logger.failures),
+        };
+        metrics::with_local_recorder(&recorder, || {
+            assert!(writer.write_all(b"entry\n").is_err());
+            assert_eq!(logger.dropped_entries(), 1);
+        });
+        assert!(
+            recorder
+                .handle()
+                .render()
+                .contains("vaelway_access_log_errors_total 1")
+        );
+        // Keep the non-worker failure path covered too.
+        logger.writer = None;
+        logger.record_failure();
+        assert_eq!(logger.dropped_entries(), 2);
+    }
+
+    #[test]
+    fn bounded_queue_drops_are_visible_and_metrics_are_not_double_counted() {
+        struct BlockFirst {
+            started: std::sync::mpsc::SyncSender<()>,
+            release: Option<std::sync::mpsc::Receiver<()>>,
+        }
+        impl std::io::Write for BlockFirst {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Some(release) = self.release.take() {
+                    self.started.send(()).unwrap();
+                    release.recv().unwrap();
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let (mut writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .buffered_lines_limit(1)
+            .finish(BlockFirst {
+                started: started_tx,
+                release: Some(release_rx),
+            });
+        writer.write_all(b"first").unwrap();
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        writer.write_all(b"queued").unwrap();
+        writer.write_all(b"dropped").unwrap();
+        let recorder = crate::prometheus::PrometheusRecorder::new();
+        let logger = AccessLogger {
+            format: LogFormat::Json,
+            queue_errors: Some(writer.error_counter()),
+            writer: Some(writer),
+            _guard: None,
+            failures: Arc::new(AtomicU64::new(0)),
+            observed_queue_errors: AtomicU64::new(0),
+        };
+        metrics::with_local_recorder(&recorder, || {
+            assert_eq!(logger.dropped_entries(), 1);
+            assert_eq!(logger.dropped_entries(), 1);
+        });
+        release_tx.send(()).unwrap();
+        drop(guard);
+        assert!(
+            recorder
+                .handle()
+                .render()
+                .contains("vaelway_access_log_errors_total 1")
+        );
     }
 }
 

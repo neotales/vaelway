@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -120,6 +121,283 @@ fn sample_blue_green_config(auto_rollback: Option<AutoRollbackConfig>) -> Vaelwa
         },
     );
     cfg
+}
+
+fn stage_request(slot: &str, address: &str) -> StageSlotRequest {
+    StageSlotRequest {
+        slot: slot.into(),
+        upstreams: vec![UpstreamConfig {
+            address: address.into(),
+            weight: 7,
+            max_conns: Some(19),
+        }],
+        actor: None,
+        reason: None,
+    }
+}
+
+fn block_appends(dir: &std::path::Path) {
+    let ledger = dir.join("ledger/deployments.jsonl");
+    if ledger.exists() {
+        std::fs::rename(&ledger, ledger.with_extension("saved")).unwrap();
+    }
+    std::fs::create_dir(ledger).unwrap();
+}
+
+fn unblock_appends(dir: &std::path::Path) {
+    let ledger = dir.join("ledger/deployments.jsonl");
+    std::fs::remove_dir(&ledger).unwrap();
+    if ledger.with_extension("saved").exists() {
+        std::fs::rename(ledger.with_extension("saved"), ledger).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn restart_and_jsonl_only_replay_restore_exact_staged_endpoints() {
+    let dir = TempDir::new().unwrap();
+    let cfg = sample_blue_green_config(None);
+    let manager = DeploymentManager::open(dir.path()).unwrap();
+    manager.sync_from_config(&cfg);
+    let checker = MockHealthChecker::default();
+    for slot in ["green", "api-only"] {
+        let revision = manager
+            .stage_slot("api", stage_request(slot, "127.0.0.1:9999"), "test")
+            .await
+            .unwrap();
+        assert!(
+            revision.deployment_snapshot.unwrap()["services"]["api"]["staged_upstreams"][slot]
+                .is_array()
+        );
+        manager
+            .promote_slot(
+                "api",
+                PromoteSlotRequest {
+                    slot: slot.into(),
+                    force: true,
+                    auto_rollback: None,
+                    actor: None,
+                    reason: None,
+                },
+                "test",
+                &checker,
+            )
+            .await
+            .unwrap();
+    }
+    let expected = manager.staged_upstreams();
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("ledger/state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["staged_upstreams"]["api"]["api-only"][0]["weight"], 7);
+    drop(manager);
+    for without_checkpoint in [false, true] {
+        if without_checkpoint {
+            std::fs::remove_file(dir.path().join("ledger/state.json")).unwrap();
+        }
+        let reopened = DeploymentManager::open(dir.path()).unwrap();
+        reopened.sync_from_config(&cfg);
+        assert_eq!(reopened.staged_upstreams(), expected);
+        assert_eq!(reopened.authoritative_weights()["api"]["api-only"], 100);
+        assert_eq!(
+            reopened.get_deployment("api").unwrap().slots["api-only"].upstreams,
+            expected["api"]["api-only"]
+        );
+    }
+    assert_eq!(
+        std::fs::metadata(dir.path().join("ledger/deployments.jsonl"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[tokio::test]
+async fn append_failure_leaves_stage_shift_and_manual_rollback_unchanged() {
+    let dir = TempDir::new().unwrap();
+    let manager = DeploymentManager::open(dir.path()).unwrap();
+    manager.sync_from_config(&sample_blue_green_config(None));
+    let before = serde_json::to_value(manager.list_deployments()).unwrap();
+    block_appends(dir.path());
+    assert!(
+        manager
+            .stage_slot("api", stage_request("new", "127.0.0.1:9999"), "test")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        serde_json::to_value(manager.list_deployments()).unwrap(),
+        before
+    );
+    assert!(manager.staged_upstreams().is_empty());
+    unblock_appends(dir.path());
+    manager
+        .stage_slot("api", stage_request("green", "127.0.0.1:9999"), "test")
+        .await
+        .unwrap();
+    let checker = MockHealthChecker::default();
+    let promote = || PromoteSlotRequest {
+        slot: "green".into(),
+        force: true,
+        auto_rollback: None,
+        actor: None,
+        reason: None,
+    };
+    let before = serde_json::to_value(manager.list_deployments()).unwrap();
+    block_appends(dir.path());
+    assert!(
+        manager
+            .promote_slot("api", promote(), "test", &checker)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        serde_json::to_value(manager.list_deployments()).unwrap(),
+        before
+    );
+    unblock_appends(dir.path());
+    manager
+        .promote_slot("api", promote(), "test", &checker)
+        .await
+        .unwrap();
+    let before = serde_json::to_value(manager.list_deployments()).unwrap();
+    block_appends(dir.path());
+    assert!(
+        manager
+            .rollback_service("api", RollbackRequest::default(), "test")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        serde_json::to_value(manager.list_deployments()).unwrap(),
+        before
+    );
+    unblock_appends(dir.path());
+    manager
+        .rollback_service("api", RollbackRequest::default(), "test")
+        .await
+        .unwrap();
+    assert_eq!(manager.authoritative_weights()["api"]["blue"], 100);
+}
+
+#[tokio::test]
+async fn synced_append_commits_even_when_checkpoint_rename_fails() {
+    let dir = TempDir::new().unwrap();
+    let manager = DeploymentManager::open(dir.path()).unwrap();
+    manager.sync_from_config(&sample_blue_green_config(None));
+    std::fs::create_dir(dir.path().join("ledger/state.json")).unwrap();
+    let revision = manager
+        .stage_slot("api", stage_request("green", "127.0.0.1:9999"), "test")
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.ledger().latest_revision_id(),
+        Some(revision.revision_id)
+    );
+    std::fs::remove_dir(dir.path().join("ledger/state.json")).unwrap();
+    let reopened = DeploymentManager::open(dir.path()).unwrap();
+    assert_eq!(reopened.staged_upstreams(), manager.staged_upstreams());
+    reopened
+        .stage_slot("api", stage_request("new", "127.0.0.1:9998"), "test")
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(dir.path().join("ledger/state.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[tokio::test]
+async fn torn_trailing_line_is_repaired_but_interior_corruption_is_rejected() {
+    use std::io::Write;
+    let dir = TempDir::new().unwrap();
+    let manager = DeploymentManager::open(dir.path()).unwrap();
+    manager.sync_from_config(&sample_blue_green_config(None));
+    manager
+        .stage_slot("api", stage_request("green", "127.0.0.1:9999"), "test")
+        .await
+        .unwrap();
+    let path = dir.path().join("ledger/deployments.jsonl");
+    let good = std::fs::read(&path).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"{\"revision_id\":")
+        .unwrap();
+    let reopened = DeploymentManager::open(dir.path()).unwrap();
+    assert_eq!(reopened.staged_upstreams(), manager.staged_upstreams());
+    assert_eq!(std::fs::read(&path).unwrap(), good);
+    let mut corrupt = b"not json\n".to_vec();
+    corrupt.extend_from_slice(&good);
+    std::fs::write(&path, corrupt).unwrap();
+    assert!(DeploymentManager::open(dir.path()).is_err());
+}
+
+#[tokio::test]
+async fn historical_restore_recovers_weights_staged_membership_and_live_secrets_after_restart() {
+    let dir = TempDir::new().unwrap();
+    let mut config = sample_blue_green_config(None);
+    config.admin.bearer_tokens = vec!["live-token".into()];
+    config.acme.eab_hmac_key = Some("live-eab".into());
+    let manager = DeploymentManager::open(dir.path()).unwrap();
+    manager.sync_from_config(&config);
+    manager
+        .stage_slot("api", stage_request("green", "127.0.0.1:9001"), "test")
+        .await
+        .unwrap();
+    let historical = manager
+        .record_config_revision(RevisionKind::ConfigApply, "test", "baseline", &config)
+        .unwrap();
+    manager
+        .stage_slot("api", stage_request("green", "127.0.0.1:9002"), "test")
+        .await
+        .unwrap();
+    manager
+        .stage_slot("api", stage_request("new", "127.0.0.1:9003"), "test")
+        .await
+        .unwrap();
+    manager
+        .promote_slot(
+            "api",
+            PromoteSlotRequest {
+                slot: "new".into(),
+                force: true,
+                auto_rollback: None,
+                actor: None,
+                reason: None,
+            },
+            "test",
+            &MockHealthChecker::default(),
+        )
+        .await
+        .unwrap();
+    drop(manager);
+    let manager = DeploymentManager::open(dir.path()).unwrap();
+    let (restored, revision) = manager
+        .restore_from_revision(&historical.revision_id, &config, "operator", "restore")
+        .unwrap();
+    assert_eq!(revision.kind, RevisionKind::ConfigRollback);
+    assert_eq!(restored.admin.bearer_tokens[0].expose(), "live-token");
+    assert_eq!(restored.acme.eab_hmac_key.unwrap().expose(), "live-eab");
+    assert_eq!(manager.authoritative_weights()["api"]["blue"], 100);
+    assert_eq!(
+        manager.staged_upstreams()["api"]["green"][0].address,
+        "127.0.0.1:9001"
+    );
+    assert!(!manager.staged_upstreams()["api"].contains_key("new"));
+    assert!(
+        !std::fs::read_to_string(dir.path().join("ledger/deployments.jsonl"))
+            .unwrap()
+            .contains("live-token")
+    );
+    let reopened = DeploymentManager::open(dir.path()).unwrap();
+    assert_eq!(reopened.staged_upstreams(), manager.staged_upstreams());
 }
 
 #[tokio::test]

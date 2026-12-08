@@ -4,13 +4,16 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use neotales_config::{Source, SourceError, Value};
 
 /// Maximum nested `.include` depth permitted while parsing UCL files.
 pub const MAX_INCLUDE_DEPTH: usize = 16;
+/// Hard allocation limit for each UCL document.
+pub const MAX_UCL_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// One-based source location in a UCL document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +33,13 @@ impl fmt::Display for Span {
 /// Error returned when lexing, parsing, or loading a UCL document fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UclError {
+    /// File context retained across nested includes.
+    File {
+        /// File containing the diagnostic.
+        path: PathBuf,
+        /// Structured underlying diagnostic.
+        error: Box<UclError>,
+    },
     /// Lexical or grammatical error at a specific line and column.
     Syntax {
         /// Source position where the error occurred.
@@ -69,6 +79,13 @@ pub enum UclError {
 }
 
 impl UclError {
+    /// Innermost error classification without the file context wrapper.
+    pub fn cause(&self) -> &Self {
+        match self {
+            Self::File { error, .. } => error.cause(),
+            other => other,
+        }
+    }
     fn syntax(span: Span, message: impl Into<String>) -> Self {
         Self::Syntax {
             span,
@@ -86,6 +103,7 @@ impl UclError {
     /// Returns the source [`Span`] associated with this error, if any.
     pub const fn span(&self) -> Option<Span> {
         match self {
+            Self::File { error, .. } => error.span(),
             Self::Syntax { span, .. }
             | Self::Unrepresentable { span, .. }
             | Self::IncludeDepth { span, .. }
@@ -96,8 +114,9 @@ impl UclError {
     }
 
     /// Converts this error into a sanitized [`neotales_config::SourceError`].
-    pub const fn to_source_error(&self) -> SourceError {
+    pub fn to_source_error(&self) -> SourceError {
         match self {
+            Self::File { error, .. } => error.to_source_error(),
             Self::Unrepresentable { .. } => SourceError::unrepresentable(),
             Self::IncludeMissing { .. } | Self::Io { .. } => SourceError::unavailable(),
             Self::Syntax { .. } | Self::IncludeDepth { .. } | Self::IncludeCycle { .. } => {
@@ -110,6 +129,7 @@ impl UclError {
 impl fmt::Display for UclError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::File { path, error } => write!(f, "{}: {error}", path.display()),
             Self::Syntax { span, message } => write!(f, "UCL syntax error at {span}: {message}"),
             Self::Unrepresentable { span, message } => {
                 write!(f, "UCL unrepresentable value at {span}: {message}")
@@ -142,6 +162,8 @@ pub struct UclSource {
     path: PathBuf,
     optional: bool,
     reload_on_change: bool,
+    allow_outside_root: bool,
+    watch_cache: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 #[allow(
@@ -164,6 +186,8 @@ impl UclSource {
             path: path.into(),
             optional: false,
             reload_on_change: true,
+            allow_outside_root: false,
+            watch_cache: Arc::default(),
         }
     }
 
@@ -185,32 +209,60 @@ impl UclSource {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Explicitly disables the default include jail at the base file's directory.
+    #[must_use]
+    pub const fn allow_outside_root(mut self, allow: bool) -> Self {
+        self.allow_outside_root = allow;
+        self
+    }
+
+    /// Loads with structured file and parser diagnostics intact.
+    pub fn load_detailed(&self) -> Result<Value, UclError> {
+        if self.optional
+            && let Err(err) = fs::metadata(&self.path)
+            && is_true_not_found(&self.path, &err)
+        {
+            return Ok(Value::Map(BTreeMap::new()));
+        }
+        let mut ctx = IncludeContext::new();
+        let result = parse_file_context(&self.path, self.allow_outside_root, &mut ctx);
+        let mut cache = self
+            .watch_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Retain last-good dependencies on failed parses; add newly discovered ones.
+        if result.is_ok() {
+            cache.clear();
+        }
+        for path in ctx.included_paths {
+            if !cache.contains(&path) {
+                cache.push(path);
+            }
+        }
+        result
+    }
 }
 
 impl Source for UclSource {
     fn load(&self) -> Result<Value, SourceError> {
-        if self.optional {
-            match fs::read(&self.path) {
-                Ok(_) => {}
-                Err(err) if is_true_not_found(&self.path, &err) => {
-                    return Ok(Value::Map(BTreeMap::new()));
-                }
-                Err(_) => return Err(SourceError::unavailable()),
-            }
-        }
-
-        let (value, _) = parse_ucl_file(&self.path).map_err(|err| err.to_source_error())?;
-        Ok(value)
+        self.load_detailed().map_err(|err| err.to_source_error())
     }
 
     fn watch_paths(&self) -> Vec<PathBuf> {
         if !self.reload_on_change {
             return Vec::new();
         }
-        match parse_ucl_file(&self.path) {
-            Ok((_, paths)) => paths,
-            Err(_) => vec![self.path.clone()],
+        let _ = self.load_detailed();
+        let mut paths = self
+            .watch_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !paths.contains(&self.path) {
+            paths.push(self.path.clone());
         }
+        paths
     }
 }
 
@@ -227,16 +279,28 @@ pub fn parse_ucl_str(input: &str) -> Result<Value, UclError> {
 /// and returns all participating file paths (root + included files) for watch tracking.
 pub fn parse_ucl_file(path: &Path) -> Result<(Value, Vec<PathBuf>), UclError> {
     let mut ctx = IncludeContext::new();
-    let canonical = fs::canonicalize(path).map_err(|err| UclError::Io {
-        message: format!("failed to resolve UCL file: {err}"),
-    })?;
-    ctx.active_stack.push(canonical);
+    let value = parse_file_context(path, false, &mut ctx)?;
+    Ok((value, ctx.included_paths))
+}
+
+fn parse_file_context(
+    path: &Path,
+    allow_outside_root: bool,
+    ctx: &mut IncludeContext,
+) -> Result<Value, UclError> {
     ctx.record_path(path.to_path_buf());
-
-    let map = read_and_parse_file(path, &mut ctx)?;
+    let canonical = fs::canonicalize(path).map_err(|err| UclError::Io {
+        message: format!("failed to resolve UCL file {}: {err}", path.display()),
+    })?;
+    ctx.root = if allow_outside_root {
+        None
+    } else {
+        canonical.parent().map(Path::to_path_buf)
+    };
+    ctx.active_stack.push(canonical.clone());
+    let map = read_and_parse_file(&canonical, ctx)?;
     ctx.active_stack.pop();
-
-    Ok((Value::Map(map), ctx.included_paths))
+    Ok(Value::Map(map))
 }
 
 /// Recursively deep-merges `overlay` into `base`.
@@ -289,14 +353,63 @@ struct IncludeContext {
     depth: usize,
     active_stack: Vec<PathBuf>,
     included_paths: Vec<PathBuf>,
+    root: Option<PathBuf>,
 }
 
 impl IncludeContext {
+    fn read_include(
+        &mut self,
+        path: &Path,
+        span: Span,
+        optional: bool,
+    ) -> Result<Option<BTreeMap<String, Value>>, UclError> {
+        if self.depth >= MAX_INCLUDE_DEPTH {
+            return Err(UclError::IncludeDepth {
+                span,
+                max_depth: MAX_INCLUDE_DEPTH,
+            });
+        }
+        let canonical = match fs::canonicalize(path) {
+            Ok(c) => c,
+            Err(err) if optional && is_true_not_found(path, &err) => return Ok(None),
+            Err(err) => {
+                return Err(UclError::Io {
+                    message: format!(
+                        "failed to canonicalize included UCL file {}: {err}",
+                        path.display()
+                    ),
+                });
+            }
+        };
+        if self
+            .root
+            .as_ref()
+            .is_some_and(|root| !canonical.starts_with(root))
+        {
+            return Err(UclError::syntax(
+                span,
+                "included UCL file escapes config root; use allow_outside_root(true) explicitly to opt out",
+            ));
+        }
+        if self.active_stack.contains(&canonical) {
+            return Err(UclError::IncludeCycle { span });
+        }
+        self.record_path(path.to_path_buf());
+        self.record_path(canonical.clone());
+        self.active_stack.push(canonical.clone());
+        self.depth += 1;
+        let included = read_and_parse_file(&canonical, self);
+        self.depth -= 1;
+        self.active_stack.pop();
+        included.map(Some)
+    }
+
     fn new() -> Self {
         Self {
             depth: 0,
             active_stack: Vec::new(),
             included_paths: Vec::new(),
+            root: None,
         }
     }
 
@@ -311,14 +424,49 @@ fn read_and_parse_file(
     path: &Path,
     ctx: &mut IncludeContext,
 ) -> Result<BTreeMap<String, Value>, UclError> {
-    let bytes = fs::read(path).map_err(|err| UclError::Io {
-        message: format!("failed to read UCL file: {err}"),
-    })?;
-    let text = String::from_utf8(bytes).map_err(|_| UclError::Io {
-        message: "UCL file is not valid UTF-8".to_owned(),
-    })?;
-    let base_dir = path.parent();
-    parse_root_str(&text, base_dir, ctx)
+    let read = || -> Result<String, UclError> {
+        let metadata = fs::metadata(path).map_err(|err| UclError::Io {
+            message: err.to_string(),
+        })?;
+        if !metadata.is_file() || metadata.len() > MAX_UCL_FILE_BYTES {
+            return Err(UclError::Io {
+                message: "UCL requires a regular file of at most 4 MiB".to_owned(),
+            });
+        }
+        let file = fs::File::open(path).map_err(|err| UclError::Io {
+            message: err.to_string(),
+        })?;
+        let metadata = file.metadata().map_err(|err| UclError::Io {
+            message: err.to_string(),
+        })?;
+        if !metadata.is_file() || metadata.len() > MAX_UCL_FILE_BYTES {
+            return Err(UclError::Io {
+                message: "UCL requires a regular file of at most 4 MiB".to_owned(),
+            });
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_UCL_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| UclError::Io {
+                message: err.to_string(),
+            })?;
+        if bytes.len() as u64 > MAX_UCL_FILE_BYTES {
+            return Err(UclError::Io {
+                message: "UCL file exceeds 4 MiB".to_owned(),
+            });
+        }
+        String::from_utf8(bytes).map_err(|_| UclError::Io {
+            message: "UCL file is not valid UTF-8".to_owned(),
+        })
+    };
+    let result = read().and_then(|text| parse_root_str(&text, path.parent(), ctx));
+    result.map_err(|error| match error {
+        UclError::File { .. } => error,
+        error => UclError::File {
+            path: path.to_path_buf(),
+            error: Box::new(error),
+        },
+    })
 }
 
 fn parse_root_str(
@@ -921,44 +1069,31 @@ impl<'a, 'ctx> Parser<'a, 'ctx> {
             }
         };
 
+        let raw = Path::new(&pattern);
+        let resolved = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            self.base_dir.unwrap_or_else(|| Path::new(".")).join(raw)
+        };
+        if (try_include || pattern.contains('*'))
+            && let Some(parent) = resolved.parent()
+        {
+            self.ctx.record_path(parent.to_path_buf());
+            // Watch the closest existing ancestor too, for optional missing directories.
+            if let Some(existing) = parent.ancestors().find(|p| p.is_dir()) {
+                self.ctx.record_path(existing.to_path_buf());
+            }
+        }
         let resolved_paths =
             resolve_include_paths(&pattern, self.base_dir, directive_span, try_include)?;
 
         for inc_path in resolved_paths {
-            if self.ctx.depth >= MAX_INCLUDE_DEPTH {
-                return Err(UclError::IncludeDepth {
-                    span: directive_span,
-                    max_depth: MAX_INCLUDE_DEPTH,
-                });
+            if let Some(map) = self
+                .ctx
+                .read_include(&inc_path, directive_span, try_include)?
+            {
+                deep_merge_maps(target_map, map);
             }
-
-            let canonical = match fs::canonicalize(&inc_path) {
-                Ok(c) => c,
-                Err(err) if try_include && is_true_not_found(&inc_path, &err) => continue,
-                Err(err) => {
-                    return Err(UclError::Io {
-                        message: format!("failed to canonicalize included UCL file: {err}"),
-                    });
-                }
-            };
-
-            if self.ctx.active_stack.contains(&canonical) {
-                return Err(UclError::IncludeCycle {
-                    span: directive_span,
-                });
-            }
-
-            self.ctx.record_path(inc_path.clone());
-            self.ctx.active_stack.push(canonical);
-            self.ctx.depth += 1;
-
-            let included = read_and_parse_file(&inc_path, self.ctx);
-
-            self.ctx.depth -= 1;
-            self.ctx.active_stack.pop();
-
-            let included_map = included?;
-            deep_merge_maps(target_map, included_map);
         }
 
         Ok(())
@@ -1141,7 +1276,7 @@ fn resolve_include_paths(
 
     match fs::metadata(&resolved) {
         Ok(meta) => {
-            if meta.is_dir() {
+            if !meta.is_file() {
                 return Err(UclError::Io {
                     message: ".include target is a directory".to_owned(),
                 });
@@ -1636,12 +1771,14 @@ EOF
         assert_eq!(api["connect_timeout"], Value::String("2s".to_owned()));
         assert_eq!(api["request_timeout"], Value::String("15s".to_owned()));
 
-        assert_eq!(watch_paths.len(), 3);
+        assert_eq!(watch_paths.len(), 5);
         assert_eq!(watch_paths[0], main_path);
-        assert_eq!(watch_paths[1], conf_d.join("01-first.ucl"));
-        assert_eq!(watch_paths[2], conf_d.join("02-second.ucl"));
+        assert!(watch_paths.contains(&conf_d.join("01-first.ucl")));
+        assert!(watch_paths.contains(&conf_d.join("02-second.ucl")));
+        assert!(watch_paths.contains(&conf_d));
+        assert!(watch_paths.contains(&dir.path().to_path_buf()));
 
-        // UclSource::watch_paths returns all 3 paths
+        // UclSource also tracks glob and optional-include parent directories.
         let src = UclSource::new(&main_path);
         assert_eq!(src.watch_paths(), watch_paths);
 
@@ -1649,7 +1786,7 @@ EOF
         let bad_missing = dir.path().join("bad_missing.ucl");
         fs::write(&bad_missing, r#".include "does_not_exist.ucl""#).unwrap();
         let err = parse_ucl_file(&bad_missing).unwrap_err();
-        assert!(matches!(err, UclError::IncludeMissing { .. }));
+        assert!(matches!(err.cause(), UclError::IncludeMissing { .. }));
         assert_eq!(err.to_source_error(), SourceError::unavailable());
 
         // Cycle detection
@@ -1658,7 +1795,7 @@ EOF
         fs::write(&cyc_a, r#".include "b.ucl""#).unwrap();
         fs::write(&cyc_b, r#".include "a.ucl""#).unwrap();
         let err = parse_ucl_file(&cyc_a).unwrap_err();
-        assert!(matches!(err, UclError::IncludeCycle { .. }));
+        assert!(matches!(err.cause(), UclError::IncludeCycle { .. }));
         assert_eq!(err.to_source_error(), SourceError::invalid());
 
         // UclSource integration with Builder
