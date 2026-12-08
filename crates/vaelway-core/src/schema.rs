@@ -1,0 +1,575 @@
+//! Deterministic JSON Schema 2020-12 generator for [`crate::config::VaelwayConfig`].
+
+use serde_json::{Map, Value, json};
+
+/// Generates a deterministic JSON Schema (Draft 2020-12) describing [`crate::config::VaelwayConfig`],
+/// every sub-section, type, default value, and configuration examples for AI agents and operators.
+pub fn vaelway_config_json_schema() -> Value {
+    let mut defs = Map::new();
+    insert_defs(&mut defs, schema_defs_scalars_and_listeners());
+    insert_defs(&mut defs, schema_defs_routes());
+    insert_defs(&mut defs, schema_defs_services());
+    insert_defs(&mut defs, schema_defs_resilience_and_security());
+    insert_defs(&mut defs, schema_defs_tcp());
+    insert_defs(&mut defs, schema_defs_tls());
+    insert_defs(&mut defs, schema_defs_admin_and_observability());
+
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://vaelway.neotales.dev/schemas/v1/vaelway.schema.json",
+        "title": "VaelwayConfig",
+        "description": "Declarative configuration schema for the Vaelway reverse proxy, TLS/ACME engine, L4 database/TLS router, and Blue/Green deployment controller.",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "version": {
+                "type": "integer",
+                "const": 1,
+                "default": 1,
+                "description": "Configuration schema version (must be 1)."
+            },
+            "state_dir": {
+                "type": "string",
+                "default": "./vaelway-state",
+                "description": "Directory for persistent runtime state (certificates, ACME account, deployment ledger, logs)."
+            },
+            "listeners": {
+                "type": "object",
+                "default": {},
+                "description": "Named network listeners (HTTP, HTTPS, or L4 TCP).",
+                "additionalProperties": { "$ref": "#/$defs/ListenerConfig" },
+                "examples": [{
+                    "http": { "bind": "0.0.0.0:80", "protocol": "http", "redirect_https_port": 443 },
+                    "https": { "bind": "0.0.0.0:443", "protocol": "https", "tls": true, "http2": true }
+                }]
+            },
+            "routes": {
+                "type": "object",
+                "default": {},
+                "description": "Named L7 HTTP/HTTPS routing rules.",
+                "additionalProperties": { "$ref": "#/$defs/HttpRouteConfig" },
+                "examples": [{
+                    "api": {
+                        "hosts": ["api.example.com"],
+                        "paths": ["/api/{*rest}"],
+                        "service": "api",
+                        "priority": 100
+                    }
+                }]
+            },
+            "services": {
+                "type": "object",
+                "default": {},
+                "description": "Named L7 upstream backend services and Blue/Green deployment slots.",
+                "additionalProperties": { "$ref": "#/$defs/ServiceConfig" }
+            },
+            "tcp_services": {
+                "type": "object",
+                "default": {},
+                "description": "Named L4 TCP and protocol-aware TLS services (Postgres, MySQL, Redis, SNI passthrough).",
+                "additionalProperties": { "$ref": "#/$defs/TcpServiceConfig" }
+            },
+            "tls": { "$ref": "#/$defs/TlsConfig" },
+            "acme": { "$ref": "#/$defs/AcmeConfig" },
+            "admin": { "$ref": "#/$defs/AdminConfig" },
+            "dashboard": { "$ref": "#/$defs/DashboardConfig" },
+            "docker": { "$ref": "#/$defs/DockerProviderConfig" },
+            "observability": { "$ref": "#/$defs/ObservabilityConfig" },
+            "security": { "$ref": "#/$defs/GlobalSecurityConfig" }
+        },
+        "$defs": Value::Object(defs)
+    })
+}
+
+fn insert_defs(target: &mut Map<String, Value>, chunk: Value) {
+    if let Value::Object(map) = chunk {
+        for (k, v) in map {
+            target.insert(k, v);
+        }
+    }
+}
+
+fn schema_defs_scalars_and_listeners() -> Value {
+    json!({
+        "ConfigDuration": {
+            "oneOf": [
+                { "type": "integer", "minimum": 0 },
+                { "type": "string", "pattern": "^[0-9_]+(ms|s|m|h|d)$" }
+            ],
+            "description": "Duration as integer milliseconds or human string (e.g., \"500ms\", \"30s\", \"2m\", \"24h\", \"7d\").",
+            "examples": ["500ms", "30s", "5m", "6h"]
+        },
+        "ConfigByteSize": {
+            "oneOf": [
+                { "type": "integer", "minimum": 0 },
+                { "type": "string", "pattern": "^[0-9_]+(b|k|kb|kib|m|mb|mib|g|gb|gib|t|tb|tib)$" }
+            ],
+            "description": "Byte size as integer bytes or human string (e.g., \"512b\", \"64kib\", \"10mb\", \"1gb\").",
+            "examples": ["64kib", "1mb", "10mb", "1gb"]
+        },
+        "ListenerConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "bind": { "type": "string", "default": "0.0.0.0:8080", "description": "Socket address (IP:port) to bind." },
+                "protocol": { "type": "string", "enum": ["http", "https", "tcp"], "default": "http" },
+                "tls": { "type": "boolean", "default": false, "description": "Enable TLS termination on this listener." },
+                "http2": { "type": "boolean", "default": true, "description": "Enable HTTP/2 ALPN negotiation." },
+                "h2c": { "type": "boolean", "default": false, "description": "Accept cleartext HTTP/2 prior-knowledge on HTTP listeners." },
+                "redirect_https_port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535, "default": null },
+                "read_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "30s" },
+                "write_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "30s" },
+                "idle_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "60s" },
+                "drain_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "15s" },
+                "max_connections": { "type": ["integer", "null"], "minimum": 1, "default": null }
+            }
+        }
+    })
+}
+
+fn schema_defs_routes() -> Value {
+    json!({
+        "HttpRouteConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "priority": { "type": "integer", "default": 0, "description": "Higher priority wins when routes tie." },
+                "hosts": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "paths": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "methods": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "headers": {
+                    "type": "object",
+                    "default": {},
+                    "additionalProperties": { "$ref": "#/$defs/HeaderMatch" }
+                },
+                "service": { "type": "string", "description": "Target key in top-level services map." },
+                "rewrite": { "oneOf": [{ "$ref": "#/$defs/PathRewriteConfig" }, { "type": "null" }], "default": null },
+                "timeouts": { "oneOf": [{ "$ref": "#/$defs/RouteTimeoutsConfig" }, { "type": "null" }], "default": null },
+                "retry": { "oneOf": [{ "$ref": "#/$defs/RetryConfig" }, { "type": "null" }], "default": null },
+                "rate_limit": { "oneOf": [{ "$ref": "#/$defs/RateLimitConfig" }, { "type": "null" }], "default": null },
+                "jwt_auth": { "oneOf": [{ "$ref": "#/$defs/JwtAuthConfig" }, { "type": "null" }], "default": null },
+                "ip_filter": { "oneOf": [{ "$ref": "#/$defs/IpFilterConfig" }, { "type": "null" }], "default": null },
+                "max_body_bytes": { "oneOf": [{ "$ref": "#/$defs/ConfigByteSize" }, { "type": "null" }], "default": null },
+                "security_headers": { "oneOf": [{ "$ref": "#/$defs/SecurityHeadersConfig" }, { "type": "null" }], "default": null },
+                "request_headers": { "$ref": "#/$defs/HeaderMutationConfig" },
+                "response_headers": { "$ref": "#/$defs/HeaderMutationConfig" },
+                "websocket": { "type": "boolean", "default": true }
+            }
+        },
+        "HeaderMatch": {
+            "oneOf": [
+                { "type": "string" },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "exact": { "type": ["string", "null"] },
+                        "prefix": { "type": ["string", "null"] },
+                        "present": { "type": ["boolean", "null"] }
+                    }
+                }
+            ]
+        },
+        "PathRewriteConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "strip_prefix": { "type": ["string", "null"], "default": null },
+                "add_prefix": { "type": ["string", "null"], "default": null },
+                "replace_path": { "type": ["string", "null"], "default": null }
+            }
+        },
+        "RouteTimeoutsConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "request": { "oneOf": [{ "$ref": "#/$defs/ConfigDuration" }, { "type": "null" }], "default": null },
+                "idle": { "oneOf": [{ "$ref": "#/$defs/ConfigDuration" }, { "type": "null" }], "default": null }
+            }
+        },
+        "HeaderMutationConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "set": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
+                "add": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
+                "remove": { "type": "array", "items": { "type": "string" }, "default": [] }
+            }
+        }
+    })
+}
+
+fn schema_defs_services() -> Value {
+    json!({
+        "ServiceConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "protocol": { "type": "string", "enum": ["http1", "h2c", "grpc", "https"], "default": "http1" },
+                "lb": { "type": "string", "enum": ["round_robin", "weighted", "least_conn", "ip_hash"], "default": "round_robin" },
+                "slots": { "type": "object", "additionalProperties": { "$ref": "#/$defs/SlotConfig" }, "default": {} },
+                "upstreams": { "type": "array", "items": { "$ref": "#/$defs/UpstreamConfig" }, "default": [] },
+                "slot_pinning": { "oneOf": [{ "$ref": "#/$defs/SlotPinningConfig" }, { "type": "null" }], "default": null },
+                "auto_rollback": { "oneOf": [{ "$ref": "#/$defs/AutoRollbackConfig" }, { "type": "null" }], "default": null },
+                "health_check": { "oneOf": [{ "$ref": "#/$defs/HealthCheckConfig" }, { "type": "null" }], "default": null },
+                "passive_health": { "oneOf": [{ "$ref": "#/$defs/PassiveHealthConfig" }, { "type": "null" }], "default": null },
+                "circuit_breaker": { "oneOf": [{ "$ref": "#/$defs/CircuitBreakerConfig" }, { "type": "null" }], "default": null },
+                "bulkhead": { "oneOf": [{ "$ref": "#/$defs/BulkheadConfig" }, { "type": "null" }], "default": null },
+                "tls_upstream": { "$ref": "#/$defs/UpstreamTlsConfig" },
+                "connect_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "5s" },
+                "request_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "30s" }
+            }
+        },
+        "SlotConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "weight": { "type": "integer", "minimum": 0, "maximum": 100, "default": 0 },
+                "upstreams": { "type": "array", "items": { "$ref": "#/$defs/UpstreamConfig" }, "default": [] }
+            }
+        },
+        "UpstreamConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "address": { "type": "string", "description": "Upstream host:port address." },
+                "weight": { "type": "integer", "minimum": 0, "default": 1 },
+                "max_conns": { "type": ["integer", "null"], "minimum": 1, "default": null }
+            }
+        },
+        "SlotPinningConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "header": { "type": ["string", "null"], "default": null },
+                "cookie": { "type": ["string", "null"], "default": null },
+                "allow_unhealthy": { "type": "boolean", "default": false }
+            }
+        },
+        "AutoRollbackConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "watch_window": { "$ref": "#/$defs/ConfigDuration", "default": "60s" },
+                "eval_interval": { "$ref": "#/$defs/ConfigDuration", "default": "1s" },
+                "error_rate_threshold": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0, "default": 0.05 },
+                "min_requests": { "type": "integer", "minimum": 0, "default": 20 },
+                "consecutive_failures": { "type": "integer", "minimum": 0, "default": 10 }
+            }
+        },
+        "HealthCheckConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "path": { "type": "string", "default": "/healthz" },
+                "interval": { "$ref": "#/$defs/ConfigDuration", "default": "10s" },
+                "timeout": { "$ref": "#/$defs/ConfigDuration", "default": "2s" },
+                "healthy_threshold": { "type": "integer", "minimum": 1, "default": 2 },
+                "unhealthy_threshold": { "type": "integer", "minimum": 1, "default": 3 },
+                "expected_statuses": { "type": "array", "items": { "type": "integer" }, "default": [] }
+            }
+        },
+        "PassiveHealthConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "consecutive_failures": { "type": "integer", "minimum": 1, "default": 5 },
+                "eject_duration": { "$ref": "#/$defs/ConfigDuration", "default": "30s" }
+            }
+        }
+    })
+}
+
+fn schema_defs_resilience_and_security() -> Value {
+    json!({
+        "RetryConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "max_attempts": { "type": "integer", "minimum": 1, "default": 3 },
+                "base_delay": { "$ref": "#/$defs/ConfigDuration", "default": "50ms" },
+                "max_delay": { "$ref": "#/$defs/ConfigDuration", "default": "1s" },
+                "budget": { "$ref": "#/$defs/ConfigDuration", "default": "5s" },
+                "retry_on_status": { "type": "boolean", "default": true },
+                "max_buffered_body_bytes": { "$ref": "#/$defs/ConfigByteSize", "default": "1mb" }
+            }
+        },
+        "RateLimitConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "per_second": { "type": ["integer", "null"], "minimum": 1, "default": null },
+                "per_minute": { "type": ["integer", "null"], "minimum": 1, "default": null },
+                "per_hour": { "type": ["integer", "null"], "minimum": 1, "default": null },
+                "per_day": { "type": ["integer", "null"], "minimum": 1, "default": null },
+                "key_by": {
+                    "oneOf": [
+                        { "type": "string", "enum": ["ip", "route_and_ip"] },
+                        {
+                            "type": "object",
+                            "required": ["header"],
+                            "properties": { "header": { "type": "string" } }
+                        }
+                    ],
+                    "default": "ip"
+                },
+                "route_limit": { "type": ["integer", "null"], "minimum": 1, "default": null }
+            }
+        },
+        "CircuitBreakerConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "failure_threshold": { "type": "integer", "minimum": 1, "default": 5 },
+                "break_duration": { "$ref": "#/$defs/ConfigDuration", "default": "30s" }
+            }
+        },
+        "BulkheadConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "max_in_flight": { "type": "integer", "minimum": 1, "default": 256 },
+                "max_queue": { "type": "integer", "minimum": 0, "default": 64 }
+            }
+        },
+        "JwtAuthConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "jwks_json": { "type": ["string", "null"], "default": null },
+                "jwks_url": { "type": ["string", "null"], "default": null },
+                "jwks_refresh": { "$ref": "#/$defs/ConfigDuration", "default": "5m" },
+                "issuer": { "type": ["string", "null"], "default": null },
+                "audience": { "type": ["string", "null"], "default": null },
+                "required_scopes": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "clock_skew": { "$ref": "#/$defs/ConfigDuration", "default": "30s" },
+                "forward_claims_headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} }
+            }
+        },
+        "IpFilterConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "allow": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "deny": { "type": "array", "items": { "type": "string" }, "default": [] }
+            }
+        },
+        "SecurityHeadersConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "hsts": { "type": "boolean", "default": true },
+                "hsts_max_age": { "type": "integer", "default": 31_536_000 },
+                "hsts_include_subdomains": { "type": "boolean", "default": false },
+                "x_content_type_options": { "type": ["string", "null"], "default": "nosniff" },
+                "x_frame_options": { "type": ["string", "null"], "default": "DENY" },
+                "referrer_policy": { "type": ["string", "null"], "default": "strict-origin-when-cross-origin" },
+                "content_security_policy": { "type": ["string", "null"], "default": null }
+            }
+        },
+        "GlobalSecurityConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "trusted_proxies": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "default_max_body_bytes": { "$ref": "#/$defs/ConfigByteSize", "default": "10mb" }
+            }
+        }
+    })
+}
+
+fn schema_defs_tcp() -> Value {
+    json!({
+        "TcpServiceConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "listener": { "type": "string" },
+                "mode": {
+                    "type": "string",
+                    "enum": ["tcp", "raw_tls", "redis", "sni_passthrough", "postgres", "mysql"],
+                    "default": "tcp"
+                },
+                "sni": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "lb": { "type": "string", "enum": ["round_robin", "weighted", "least_conn", "ip_hash"], "default": "round_robin" },
+                "upstreams": { "type": "array", "items": { "$ref": "#/$defs/UpstreamConfig" }, "default": [] },
+                "upstream_tls": { "$ref": "#/$defs/UpstreamTlsConfig" },
+                "require_tls": { "type": "boolean", "default": true },
+                "health_check": { "oneOf": [{ "$ref": "#/$defs/TcpHealthCheckConfig" }, { "type": "null" }], "default": null },
+                "connect_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "5s" },
+                "idle_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "5m" }
+            }
+        },
+        "TcpHealthCheckConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "interval": { "$ref": "#/$defs/ConfigDuration", "default": "10s" },
+                "timeout": { "$ref": "#/$defs/ConfigDuration", "default": "2s" },
+                "healthy_threshold": { "type": "integer", "minimum": 1, "default": 2 },
+                "unhealthy_threshold": { "type": "integer", "minimum": 1, "default": 3 }
+            }
+        },
+        "UpstreamTlsConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "server_name": { "type": ["string", "null"], "default": null },
+                "insecure_skip_verify": { "type": "boolean", "default": false },
+                "ca_pem": { "type": ["string", "null"], "default": null },
+                "client_cert_pem": { "type": ["string", "null"], "default": null },
+                "client_key_pem": { "type": ["string", "null"], "default": null },
+                "postgres_direct": { "type": "boolean", "default": false }
+            }
+        }
+    })
+}
+
+fn schema_defs_tls() -> Value {
+    json!({
+        "TlsConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "store": { "$ref": "#/$defs/CertStoreConfig" },
+                "fallback_self_signed": { "type": "boolean", "default": false },
+                "dev_ca": { "$ref": "#/$defs/DevCaConfig" },
+                "client_ca_pem": { "type": ["string", "null"], "default": null },
+                "require_client_cert": { "type": "boolean", "default": false },
+                "min_version": { "type": "string", "enum": ["tls12", "tls13"], "default": "tls12" },
+                "static_certs": { "type": "array", "items": { "$ref": "#/$defs/StaticCertEntry" }, "default": [] }
+            }
+        },
+        "CertStoreConfig": {
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["type", "dir"],
+                    "properties": {
+                        "type": { "const": "file" },
+                        "dir": { "type": "string", "default": "./vaelway-state/certs" },
+                        "age_encrypt": { "type": "boolean", "default": false },
+                        "age_recipient": { "type": ["string", "null"], "default": null },
+                        "age_identity_file": { "type": ["string", "null"], "default": null }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["type"],
+                    "properties": {
+                        "type": { "const": "memory" }
+                    }
+                }
+            ]
+        },
+        "DevCaConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "common_name": { "type": "string", "default": "Vaelway Local Dev CA" },
+                "validity_days": { "type": "integer", "minimum": 1, "default": 365 },
+                "leaf_validity_days": { "type": "integer", "minimum": 1, "default": 90 }
+            }
+        },
+        "StaticCertEntry": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "domains": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "cert_pem": { "type": "string" },
+                "key_pem": { "type": "string" }
+            }
+        },
+        "AcmeConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "directory_url": { "type": "string", "default": "https://acme-v02.api.letsencrypt.org/directory" },
+                "email": { "type": ["string", "null"], "default": null },
+                "agree_tos": { "type": "boolean", "default": false },
+                "challenge": { "type": "string", "enum": ["http-01", "tls-alpn-01"], "default": "http-01" },
+                "domains": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "renew_before_days": { "type": "integer", "minimum": 1, "default": 30 },
+                "check_interval": { "$ref": "#/$defs/ConfigDuration", "default": "6h" },
+                "custom_ca_pem": { "type": ["string", "null"], "default": null },
+                "eab_kid": { "type": ["string", "null"], "default": null },
+                "eab_hmac_key": { "type": ["string", "null"], "format": "password", "default": null }
+            }
+        }
+    })
+}
+
+fn schema_defs_admin_and_observability() -> Value {
+    json!({
+        "AdminConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "bind": { "type": "string", "default": "127.0.0.1:9090" },
+                "bearer_tokens": { "type": "array", "items": { "type": "string", "format": "password" }, "default": [] },
+                "jwt": { "oneOf": [{ "$ref": "#/$defs/JwtAuthConfig" }, { "type": "null" }], "default": null },
+                "allow_insecure_no_auth": { "type": "boolean", "default": false },
+                "metrics_path": { "type": "string", "default": "/metrics" },
+                "audit_log_path": { "type": ["string", "null"], "default": null }
+            }
+        },
+        "DashboardConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "enabled": { "type": "boolean", "default": true },
+                "base_path": { "type": "string", "default": "/ui" }
+            }
+        },
+        "DockerProviderConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "endpoint": { "type": "string", "default": "unix:///var/run/docker.sock" },
+                "label_prefix": { "type": "string", "default": "vaelway" },
+                "exposed_by_default": { "type": "boolean", "default": false },
+                "network": { "type": ["string", "null"], "default": null },
+                "poll_fallback_interval": { "$ref": "#/$defs/ConfigDuration", "default": "30s" }
+            }
+        },
+        "ObservabilityConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "log_level": { "type": "string", "default": "info" },
+                "access_log": { "$ref": "#/$defs/FileLogConfig" },
+                "error_log": { "$ref": "#/$defs/FileLogConfig" },
+                "prometheus_enabled": { "type": "boolean", "default": true },
+                "otel": { "$ref": "#/$defs/OtelConfig" }
+            }
+        },
+        "FileLogConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "path": { "type": "string" },
+                "format": { "type": "string", "enum": ["json", "combined"], "default": "json" },
+                "rotation": { "type": "string", "enum": ["daily", "hourly", "never"], "default": "daily" }
+            }
+        },
+        "OtelConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "service_name": { "type": "string", "default": "vaelway" },
+                "endpoint": { "type": ["string", "null"], "default": null },
+                "sample_rate": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0 },
+                "export_interval": { "$ref": "#/$defs/ConfigDuration", "default": "5s" },
+                "batch_size": { "type": "integer", "minimum": 1, "default": 128 }
+            }
+        }
+    })
+}

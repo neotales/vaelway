@@ -1,0 +1,26 @@
+[package]
+name = "vaelway-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "UCL parser, conf.d loader, and hot-reloading ConfigProvider for Vaelway"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+neotales-config.workspace = true
+neotales-dotenv.workspace = true
+neotales-env.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tracing.workspace = true
+vaelway-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,106 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/neotales/vaelway"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+
+[workspace.dependencies]
+# Internal workspace crates
+vaelway-core = { version = "0.0.0-alpha.0", path = "crates/vaelway-core" }
+vaelway-config = { version = "0.0.0-alpha.0", path = "crates/vaelway-config" }
+vaelway-observability = { version = "0.0.0-alpha.0", path = "crates/vaelway-observability" }
+vaelway-tls = { version = "0.0.0-alpha.0", path = "crates/vaelway-tls" }
+vaelway-deploy = { version = "0.0.0-alpha.0", path = "crates/vaelway-deploy" }
+vaelway-docker = { version = "0.0.0-alpha.0", path = "crates/vaelway-docker" }
+vaelway-proxy = { version = "0.0.0-alpha.0", path = "crates/vaelway-proxy" }
+vaelway-admin = { version = "0.0.0-alpha.0", path = "crates/vaelway-admin" }
+vaelway-runtime = { version = "0.0.0-alpha.0", path = "crates/vaelway-runtime" }
+
+# Async & HTTP/Proxy runtime
+tokio = { version = "1.54.1", default-features = false, features = ["sync", "time"] }
+hyper = { version = "1.13.1", features = ["full"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["client", "client-legacy", "client-pool", "server", "server-auto", "server-graceful", "service", "http1", "http2", "tokio", "tracing"] }
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["ring", "http1", "http2", "tls12", "logging", "native-tokio", "webpki-tokio"] }
+http = "1.6.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+bytes = "1.12.2"
+matchit = "0.8.4"
+arc-swap = "1.9.5"
+axum = "0.8.9"
+tower = { version = "0.5.3", default-features = false, features = ["util", "timeout", "limit"] }
+tower-http = { version = "0.6.11", default-features = false, features = ["trace", "cors", "set-header", "timeout", "limit", "request-id", "sensitive-headers"] }
+
+# TLS (single `ring` crypto provider across all crates)
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls-pki-types = "1.16.0"
+rustls-pemfile = "2.2.0"
+rustls-native-certs = "0.8.5"
+webpki-roots = "1.0.12"
+x509-parser = "0.18.1"
+
+# HTTP client & Docker
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "charset", "http2", "json"] }
+bollard = "0.21.1"
+
+# CLI & Serialization
+clap = { version = "4.6.10", features = ["derive", "env"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+ipnet = { version = "2.12.3", features = ["serde"] }
+time = { version = "0.3.55", features = ["serde", "parsing", "formatting", "macros"] }
+uuid = { version = "1.29.3", features = ["v4", "v7", "serde"] }
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+futures-util = "0.3.34"
+
+# Observability
+metrics = "0.24.6"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "json", "env-filter", "ansi"] }
+tracing-appender = "0.2.5"
+
+# Cryptography & Security
+ed25519-dalek = "3.0.0"
+p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "pkcs8", "std"] }
+sha2 = "0.11.3"
+base64 = "0.23.1"
+subtle = "2.6.1"
+zeroize = { version = "1.9.2", features = ["derive"] }
+getrandom = { version = "0.4.4", features = ["sys_rng"] }
+
+# Dev / testing
+tempfile = "3.27.0"
+
+# Neotales & Vaelx ecosystem
+neotales-config = { version = "0.0.0-alpha.0", default-features = false, features = ["args", "dotenv", "environment", "ini", "json", "reload", "toml", "yaml"] }
+neotales-env = "0.0.0-alpha.1"
+neotales-dotenv = "0.0.0-alpha.1"
+neotales-x509 = "0.0.0-alpha.6"
+neotales-age = "0.0.0-alpha.6"
+neotales-resilience = "0.0.0-alpha.2"
+neotales-resilience-http = "0.0.0-alpha.2"
+neotales-retry = "0.0.0-alpha.2"
+vaelx-auth-verify = "0.0.0-alpha.1"
+vaelx-audit-core = { version = "0.0.0-alpha.1", default-features = false, features = ["tracing"] }
+vaelx-audit = { version = "0.0.0-alpha.1", default-features = false, features = ["hash-chain", "tracing"] }
