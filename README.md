@@ -1,0 +1,203 @@
+# Vaelway
+
+Fast, zero-`unsafe` Rust reverse proxy and edge server. `0.0.0-alpha.0` is built on `neotales-*` and `vaelx-*` for Docker, bare servers, and Kubernetes.
+
+Default branch is **`dev`**. License: MIT OR Apache-2.0.
+
+## Key features (`0.0.0-alpha.0`)
+
+- **Config.** UCL (nginx-style, pure Rust, `.include`), TOML, YAML, JSON, `conf.d/`, `.env`, and `${VAR}` / `${VAR:-default}` interpolation. Hot reload. `VAELWAY_` environment overrides use `__` as the nesting separator (`VAELWAY_ADMIN__BIND`).
+- **L7.** HTTP/1.1, HTTP/2, h2c/gRPC, WebSockets, GCRA rate limiting, Ed25519 JWT forward-auth, circuit breaker, bulkhead, idempotent retries, active and passive health checks.
+- **L4.** Plain TCP, SNI passthrough, raw TLS, Redis/Valkey TLS, PostgreSQL (`SSLRequest`, `GSSENCRequest`, PG17 direct TLS with ALPN `postgresql`), MySQL (`HandshakeV10` + `SSLRequest` STARTTLS, sequence-ID sync).
+- **Certificates.** RFC 8555 ACME `http-01`, `tls-alpn-01`, and `dns-01`. Built-in DNS providers: Cloudflare, Porkbun, AWS Route53, Azure DNS, Google Cloud DNS. EAB for ZeroSSL, Google Trust Services, and Sectigo. Local Dev CA (`neotales-x509`). Atomic filesystem store, private keys mode `0600`, optional `neotales-age` encryption. `VaelguardStore` is a documented seam only.
+- **Blue/green.** Named slots, canary weights, header/cookie pinning, health-gated promotion, automatic error-rate and consecutive-failure rollback, immutable revision ledger, whole-config rollback.
+- **Docker labels.** Live `vaelway.*` discovery. A missing daemon degrades the provider; it does not stop the process.
+- **Admin and dashboard.** Optional Admin REST API (OpenAPI 3.1), Bearer or Ed25519 JWT auth, tamper-evident `vaelx-audit` hash chain, CSP-hardened dashboard at `/ui` in the same binary.
+- **Observability.** Prometheus `/metrics`, W3C `traceparent` plus OTLP/HTTP export, rotating access and error logs.
+- **Agent and human CLI.** `--json` on every command. `vaelway schema` (JSON Schema 2020-12 and OpenAPI 3.1). `vaelway explain` dry-run route debugger. `vaelway doctor`.
+
+## Quickstart
+
+```sh
+cargo run --offline --locked --bin vaelway -- init --format ucl -o vaelway.ucl
+cargo run --offline --locked --bin vaelway -- validate --config vaelway.ucl --json
+cargo run --offline --locked --bin vaelway -- explain --config vaelway.ucl --host localhost --path / --method GET --json
+cargo run --offline --locked --bin vaelway -- serve --config vaelway.ucl
+```
+
+`init --with-dev-ca` writes a local CA under `state_dir/certs`. Do not trust that CA outside a dev machine.
+
+Admin defaults to `http://127.0.0.1:9090`. Token: `--token` or `VAELWAY_ADMIN_TOKEN`. Exit `0` success, `1` operational failure (including a tampered audit chain), `2` bad CLI or invalid config.
+
+## Configuration
+
+Full validated files: [`examples/vaelway.ucl`](examples/vaelway.ucl) and [`examples/vaelway.toml`](examples/vaelway.toml). Excerpt:
+
+```ucl
+version = 1
+state_dir = "/var/lib/vaelway"
+
+listeners "http" {
+  bind = 0.0.0.0:80
+  protocol = http
+  redirect_https_port = 443
+}
+listeners "https" {
+  bind = 0.0.0.0:443
+  protocol = https
+  tls = true
+}
+
+services "api" {
+  slots "blue" { weight = 100  upstreams = [{ address = "api-blue:8080" }] }
+  slots "green" { weight = 0   upstreams = [{ address = "api-green:8080" }] }
+  auto_rollback { enabled = true  watch_window = 60s  eval_interval = 5s  error_rate_threshold = 0.05  min_requests = 20  consecutive_failures = 5 }
+  slot_pinning { header = "X-Vaelway-Slot"  cookie = "vaelway_slot" }
+}
+routes "api" {
+  hosts = ["api.example.com"]
+  paths = ["/api/{*rest}"]
+  service = api
+  rewrite { strip_prefix = "/api" }
+}
+
+tcp_services "postgres" { listener = postgres  mode = postgres  require_tls = true  upstreams = [{ address = "postgres:5432" }] }
+tcp_services "mysql"    { listener = mysql     mode = mysql     require_tls = true  upstreams = [{ address = "mysql:3306" }] }
+tcp_services "redis"    { listener = redis     mode = redis     require_tls = true  upstreams = [{ address = "redis:6379" }] }
+
+acme {
+  enabled = true
+  agree_tos = true
+  email = "ops@example.com"
+  challenge = "dns-01"
+  domains = ["*.example.com", "example.com"]
+  dns { provider = cloudflare  api_token = "replace-with-a-scoped-cloudflare-token"  propagation_delay = 5s  ttl = 60 }
+}
+admin { enabled = true  bind = 0.0.0.0:9090  bearer_tokens = ["replace-me-admin-token"]  audit_log_path = "/var/lib/vaelway/audit.jsonl" }
+dashboard { enabled = true  base_path = "/ui" }
+observability {
+  prometheus_enabled = true
+  access_log { enabled = true  path = "/var/lib/vaelway/logs/access.log"  format = json }
+  error_log  { enabled = true  path = "/var/lib/vaelway/logs/error.log"   format = json }
+  otel { enabled = true  endpoint = "http://127.0.0.1:4318/v1/traces"  sample_rate = 0.1 }
+}
+```
+
+`version` must be `1`. Slot weights in the file must sum to at most 100. A shift must sum to exactly 100. Postgres and MySQL cannot share a listener and cannot use SNI dispatch.
+
+### DNS-01 providers
+
+Set `acme.challenge` to `dns-01` and one tagged `acme.dns` block. `propagation_delay` (default `5s`) and `ttl` (default `60`) sit next to the provider fields, not inside a nested object. `provider` is the serde tag.
+
+| `provider` | Aliases | Required | Optional |
+| --- | --- | --- | --- |
+| `cloudflare` | | `api_token` | `zone_id`, `api_base_url` |
+| `porkbun` | | `api_key`, `secret_api_key` | `zone`, `api_base_url` |
+| `route53` | `aws_route53`, `aws` | `access_key_id`, `secret_access_key` | `session_token`, `hosted_zone_id`, `region` (default `us-east-1`), `api_base_url` |
+| `azure_dns` | `azure` | `subscription_id`, `resource_group`, `zone_name`, plus `access_token` **or** `tenant_id` + `client_id` + `client_secret` | `api_base_url`, `token_base_url` |
+| `google_cloud_dns` | `gcp`, `google_dns`, `gcp_dns` | `project`, `managed_zone`, plus `access_token` **or** `service_account_json` **or** `service_account_file` | `api_base_url`, `token_url` |
+
+Porkbun clamps TTL to at least 600. Set an explicit Porkbun `zone` for suffixes such as `co.uk`. Zone fields that are omitted are discovered (Cloudflare parent zone, Porkbun last two labels, Route53 exact-name parent). Azure and Google bearer tokens are not refreshed; client-credentials and service-account tokens are cached with an expiry margin.
+
+EAB: `eab_kid` and `eab_hmac_key` (base64url HMAC). Use them for ZeroSSL, GTS, and Sectigo. Let's Encrypt does not need EAB.
+
+Secrets redact to `[REDACTED]` on GET, explain-from-live, and ledger snapshots. A later PUT or rollback restores a redaction marker only when the DNS provider type is unchanged. A provider switch must include new credentials. `vaelway doctor` checks DNS-01 shape and service-account file readability. It does not call the DNS API.
+
+## Docker labels
+
+Prefix defaults to `vaelway`. `vaelway.enable=true` is required unless `docker.exposed_by_default` is true. Invalid containers are skipped. TCP-only containers do not emit an L7 service.
+
+| Label | Meaning |
+| --- | --- |
+| `vaelway.enable` | `true` or `false` |
+| `vaelway.service` | L7 or default TCP service name (else container name) |
+| `vaelway.slot` | Slot name (default `default`) |
+| `vaelway.weight` | Slot weight `0..=100` |
+| `vaelway.port` | Container port |
+| `vaelway.protocol` | `http1`, `h2c`, `grpc`, `https` |
+| `vaelway.lb` | `round_robin`, `weighted`, `least_conn`, `ip_hash` |
+| `vaelway.network` | Docker network used to pick the container IP |
+| `vaelway.host` / `hosts` | Route hosts (`*`, exact, or `*.example.com`) |
+| `vaelway.path` / `paths` | `matchit` paths, must start with `/` |
+| `vaelway.methods` | HTTP methods |
+| `vaelway.strip_prefix` | Path prefix to strip |
+| `vaelway.priority` | Route priority (higher wins) |
+| `vaelway.tls` / `vaelway.acme` | TLS hint; `acme=true` adds hosts to ACME domains |
+| `vaelway.websocket` | Allow HTTP upgrade |
+| `vaelway.healthcheck.path` | Active probe path, must start with `/` |
+| `vaelway.healthcheck.interval` | Probe interval (`10s`, `500ms`) |
+| `vaelway.ratelimit.per_second` | Also `per_minute`, `per_hour`, `per_day` |
+| `vaelway.max_body` | Body cap (`1mb`, `64kib`) |
+| `vaelway.http.<route>.<field>` | Extra named route |
+| `vaelway.tcp.mode` | `tcp`, `raw_tls`, `redis`, `sni_passthrough`, `postgres`, `mysql` |
+| `vaelway.tcp.listener` | Existing TCP listener name |
+| `vaelway.tcp.sni` | SNI patterns (raw TLS, Redis, passthrough only) |
+| `vaelway.tcp.port` | Container port for that TCP service |
+| `vaelway.tcp.upstream_tls` | Re-encrypt to the upstream |
+| `vaelway.tcp.require_tls` | Reject plaintext clients |
+| `vaelway.tcp.<name>.<field>` | Named TCP service on one container |
+
+File patches are priority 100. Docker patches are priority 200 and **replace** the named service, route, or TCP service. They do not deep-merge `auto_rollback`, pinning, or breakers.
+
+## Blue/green
+
+Weights in `DeploymentManager` are authoritative after discovery. Pin with `X-Vaelway-Slot: green` or cookie `vaelway_slot=green` when `slot_pinning` is set.
+
+```sh
+export VAELWAY_ADMIN_URL=http://127.0.0.1:9090
+export VAELWAY_ADMIN_TOKEN=replace-me-admin-token
+
+vaelway deploy stage api --slot green --upstream api-green:8080 --reason "stage green"
+vaelway deploy shift api --weight blue=90 --weight green=10 --reason "canary 10%"
+vaelway deploy promote api --slot green --reason "promote green"
+vaelway deploy rollback api --reason "manual rollback"
+vaelway deploy history --service api
+vaelway config rollback <revision_id> --reason "restore previous config"
+```
+
+The same mutations over HTTP. Shift weights must sum to **100**. A slot whose weight increases is health-gated. Failure is HTTP `409` with `error.code` `health_gate` (unhealthy, zero healthy upstreams, or an open circuit breaker). `--force` / `"force": true` bypasses the gate.
+
+```sh
+curl -sS -H "Authorization: Bearer $VAELWAY_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"slot":"green","upstreams":[{"address":"api-green:8080"}],"reason":"stage green"}' \
+  "$VAELWAY_ADMIN_URL/api/v1/deployments/api/stage"
+
+curl -sS -H "Authorization: Bearer $VAELWAY_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"weights":{"blue":90,"green":10},"force":false,"reason":"canary 10%"}' \
+  "$VAELWAY_ADMIN_URL/api/v1/deployments/api/shift"
+
+curl -sS -H "Authorization: Bearer $VAELWAY_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"slot":"green","force":false,"reason":"promote green"}' \
+  "$VAELWAY_ADMIN_URL/api/v1/deployments/api/promote"
+
+curl -sS -H "Authorization: Bearer $VAELWAY_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"reason":"manual rollback"}' \
+  "$VAELWAY_ADMIN_URL/api/v1/deployments/api/rollback"
+
+curl -sS -H "Authorization: Bearer $VAELWAY_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"reason":"restore previous config"}' \
+  "$VAELWAY_ADMIN_URL/api/v1/revisions/$REVISION_ID/rollback"
+```
+
+After a shift or promote, enabled `auto_rollback` watches the slot that gained weight for `watch_window`. It rolls back when `consecutive_failures` is hit, or when `error_rate` reaches `error_rate_threshold` after `min_requests`. The audit action is `deploy.auto_rollback`. Ledger files live in `<state_dir>/ledger/`.
+
+## Operations
+
+- [docs/DEBUGGING.md](docs/DEBUGGING.md) — `explain`, `doctor`, `RUST_LOG`, 404 / 409 / ACME / L4 / Docker / audit.
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — systemd, Docker Compose, Kubernetes.
+- [CHANGELOG.md](CHANGELOG.md) — shipped scope and alpha limits.
+- [AGENTS.md](AGENTS.md) — crate map and invariants for contributors.
+
+Dashboard CSP: `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'`.
+
+## Roadmap
+
+Shipped in `0.0.0-alpha.0`: the feature list above, including five DNS-01 providers and the `VaelguardStore` trait seam (`VaelguardStoreStub` returns not-implemented).
+
+Not in this alpha:
+
+- Vaelguard vault storage and automated central cert rotation
+- DNS-01 webhook or exec hooks
+- Kubernetes Ingress / Gateway API provider
+- HTTP/3 / QUIC
+- Distributed GCRA store

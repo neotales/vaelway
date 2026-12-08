@@ -1,0 +1,95 @@
+# Ready-to-run stack. From the repo root:
+#   docker compose -f examples/docker-compose.yml up --build
+#
+# Labels are discovered only when the config has docker.enabled = true and the
+# socket is mounted. A label patch replaces the whole named service (priority
+# 200), including file-level auto_rollback / pinning on that same name.
+# Postgres and Redis here are plaintext upstreams; Vaelway terminates TLS.
+
+services:
+  state-init:
+    image: busybox:1.36
+    user: "0:0"
+    volumes:
+      - vaelway-state:/var/lib/vaelway
+    command: ["chown", "-R", "65532:65532", "/var/lib/vaelway"]
+    restart: "no"
+
+  vaelway:
+    build:
+      context: ..
+      dockerfile: examples/Dockerfile
+    image: vaelway:0.0.0-alpha.0
+    depends_on:
+      state-init:
+        condition: service_completed_successfully
+    user: "65532:65532"
+    cap_add:
+      - NET_BIND_SERVICE
+    ports:
+      - "80:80"
+      - "443:443"
+      - "5432:5432"
+      - "3306:3306"
+      - "6379:6379"
+      - "9090:9090"
+    volumes:
+      - vaelway-state:/var/lib/vaelway
+      - ./vaelway.ucl:/etc/vaelway/vaelway.ucl:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    restart: unless-stopped
+
+  api-blue:
+    image: nginx:1.27-alpine
+    labels:
+      vaelway.enable: "true"
+      vaelway.service: api
+      vaelway.slot: blue
+      vaelway.weight: "100"
+      vaelway.port: "80"
+      vaelway.protocol: http1
+      vaelway.lb: round_robin
+      vaelway.host: api.example.com
+      vaelway.path: /api/{*rest}
+      vaelway.healthcheck.path: /
+      vaelway.healthcheck.interval: 10s
+
+  api-green:
+    image: nginx:1.27-alpine
+    labels:
+      vaelway.enable: "true"
+      vaelway.service: api
+      vaelway.slot: green
+      vaelway.weight: "0"
+      vaelway.port: "80"
+      vaelway.protocol: http1
+      vaelway.host: api.example.com
+      vaelway.path: /api/{*rest}
+      vaelway.healthcheck.path: /
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: replace-me
+    labels:
+      vaelway.enable: "true"
+      vaelway.service: postgres
+      vaelway.tcp.mode: postgres
+      vaelway.tcp.listener: postgres
+      vaelway.tcp.port: "5432"
+      vaelway.tcp.require_tls: "true"
+      vaelway.tcp.upstream_tls: "false"
+
+  redis:
+    image: redis:7-alpine
+    labels:
+      vaelway.enable: "true"
+      vaelway.service: redis
+      vaelway.tcp.mode: redis
+      vaelway.tcp.listener: redis
+      vaelway.tcp.port: "6379"
+      vaelway.tcp.require_tls: "true"
+      vaelway.tcp.upstream_tls: "false"
+
+volumes:
+  vaelway-state:

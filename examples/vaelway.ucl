@@ -1,0 +1,270 @@
+# Vaelway production-style configuration.
+# Validated by: vaelway validate --config examples/vaelway.ucl
+# Replace every placeholder credential before serving traffic.
+# Do not write the serialization marker [REDACTED] back as a secret.
+
+version = 1
+state_dir = "/var/lib/vaelway"
+
+# HTTP redirects to HTTPS after ACME HTTP-01 is served.
+listeners "http" {
+  bind = 0.0.0.0:80
+  protocol = http
+  tls = false
+  http2 = true
+  h2c = false
+  redirect_https_port = 443
+}
+
+listeners "https" {
+  bind = 0.0.0.0:443
+  protocol = https
+  tls = true
+  http2 = true
+  h2c = false
+}
+
+# Postgres and MySQL are not SNI-dispatchable. One TCP service per listener.
+listeners "postgres" {
+  bind = 0.0.0.0:5432
+  protocol = tcp
+  tls = true
+}
+
+listeners "mysql" {
+  bind = 0.0.0.0:3306
+  protocol = tcp
+  tls = true
+}
+
+listeners "redis" {
+  bind = 0.0.0.0:6379
+  protocol = tcp
+  tls = true
+}
+
+services "api" {
+  protocol = http1
+  lb = round_robin
+  connect_timeout = 5s
+  request_timeout = 30s
+
+  slot_pinning {
+    header = "X-Vaelway-Slot"
+    cookie = "vaelway_slot"
+    allow_unhealthy = false
+  }
+
+  auto_rollback {
+    enabled = true
+    watch_window = 60s
+    eval_interval = 5s
+    error_rate_threshold = 0.05
+    min_requests = 20
+    consecutive_failures = 5
+  }
+
+  health_check {
+    path = "/healthz"
+    interval = 10s
+    timeout = 2s
+    healthy_threshold = 2
+    unhealthy_threshold = 3
+  }
+
+  passive_health {
+    consecutive_failures = 5
+    eject_duration = 30s
+  }
+
+  circuit_breaker {
+    failure_threshold = 5
+    break_duration = 30s
+  }
+
+  bulkhead {
+    max_in_flight = 256
+    max_queue = 64
+  }
+
+  # Weights must sum to <= 100. Shift/promote require the live weights to sum to 100.
+  slots "blue" {
+    weight = 100
+    upstreams = [
+      { address = "api-blue:8080", weight = 1 }
+    ]
+  }
+
+  slots "green" {
+    weight = 0
+    upstreams = [
+      { address = "api-green:8080", weight = 1 }
+    ]
+  }
+}
+
+routes "api" {
+  priority = 100
+  hosts = ["api.example.com"]
+  paths = ["/api/{*rest}"]
+  methods = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+  service = api
+  websocket = true
+  max_body_bytes = 1mb
+
+  rewrite {
+    strip_prefix = "/api"
+  }
+
+  rate_limit {
+    per_second = 100
+    key_by = ip
+  }
+
+  retry {
+    max_attempts = 3
+    base_delay = 50ms
+    max_delay = 1s
+    budget = 5s
+    retry_on_status = true
+  }
+}
+
+tcp_services "postgres" {
+  listener = postgres
+  mode = postgres
+  require_tls = true
+  lb = round_robin
+  connect_timeout = 5s
+  idle_timeout = 300s
+  upstreams = [
+    { address = "postgres:5432", weight = 1 }
+  ]
+}
+
+tcp_services "mysql" {
+  listener = mysql
+  mode = mysql
+  require_tls = true
+  lb = round_robin
+  connect_timeout = 5s
+  idle_timeout = 300s
+  upstreams = [
+    { address = "mysql:3306", weight = 1 }
+  ]
+}
+
+tcp_services "redis" {
+  listener = redis
+  mode = redis
+  require_tls = true
+  lb = round_robin
+  connect_timeout = 5s
+  idle_timeout = 300s
+  upstreams = [
+    { address = "redis:6379", weight = 1 }
+  ]
+}
+
+tls {
+  # Used only while the store is empty and no static cert is configured.
+  fallback_self_signed = true
+  min_version = tls12
+  require_client_cert = false
+
+  store {
+    type = file
+    dir = "/var/lib/vaelway/certs"
+    age_encrypt = false
+    # age_recipient = "age1..."
+    # age_identity_file = "/var/lib/vaelway/age-identity.txt"
+  }
+
+  dev_ca {
+    enabled = false
+  }
+}
+
+acme {
+  enabled = true
+  directory_url = "https://acme-v02.api.letsencrypt.org/directory"
+  email = "ops@example.com"
+  agree_tos = true
+  challenge = "dns-01"
+  domains = ["*.example.com", "example.com"]
+  renew_before_days = 30
+  check_interval = 6h
+  # custom_ca_pem = "/etc/vaelway/acme-ca.pem"
+  # eab_kid = "external-account-key-id"
+  # eab_hmac_key = "base64url-hmac-key"
+
+  # Flat tagged provider. propagation_delay and ttl are siblings of provider fields.
+  # Other providers (exact field names): see README "DNS-01 providers".
+  dns {
+    provider = cloudflare
+    api_token = "replace-with-a-scoped-cloudflare-token"
+    # zone_id = "optional-explicit-zone-id"
+    # api_base_url = "https://api.cloudflare.com/client/v4"
+    propagation_delay = 5s
+    ttl = 60
+  }
+}
+
+admin {
+  # 0.0.0.0 so container/Kubernetes probes can reach /healthz, /readyz, and /metrics.
+  # Firewall this port. Loopback is preferable when only the local CLI needs it.
+  enabled = true
+  bind = 0.0.0.0:9090
+  bearer_tokens = ["replace-me-admin-token"]
+  metrics_path = "/metrics"
+  audit_log_path = "/var/lib/vaelway/audit.jsonl"
+  allow_insecure_no_auth = false
+}
+
+dashboard {
+  enabled = true
+  base_path = "/ui"
+}
+
+docker {
+  # Missing daemon degrades this provider; it does not stop serve.
+  # A Docker patch replaces the whole named service/route/tcp service (priority 200 > file 100).
+  enabled = true
+  endpoint = "unix:///var/run/docker.sock"
+  label_prefix = "vaelway"
+  exposed_by_default = false
+  poll_fallback_interval = 30s
+}
+
+observability {
+  log_level = "info"
+  prometheus_enabled = true
+
+  access_log {
+    enabled = true
+    path = "/var/lib/vaelway/logs/access.log"
+    format = json
+    rotation = daily
+  }
+
+  error_log {
+    enabled = true
+    path = "/var/lib/vaelway/logs/error.log"
+    format = json
+    rotation = daily
+  }
+
+  otel {
+    enabled = true
+    service_name = "vaelway"
+    endpoint = "http://127.0.0.1:4318/v1/traces"
+    sample_rate = 0.1
+    export_interval = 5s
+    batch_size = 128
+  }
+}
+
+security {
+  trusted_proxies = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+  default_max_body_bytes = 10mb
+}
