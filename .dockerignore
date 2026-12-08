@@ -1,0 +1,11 @@
+target
+.cargo-targets
+vaelway-state
+.git
+*.log
+*.pem
+*.key
+*.crt
+*.age
+.env
+.env.*
