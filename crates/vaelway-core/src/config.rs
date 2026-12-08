@@ -1,0 +1,1723 @@
+//! Declarative configuration AST, defaults, path normalization, and semantic validation.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+
+pub use crate::error::ValidationIssue;
+use crate::types::{ConfigByteSize, ConfigDuration, SecretString};
+
+/// Top-level declarative configuration for Vaelway.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaelwayConfig {
+    /// Configuration schema version (must be `1`).
+    pub version: u32,
+    /// Directory for persistent runtime state (certificates, ACME account, deployment ledger, logs).
+    pub state_dir: PathBuf,
+    /// Named network listeners (`http`, `https`, `tcp`).
+    pub listeners: BTreeMap<String, ListenerConfig>,
+    /// Named L7 HTTP/HTTPS routing rules.
+    pub routes: BTreeMap<String, HttpRouteConfig>,
+    /// Named L7 upstream services (and optional Blue/Green slots).
+    pub services: BTreeMap<String, ServiceConfig>,
+    /// Named L4 TCP / protocol-aware TLS services.
+    pub tcp_services: BTreeMap<String, TcpServiceConfig>,
+    /// TLS termination, store, and Dev CA settings.
+    pub tls: TlsConfig,
+    /// Automatic certificate issuance and renewal via ACME (RFC 8555).
+    pub acme: AcmeConfig,
+    /// Control-plane Admin REST API settings.
+    pub admin: AdminConfig,
+    /// Embedded Web Dashboard UI settings.
+    pub dashboard: DashboardConfig,
+    /// Docker Engine label discovery provider settings.
+    pub docker: DockerProviderConfig,
+    /// Logging, Prometheus metrics, and OpenTelemetry export settings.
+    pub observability: ObservabilityConfig,
+    /// Global security settings (`trusted_proxies`, default body size caps).
+    pub security: GlobalSecurityConfig,
+}
+
+impl Default for VaelwayConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            state_dir: PathBuf::from("./vaelway-state"),
+            listeners: BTreeMap::new(),
+            routes: BTreeMap::new(),
+            services: BTreeMap::new(),
+            tcp_services: BTreeMap::new(),
+            tls: TlsConfig::default(),
+            acme: AcmeConfig::default(),
+            admin: AdminConfig::default(),
+            dashboard: DashboardConfig::default(),
+            docker: DockerProviderConfig::default(),
+            observability: ObservabilityConfig::default(),
+            security: GlobalSecurityConfig::default(),
+        }
+    }
+}
+
+impl VaelwayConfig {
+    /// Serializes the configuration to a JSON value with all [`SecretString`] fields masked.
+    pub fn redacted_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Validates the full configuration, returning all discovered [`ValidationIssue`]s.
+    pub fn validate(&self) -> Result<(), Vec<ValidationIssue>> {
+        let mut issues = Vec::new();
+
+        if self.version != 1 {
+            issues.push(ValidationIssue::new(
+                "version",
+                format!("unsupported config version {} (expected 1)", self.version),
+            ));
+        }
+
+        validate_listeners(&self.listeners, &mut issues);
+        validate_services(&self.services, &mut issues);
+        validate_routes(&self.routes, &self.services, &mut issues);
+        validate_tcp_services(&self.tcp_services, &self.listeners, &mut issues);
+        validate_admin_and_dashboard(&self.admin, &self.dashboard, &mut issues);
+        validate_tls_and_acme(&self.tls, &self.acme, &mut issues);
+        validate_observability(&self.observability, &mut issues);
+
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            Err(issues)
+        }
+    }
+}
+
+/// Network listener configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListenerConfig {
+    /// Socket address to bind (e.g., `0.0.0.0:80`, `0.0.0.0:443`).
+    pub bind: SocketAddr,
+    /// Listener protocol (`http`, `https`, or `tcp`).
+    pub protocol: ListenerProtocol,
+    /// Whether TLS termination is enabled on this listener.
+    pub tls: bool,
+    /// Whether HTTP/2 ALPN negotiation is enabled.
+    pub http2: bool,
+    /// Whether cleartext HTTP/2 prior-knowledge (`h2c`) is accepted on `http` listeners.
+    pub h2c: bool,
+    /// If set on an `http` listener, responds with `308 Permanent Redirect` to HTTPS (after ACME HTTP-01).
+    pub redirect_https_port: Option<u16>,
+    /// Socket read timeout.
+    pub read_timeout: ConfigDuration,
+    /// Socket write timeout.
+    pub write_timeout: ConfigDuration,
+    /// Idle keep-alive connection timeout.
+    pub idle_timeout: ConfigDuration,
+    /// Maximum graceful drain duration during reload/shutdown.
+    pub drain_timeout: ConfigDuration,
+    /// Optional concurrent connection cap for this listener.
+    pub max_connections: Option<usize>,
+}
+
+impl Default for ListenerConfig {
+    fn default() -> Self {
+        Self {
+            bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080),
+            protocol: ListenerProtocol::Http,
+            tls: false,
+            http2: true,
+            h2c: false,
+            redirect_https_port: None,
+            read_timeout: ConfigDuration::from_secs(30),
+            write_timeout: ConfigDuration::from_secs(30),
+            idle_timeout: ConfigDuration::from_secs(60),
+            drain_timeout: ConfigDuration::from_secs(15),
+            max_connections: None,
+        }
+    }
+}
+
+/// Supported listener protocols.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenerProtocol {
+    /// Cleartext HTTP/1.1 (and optional `h2c`).
+    #[default]
+    Http,
+    /// TLS-terminated HTTP/1.1 + HTTP/2.
+    Https,
+    /// Raw L4 TCP / protocol-aware TLS listener.
+    Tcp,
+}
+
+/// L7 HTTP route rule.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HttpRouteConfig {
+    /// Route matching priority (higher wins on tie).
+    pub priority: i32,
+    /// Host matchers (`"api.example.com"`, `"*.example.com"`, or `"*"`). Empty matches any host.
+    pub hosts: Vec<String>,
+    /// `matchit` path patterns (e.g., `"/api/{*rest}"`, `"/health"`). Empty matches all paths.
+    pub paths: Vec<String>,
+    /// Allowed HTTP methods (empty matches all methods).
+    pub methods: Vec<String>,
+    /// Required request header predicates.
+    pub headers: BTreeMap<String, HeaderMatch>,
+    /// Target [`ServiceConfig`] key.
+    pub service: String,
+    /// Optional URL path rewrite rule.
+    pub rewrite: Option<PathRewriteConfig>,
+    /// Optional per-route request/idle timeout overrides.
+    pub timeouts: Option<RouteTimeoutsConfig>,
+    /// Optional idempotent retry policy.
+    pub retry: Option<RetryConfig>,
+    /// Optional GCRA rate limiting rule.
+    pub rate_limit: Option<RateLimitConfig>,
+    /// Optional stateless Ed25519 JWT/JWKS forward-auth verification.
+    pub jwt_auth: Option<JwtAuthConfig>,
+    /// Optional client CIDR allow/deny filter.
+    pub ip_filter: Option<IpFilterConfig>,
+    /// Optional maximum request body size override.
+    pub max_body_bytes: Option<ConfigByteSize>,
+    /// Optional security response headers.
+    pub security_headers: Option<SecurityHeadersConfig>,
+    /// Upstream request header mutations.
+    pub request_headers: HeaderMutationConfig,
+    /// Client response header mutations.
+    pub response_headers: HeaderMutationConfig,
+    /// Whether HTTP `Upgrade` / WebSocket tunneling is allowed (default `true`).
+    pub websocket: bool,
+}
+
+impl HttpRouteConfig {
+    /// Creates a minimal route targeting `service` with `websocket: true`.
+    pub fn for_service(service: impl Into<String>) -> Self {
+        Self {
+            service: service.into(),
+            websocket: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Request header matching predicate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HeaderMatch {
+    /// Shorthand exact header value match.
+    Exact(String),
+    /// Explicit rule supporting exact, prefix, or presence checks.
+    Rule {
+        /// Exact value required.
+        exact: Option<String>,
+        /// Required value prefix.
+        prefix: Option<String>,
+        /// Whether the header must be present (`true`) or absent (`false`).
+        present: Option<bool>,
+    },
+}
+
+/// Path rewriting transformation applied before forwarding upstream.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PathRewriteConfig {
+    /// Leading path prefix to strip if matched.
+    pub strip_prefix: Option<String>,
+    /// Prefix to prepend after stripping.
+    pub add_prefix: Option<String>,
+    /// Replace the entire path with a fixed value.
+    pub replace_path: Option<String>,
+}
+
+/// Per-route timeout overrides.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouteTimeoutsConfig {
+    /// Total upstream request timeout.
+    pub request: Option<ConfigDuration>,
+    /// Connection idle timeout.
+    pub idle: Option<ConfigDuration>,
+}
+
+/// Header mutation operations (`set`, `add`, `remove`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeaderMutationConfig {
+    /// Headers to overwrite or insert.
+    pub set: BTreeMap<String, String>,
+    /// Headers to append without removing existing values.
+    pub add: BTreeMap<String, String>,
+    /// Header names to strip.
+    pub remove: Vec<String>,
+}
+
+/// Upstream L7 service configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceConfig {
+    /// Upstream wire protocol.
+    pub protocol: UpstreamProtocol,
+    /// Load-balancing algorithm across healthy upstreams.
+    pub lb: LbAlgorithm,
+    /// Named Blue/Green deployment slots (`"blue"`, `"green"`, ...).
+    pub slots: BTreeMap<String, SlotConfig>,
+    /// Shorthand upstream list when using a single implicit `"default"` slot.
+    pub upstreams: Vec<UpstreamConfig>,
+    /// Optional header/cookie slot pinning rules.
+    pub slot_pinning: Option<SlotPinningConfig>,
+    /// Optional automatic canary rollback policy.
+    pub auto_rollback: Option<AutoRollbackConfig>,
+    /// Optional active HTTP health probe configuration.
+    pub health_check: Option<HealthCheckConfig>,
+    /// Optional passive ejection configuration.
+    pub passive_health: Option<PassiveHealthConfig>,
+    /// Optional per-upstream circuit breaker configuration.
+    pub circuit_breaker: Option<CircuitBreakerConfig>,
+    /// Optional bounded concurrency bulkhead configuration.
+    pub bulkhead: Option<BulkheadConfig>,
+    /// Upstream TLS client settings.
+    pub tls_upstream: UpstreamTlsConfig,
+    /// TCP connect timeout to upstream.
+    pub connect_timeout: ConfigDuration,
+    /// Default request timeout for this service.
+    pub request_timeout: ConfigDuration,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            protocol: UpstreamProtocol::Http1,
+            lb: LbAlgorithm::RoundRobin,
+            slots: BTreeMap::new(),
+            upstreams: Vec::new(),
+            slot_pinning: None,
+            auto_rollback: None,
+            health_check: None,
+            passive_health: None,
+            circuit_breaker: None,
+            bulkhead: None,
+            tls_upstream: UpstreamTlsConfig::default(),
+            connect_timeout: ConfigDuration::from_secs(5),
+            request_timeout: ConfigDuration::from_secs(30),
+        }
+    }
+}
+
+/// Upstream wire protocol for L7 services.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamProtocol {
+    /// HTTP/1.1 over TCP.
+    #[default]
+    Http1,
+    /// Cleartext HTTP/2 (`h2c`).
+    H2c,
+    /// gRPC over HTTP/2 (`h2c` or `https` depending on `tls_upstream`).
+    Grpc,
+    /// HTTP/1.1 or HTTP/2 over TLS.
+    Https,
+}
+
+/// Load-balancing strategy across upstreams in a slot or TCP service.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LbAlgorithm {
+    /// Cycle through healthy upstreams sequentially.
+    #[default]
+    RoundRobin,
+    /// Weighted round-robin proportional to `UpstreamConfig::weight`.
+    Weighted,
+    /// Pick upstream with fewest active in-flight connections.
+    LeastConn,
+    /// Consistent hash of client IP address.
+    IpHash,
+}
+
+/// A named Blue/Green deployment slot inside a [`ServiceConfig`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlotConfig {
+    /// Traffic weight (`0..=100`).
+    pub weight: u8,
+    /// Target upstream endpoints assigned to this slot.
+    pub upstreams: Vec<UpstreamConfig>,
+}
+
+/// Individual upstream backend endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpstreamConfig {
+    /// Host/IP and port (e.g., `"127.0.0.1:8081"` or `"app-blue:8080"`).
+    pub address: String,
+    /// Relative load-balancing weight (default `1`).
+    pub weight: u32,
+    /// Optional per-upstream active connection limit.
+    pub max_conns: Option<usize>,
+}
+
+impl Default for UpstreamConfig {
+    fn default() -> Self {
+        Self {
+            address: String::new(),
+            weight: 1,
+            max_conns: None,
+        }
+    }
+}
+
+/// Explicit slot pinning rules via request header or cookie.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlotPinningConfig {
+    /// Request header name selecting a slot (e.g., `"X-Vaelway-Slot"`).
+    pub header: Option<String>,
+    /// Cookie name selecting a slot (e.g., `"vaelway_slot"`).
+    pub cookie: Option<String>,
+    /// Whether pinned traffic may route to a slot with zero healthy upstreams.
+    pub allow_unhealthy: bool,
+}
+
+/// Automatic rollback threshold configuration during canary/promotion watch windows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoRollbackConfig {
+    /// Whether automatic rollback watching is enabled.
+    pub enabled: bool,
+    /// Duration to monitor error rates after promotion or weight shift.
+    pub watch_window: ConfigDuration,
+    /// Evaluation tick interval.
+    pub eval_interval: ConfigDuration,
+    /// Fraction of `5xx`/upstream errors (`0.0 < threshold <= 1.0`) triggering rollback.
+    pub error_rate_threshold: f64,
+    /// Minimum request count before evaluating `error_rate_threshold`.
+    pub min_requests: u64,
+    /// Consecutive upstream/5xx failures triggering immediate rollback.
+    pub consecutive_failures: u32,
+}
+
+impl Default for AutoRollbackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            watch_window: ConfigDuration::from_secs(60),
+            eval_interval: ConfigDuration::from_secs(1),
+            error_rate_threshold: 0.05,
+            min_requests: 20,
+            consecutive_failures: 10,
+        }
+    }
+}
+
+/// Active HTTP health check configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HealthCheckConfig {
+    /// HTTP probe request path (e.g., `"/healthz"`).
+    pub path: String,
+    /// Probe interval.
+    pub interval: ConfigDuration,
+    /// Single probe timeout.
+    pub timeout: ConfigDuration,
+    /// Consecutive successes required to mark an unhealthy upstream healthy.
+    pub healthy_threshold: u32,
+    /// Consecutive failures required to mark a healthy upstream unhealthy.
+    pub unhealthy_threshold: u32,
+    /// Explicit acceptable HTTP status codes (empty accepts `200..=399`).
+    pub expected_statuses: Vec<u16>,
+}
+
+impl Default for HealthCheckConfig {
+    fn default() -> Self {
+        Self {
+            path: "/healthz".to_owned(),
+            interval: ConfigDuration::from_secs(10),
+            timeout: ConfigDuration::from_secs(2),
+            healthy_threshold: 2,
+            unhealthy_threshold: 3,
+            expected_statuses: Vec::new(),
+        }
+    }
+}
+
+/// Passive health ejection configuration based on live request failures.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PassiveHealthConfig {
+    /// Consecutive upstream errors before temporarily ejecting the endpoint.
+    pub consecutive_failures: u32,
+    /// Duration an ejected upstream remains out of rotation.
+    pub eject_duration: ConfigDuration,
+}
+
+impl Default for PassiveHealthConfig {
+    fn default() -> Self {
+        Self {
+            consecutive_failures: 5,
+            eject_duration: ConfigDuration::from_secs(30),
+        }
+    }
+}
+
+/// Idempotent HTTP retry policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetryConfig {
+    /// Total attempts including the initial attempt.
+    pub max_attempts: u32,
+    /// Initial exponential backoff delay.
+    pub base_delay: ConfigDuration,
+    /// Maximum backoff delay cap.
+    pub max_delay: ConfigDuration,
+    /// Overall retry time budget across all attempts.
+    pub budget: ConfigDuration,
+    /// Whether retryable status codes (`408`, `429`, `5xx`) trigger retries.
+    pub retry_on_status: bool,
+    /// Maximum request body buffered in memory for idempotent body rewind (`PUT`/`DELETE`).
+    pub max_buffered_body_bytes: ConfigByteSize,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            base_delay: ConfigDuration::from_millis(50),
+            max_delay: ConfigDuration::from_secs(1),
+            budget: ConfigDuration::from_secs(5),
+            retry_on_status: true,
+            max_buffered_body_bytes: ConfigByteSize::from_bytes(1_000_000),
+        }
+    }
+}
+
+/// GCRA rate-limiting configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RateLimitConfig {
+    /// Requests permitted per second.
+    pub per_second: Option<u32>,
+    /// Requests permitted per minute.
+    pub per_minute: Option<u32>,
+    /// Requests permitted per hour.
+    pub per_hour: Option<u32>,
+    /// Requests permitted per day.
+    pub per_day: Option<u32>,
+    /// Partition key strategy.
+    pub key_by: RateLimitKeyBy,
+    /// Optional aggregate route-wide limit per second.
+    pub route_limit: Option<u32>,
+}
+
+/// Key extraction mode for rate limiting.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitKeyBy {
+    /// Partition by client IP address.
+    #[default]
+    Ip,
+    /// Partition by `(route_name, client_ip)`.
+    RouteAndIp,
+    /// Partition by value of a named request header.
+    Header(String),
+}
+
+/// Per-upstream circuit breaker configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CircuitBreakerConfig {
+    /// Consecutive failures to trip the circuit breaker open.
+    pub failure_threshold: u32,
+    /// Open-circuit cooldown before transitioning to half-open.
+    pub break_duration: ConfigDuration,
+}
+
+impl Default for CircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            failure_threshold: 5,
+            break_duration: ConfigDuration::from_secs(30),
+        }
+    }
+}
+
+/// Bounded concurrency bulkhead configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BulkheadConfig {
+    /// Maximum concurrent in-flight requests.
+    pub max_in_flight: usize,
+    /// Maximum waiting queue size before shedding load.
+    pub max_queue: usize,
+}
+
+impl Default for BulkheadConfig {
+    fn default() -> Self {
+        Self {
+            max_in_flight: 256,
+            max_queue: 64,
+        }
+    }
+}
+
+/// Stateless Ed25519 JWT/JWKS authentication configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JwtAuthConfig {
+    /// Inline JWKS JSON document.
+    pub jwks_json: Option<String>,
+    /// Remote JWKS endpoint URL.
+    pub jwks_url: Option<String>,
+    /// Periodic JWKS refresh interval.
+    pub jwks_refresh: ConfigDuration,
+    /// Expected `iss` claim.
+    pub issuer: Option<String>,
+    /// Expected `aud` claim.
+    pub audience: Option<String>,
+    /// Scopes required in the verified token.
+    pub required_scopes: Vec<String>,
+    /// Allowed clock skew during `exp`/`nbf` validation.
+    pub clock_skew: ConfigDuration,
+    /// Map from verified claim key to upstream request header name.
+    pub forward_claims_headers: BTreeMap<String, String>,
+}
+
+impl Default for JwtAuthConfig {
+    fn default() -> Self {
+        Self {
+            jwks_json: None,
+            jwks_url: None,
+            jwks_refresh: ConfigDuration::from_secs(300),
+            issuer: None,
+            audience: None,
+            required_scopes: Vec::new(),
+            clock_skew: ConfigDuration::from_secs(30),
+            forward_claims_headers: BTreeMap::new(),
+        }
+    }
+}
+
+/// Client IP CIDR allow/deny filter.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IpFilterConfig {
+    /// Allowed client CIDRs (when non-empty, client IP must match at least one).
+    pub allow: Vec<IpNet>,
+    /// Denied client CIDRs (evaluated before `allow`).
+    pub deny: Vec<IpNet>,
+}
+
+/// HTTP security response headers policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityHeadersConfig {
+    /// Emit `Strict-Transport-Security` header on HTTPS responses.
+    pub hsts: bool,
+    /// `max-age` directive for HSTS in seconds.
+    pub hsts_max_age: u64,
+    /// Append `includeSubDomains` to HSTS.
+    pub hsts_include_subdomains: bool,
+    /// `X-Content-Type-Options` header value (e.g., `"nosniff"`).
+    pub x_content_type_options: Option<String>,
+    /// `X-Frame-Options` header value (e.g., `"DENY"`, `"SAMEORIGIN"`).
+    pub x_frame_options: Option<String>,
+    /// `Referrer-Policy` header value.
+    pub referrer_policy: Option<String>,
+    /// `Content-Security-Policy` header value.
+    pub content_security_policy: Option<String>,
+}
+
+impl Default for SecurityHeadersConfig {
+    fn default() -> Self {
+        Self {
+            hsts: true,
+            hsts_max_age: 31_536_000,
+            hsts_include_subdomains: false,
+            x_content_type_options: Some("nosniff".to_owned()),
+            x_frame_options: Some("DENY".to_owned()),
+            referrer_policy: Some("strict-origin-when-cross-origin".to_owned()),
+            content_security_policy: None,
+        }
+    }
+}
+
+/// Global security defaults applied across L7 proxy traffic.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobalSecurityConfig {
+    /// Trusted downstream proxy CIDRs whose `Forwarded`/`X-Forwarded-*` headers are preserved.
+    pub trusted_proxies: Vec<IpNet>,
+    /// Default request body size limit when a route does not override `max_body_bytes`.
+    pub default_max_body_bytes: ConfigByteSize,
+}
+
+impl Default for GlobalSecurityConfig {
+    fn default() -> Self {
+        Self {
+            trusted_proxies: Vec::new(),
+            default_max_body_bytes: ConfigByteSize::from_bytes(10_000_000),
+        }
+    }
+}
+
+/// L4 TCP / protocol-aware TLS service configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TcpServiceConfig {
+    /// Key referencing a [`ListenerConfig`] with `ListenerProtocol::Tcp`.
+    pub listener: String,
+    /// L4 forwarding / protocol-aware TLS mode.
+    pub mode: TcpTlsMode,
+    /// Optional SNI hostnames matched in `raw_tls` / `sni_passthrough` modes.
+    pub sni: Vec<String>,
+    /// Load-balancing algorithm across TCP upstreams.
+    pub lb: LbAlgorithm,
+    /// Backend TCP endpoints.
+    pub upstreams: Vec<UpstreamConfig>,
+    /// Upstream TLS re-encryption settings.
+    pub upstream_tls: UpstreamTlsConfig,
+    /// Reject plaintext clients in `postgres` / `mysql` / `raw_tls` modes when `true`.
+    pub require_tls: bool,
+    /// Optional TCP connect health check configuration.
+    pub health_check: Option<TcpHealthCheckConfig>,
+    /// TCP upstream connect timeout.
+    pub connect_timeout: ConfigDuration,
+    /// Idle connection timeout.
+    pub idle_timeout: ConfigDuration,
+}
+
+impl Default for TcpServiceConfig {
+    fn default() -> Self {
+        Self {
+            listener: String::new(),
+            mode: TcpTlsMode::Tcp,
+            sni: Vec::new(),
+            lb: LbAlgorithm::RoundRobin,
+            upstreams: Vec::new(),
+            upstream_tls: UpstreamTlsConfig::default(),
+            require_tls: true,
+            health_check: None,
+            connect_timeout: ConfigDuration::from_secs(5),
+            idle_timeout: ConfigDuration::from_secs(300),
+        }
+    }
+}
+
+/// L4 TCP/TLS operating mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpTlsMode {
+    /// Plain L4 TCP forwarding.
+    #[default]
+    Tcp,
+    /// Direct TLS termination (Redis/Valkey/NATS/generic TLS TCP).
+    RawTls,
+    /// Redis/Valkey TLS termination semantics.
+    Redis,
+    /// Peek `ClientHello` SNI without terminating TLS.
+    SniPassthrough,
+    /// PostgreSQL `SSLRequest`, `GSSENCRequest`, and PG17 direct TLS (`0x16`).
+    Postgres,
+    /// MySQL `HandshakeV10` `CLIENT_SSL` + `SSLRequest` STARTTLS + sequence-ID sync.
+    Mysql,
+}
+
+/// Active TCP connect health probe settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TcpHealthCheckConfig {
+    /// Probe interval.
+    pub interval: ConfigDuration,
+    /// Connect timeout per probe.
+    pub timeout: ConfigDuration,
+    /// Consecutive successes required to mark healthy.
+    pub healthy_threshold: u32,
+    /// Consecutive failures required to mark unhealthy.
+    pub unhealthy_threshold: u32,
+}
+
+impl Default for TcpHealthCheckConfig {
+    fn default() -> Self {
+        Self {
+            interval: ConfigDuration::from_secs(10),
+            timeout: ConfigDuration::from_secs(2),
+            healthy_threshold: 2,
+            unhealthy_threshold: 3,
+        }
+    }
+}
+
+/// Upstream TLS client settings for L7 HTTPS/gRPC and L4 re-encryption.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpstreamTlsConfig {
+    /// Whether TLS is used when connecting to the upstream.
+    pub enabled: bool,
+    /// Explicit TLS SNI server name override.
+    pub server_name: Option<String>,
+    /// Skip upstream certificate verification (unsafe; dev/testing only).
+    pub insecure_skip_verify: bool,
+    /// Custom PEM CA bundle for verifying upstream certificates.
+    pub ca_pem: Option<PathBuf>,
+    /// Client certificate PEM path for upstream mTLS.
+    pub client_cert_pem: Option<PathBuf>,
+    /// Client private key PEM path for upstream mTLS.
+    pub client_key_pem: Option<PathBuf>,
+    /// Use PostgreSQL 17 direct TLS (`sslnegotiation=direct`) instead of `SSLRequest` when connecting upstream.
+    pub postgres_direct: bool,
+}
+
+/// Server-side TLS configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TlsConfig {
+    /// Certificate persistence backend.
+    pub store: CertStoreConfig,
+    /// Generate an ephemeral self-signed fallback cert when no matching cert exists.
+    pub fallback_self_signed: bool,
+    /// Local development CA configuration.
+    pub dev_ca: DevCaConfig,
+    /// Client CA PEM file for downstream mTLS verification.
+    pub client_ca_pem: Option<PathBuf>,
+    /// Require valid client certificates on TLS listeners.
+    pub require_client_cert: bool,
+    /// Minimum accepted TLS protocol version.
+    pub min_version: TlsVersion,
+    /// Static PEM certificate/key pairs loaded at startup.
+    pub static_certs: Vec<StaticCertEntry>,
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            store: CertStoreConfig::default(),
+            fallback_self_signed: false,
+            dev_ca: DevCaConfig::default(),
+            client_ca_pem: None,
+            require_client_cert: false,
+            min_version: TlsVersion::Tls12,
+            static_certs: Vec::new(),
+        }
+    }
+}
+
+/// Certificate storage backend configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CertStoreConfig {
+    /// Atomic filesystem certificate store with optional `neotales-age` encryption at rest.
+    File {
+        /// Directory where certificate bundles and metadata are stored.
+        dir: PathBuf,
+        /// Encrypt private keys at rest using `neotales-age`.
+        #[serde(default)]
+        age_encrypt: bool,
+        /// Public age recipient string used when encrypting private keys.
+        #[serde(default)]
+        age_recipient: Option<String>,
+        /// Path to age identity file used to decrypt private keys.
+        #[serde(default)]
+        age_identity_file: Option<PathBuf>,
+    },
+    /// Ephemeral in-memory certificate store (primarily for tests).
+    Memory,
+}
+
+impl Default for CertStoreConfig {
+    fn default() -> Self {
+        Self::File {
+            dir: PathBuf::from("./vaelway-state/certs"),
+            age_encrypt: false,
+            age_recipient: None,
+            age_identity_file: None,
+        }
+    }
+}
+
+/// Local development Certificate Authority settings (`neotales-x509`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevCaConfig {
+    /// Enable automatic local dev CA generation/signing.
+    pub enabled: bool,
+    /// Common Name (CN) for the local dev root CA.
+    pub common_name: String,
+    /// Root CA validity period in days.
+    pub validity_days: u32,
+    /// Leaf certificate validity period in days.
+    pub leaf_validity_days: u32,
+}
+
+impl Default for DevCaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            common_name: "Vaelway Local Dev CA".to_owned(),
+            validity_days: 365,
+            leaf_validity_days: 90,
+        }
+    }
+}
+
+/// Static certificate file entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StaticCertEntry {
+    /// Domain patterns covered by this certificate.
+    pub domains: Vec<String>,
+    /// Path to leaf/chain PEM file.
+    pub cert_pem: PathBuf,
+    /// Path to PKCS#8 private key PEM file.
+    pub key_pem: PathBuf,
+}
+
+/// Minimum supported TLS protocol version.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsVersion {
+    /// TLS 1.2 and TLS 1.3.
+    #[default]
+    Tls12,
+    /// TLS 1.3 only.
+    Tls13,
+}
+
+/// ACME RFC 8555 automated certificate management settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcmeConfig {
+    /// Enable automated ACME issuance and renewal.
+    pub enabled: bool,
+    /// ACME directory URL (defaults to Let's Encrypt v2 production).
+    pub directory_url: String,
+    /// Contact email address for ACME account registration.
+    pub email: Option<String>,
+    /// Explicit acceptance of the ACME CA Terms of Service.
+    pub agree_tos: bool,
+    /// Preferred ACME challenge type (`http-01` or `tls-alpn-01`).
+    pub challenge: AcmeChallengeType,
+    /// Explicit list of domains to manage certificates for.
+    pub domains: Vec<String>,
+    /// Renew certificates when fewer than this many days remain.
+    pub renew_before_days: u32,
+    /// Background renewal check interval.
+    pub check_interval: ConfigDuration,
+    /// Optional custom CA PEM bundle for staging/private ACME servers.
+    pub custom_ca_pem: Option<PathBuf>,
+    /// External Account Binding (EAB) Key ID.
+    pub eab_kid: Option<String>,
+    /// External Account Binding (EAB) base64url HMAC key.
+    pub eab_hmac_key: Option<SecretString>,
+}
+
+impl Default for AcmeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            directory_url: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+            email: None,
+            agree_tos: false,
+            challenge: AcmeChallengeType::Http01,
+            domains: Vec::new(),
+            renew_before_days: 30,
+            check_interval: ConfigDuration::from_secs(6 * 3_600),
+            custom_ca_pem: None,
+            eab_kid: None,
+            eab_hmac_key: None,
+        }
+    }
+}
+
+/// ACME challenge validation method.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AcmeChallengeType {
+    /// HTTP-01 challenge served under `/.well-known/acme-challenge/{token}`.
+    #[default]
+    #[serde(alias = "http01")]
+    Http01,
+    /// TLS-ALPN-01 challenge (RFC 8737) negotiated via ALPN `acme-tls/1`.
+    #[serde(alias = "tls_alpn01")]
+    TlsAlpn01,
+}
+
+/// Control-plane Admin REST API configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdminConfig {
+    /// Enable the Admin HTTP server.
+    pub enabled: bool,
+    /// Bind address (defaults to loopback `127.0.0.1:9090`).
+    pub bind: SocketAddr,
+    /// Static Bearer / `X-API-Key` tokens permitted on `/api/v1/*`.
+    pub bearer_tokens: Vec<SecretString>,
+    /// Optional Ed25519 JWT/JWKS authentication for `/api/v1/*`.
+    pub jwt: Option<JwtAuthConfig>,
+    /// Explicit opt-out allowing unauthenticated Admin API on non-loopback addresses.
+    pub allow_insecure_no_auth: bool,
+    /// Prometheus exposition path.
+    pub metrics_path: String,
+    /// Optional JSONL tamper-evident audit log output path.
+    pub audit_log_path: Option<PathBuf>,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090),
+            bearer_tokens: Vec::new(),
+            jwt: None,
+            allow_insecure_no_auth: false,
+            metrics_path: "/metrics".to_owned(),
+            audit_log_path: None,
+        }
+    }
+}
+
+/// Embedded Web Dashboard UI settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DashboardConfig {
+    /// Serve the embedded single-binary Dashboard UI when `admin.enabled` is true.
+    pub enabled: bool,
+    /// URL base path where the dashboard is mounted.
+    pub base_path: String,
+}
+
+impl Default for DashboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            base_path: "/ui".to_owned(),
+        }
+    }
+}
+
+/// Docker Engine label discovery provider configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockerProviderConfig {
+    /// Enable Docker container label discovery.
+    pub enabled: bool,
+    /// Docker Engine socket or HTTP endpoint.
+    pub endpoint: String,
+    /// Label prefix scanned on containers (default `"vaelway"`).
+    pub label_prefix: String,
+    /// Expose containers even when `<prefix>.enable=true` is omitted (unless `false`).
+    pub exposed_by_default: bool,
+    /// Preferred Docker network name when resolving container IPs.
+    pub network: Option<String>,
+    /// Fallback container resync polling interval.
+    pub poll_fallback_interval: ConfigDuration,
+}
+
+impl Default for DockerProviderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: "unix:///var/run/docker.sock".to_owned(),
+            label_prefix: "vaelway".to_owned(),
+            exposed_by_default: false,
+            network: None,
+            poll_fallback_interval: ConfigDuration::from_secs(30),
+        }
+    }
+}
+
+/// Logging, Prometheus, and OpenTelemetry configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObservabilityConfig {
+    /// Global log filter directive (e.g., `"info"`, `"vaelway_proxy=debug,info"`).
+    pub log_level: String,
+    /// Structured access log file settings.
+    pub access_log: FileLogConfig,
+    /// Error/diagnostic log file settings.
+    pub error_log: FileLogConfig,
+    /// Enable Prometheus metrics recording and `/metrics` rendering.
+    pub prometheus_enabled: bool,
+    /// OpenTelemetry OTLP/HTTP trace export configuration.
+    pub otel: OtelConfig,
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            log_level: "info".to_owned(),
+            access_log: FileLogConfig {
+                enabled: false,
+                path: PathBuf::from("./vaelway-state/logs/access.log"),
+                format: LogFormat::Json,
+                rotation: LogRotation::Daily,
+            },
+            error_log: FileLogConfig {
+                enabled: false,
+                path: PathBuf::from("./vaelway-state/logs/error.log"),
+                format: LogFormat::Json,
+                rotation: LogRotation::Daily,
+            },
+            prometheus_enabled: true,
+            otel: OtelConfig::default(),
+        }
+    }
+}
+
+/// File log output configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileLogConfig {
+    /// Whether this log file sink is active.
+    pub enabled: bool,
+    /// Output log file path.
+    pub path: PathBuf,
+    /// Log line serialization format.
+    pub format: LogFormat,
+    /// File rotation cadence.
+    pub rotation: LogRotation,
+}
+
+impl Default for FileLogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: PathBuf::from("./vaelway-state/logs/vaelway.log"),
+            format: LogFormat::Json,
+            rotation: LogRotation::Daily,
+        }
+    }
+}
+
+/// Access/error log line format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    /// Structured JSON lines.
+    #[default]
+    Json,
+    /// Apache/Nginx Combined Log Format.
+    Combined,
+}
+
+/// Log file rotation cadence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogRotation {
+    /// Rotate once per UTC day.
+    #[default]
+    Daily,
+    /// Rotate once per UTC hour.
+    Hourly,
+    /// Never rotate log files.
+    Never,
+}
+
+/// OpenTelemetry OTLP/HTTP trace export settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OtelConfig {
+    /// Enable OTLP/HTTP JSON trace span export.
+    pub enabled: bool,
+    /// Reported `service.name` resource attribute.
+    pub service_name: String,
+    /// OTLP/HTTP collector endpoint URL (e.g., `"http://127.0.0.1:4318/v1/traces"`).
+    pub endpoint: Option<String>,
+    /// Head-based sampling ratio (`0.0..=1.0`).
+    pub sample_rate: f64,
+    /// Maximum flush interval for batched span exports.
+    pub export_interval: ConfigDuration,
+    /// Maximum spans buffered per export batch.
+    pub batch_size: usize,
+}
+
+impl Default for OtelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            service_name: "vaelway".to_owned(),
+            endpoint: None,
+            sample_rate: 1.0,
+            export_interval: ConfigDuration::from_secs(5),
+            batch_size: 128,
+        }
+    }
+}
+
+/// Performs lexical RFC 3986 dot-segment normalization on an HTTP request path.
+///
+/// Collapses redundant slashes, strips `.` segments, resolves `..` segments without
+/// escaping root `/`, and treats percent-encoded dot segments (`%2e` / `%2E`) identically
+/// to prevent path-traversal bypasses before routing and prefix stripping.
+pub fn normalize_http_path(path: &str) -> String {
+    if path.is_empty() {
+        return "/".to_owned();
+    }
+
+    let mut stack: Vec<&str> = Vec::new();
+    let mut ends_with_slash_like = false;
+
+    for raw_seg in path.split('/') {
+        if raw_seg.is_empty() {
+            ends_with_slash_like = true;
+            continue;
+        }
+        if is_single_dot_segment(raw_seg) {
+            ends_with_slash_like = true;
+            continue;
+        }
+        if is_double_dot_segment(raw_seg) {
+            stack.pop();
+            ends_with_slash_like = true;
+            continue;
+        }
+        stack.push(raw_seg);
+        ends_with_slash_like = false;
+    }
+
+    if stack.is_empty() {
+        return "/".to_owned();
+    }
+
+    let mut out = String::with_capacity(path.len().max(1));
+    for seg in stack {
+        out.push('/');
+        out.push_str(seg);
+    }
+    if ends_with_slash_like {
+        out.push('/');
+    }
+    out
+}
+
+fn is_single_dot_segment(seg: &str) -> bool {
+    seg == "." || seg.eq_ignore_ascii_case("%2e")
+}
+
+fn is_double_dot_segment(seg: &str) -> bool {
+    seg == ".."
+        || seg.eq_ignore_ascii_case("%2e.")
+        || seg.eq_ignore_ascii_case(".%2e")
+        || seg.eq_ignore_ascii_case("%2e%2e")
+}
+
+fn validate_listeners(
+    listeners: &BTreeMap<String, ListenerConfig>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let mut seen_binds: HashMap<SocketAddr, &str> = HashMap::new();
+
+    for (name, listener) in listeners {
+        if name.trim().is_empty() {
+            issues.push(ValidationIssue::new(
+                "listeners",
+                "listener name cannot be empty",
+            ));
+        }
+
+        if let Some(prev) = seen_binds.insert(listener.bind, name.as_str()) {
+            issues.push(ValidationIssue::new(
+                format!("listeners.{name}.bind"),
+                format!(
+                    "socket address {} conflicts with listener '{prev}'",
+                    listener.bind
+                ),
+            ));
+        }
+
+        match listener.protocol {
+            ListenerProtocol::Http => {
+                if listener.h2c && listener.tls {
+                    issues.push(ValidationIssue::new(
+                        format!("listeners.{name}"),
+                        "http listener cannot enable both 'h2c' and 'tls'",
+                    ));
+                }
+            }
+            ListenerProtocol::Https => {
+                if !listener.tls {
+                    issues.push(ValidationIssue::new(
+                        format!("listeners.{name}.tls"),
+                        "https listener must have 'tls = true'",
+                    ));
+                }
+                if listener.h2c {
+                    issues.push(ValidationIssue::new(
+                        format!("listeners.{name}.h2c"),
+                        "https listener cannot enable cleartext 'h2c'",
+                    ));
+                }
+            }
+            ListenerProtocol::Tcp => {
+                if listener.redirect_https_port.is_some() {
+                    issues.push(ValidationIssue::new(
+                        format!("listeners.{name}.redirect_https_port"),
+                        "tcp listener cannot set 'redirect_https_port'",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn validate_services(
+    services: &BTreeMap<String, ServiceConfig>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    for (name, svc) in services {
+        if name.trim().is_empty() {
+            issues.push(ValidationIssue::new(
+                "services",
+                "service name cannot be empty",
+            ));
+        }
+
+        if svc.slots.is_empty() {
+            if svc.upstreams.is_empty() {
+                issues.push(ValidationIssue::new(
+                    format!("services.{name}.upstreams"),
+                    "service must define at least one upstream or named slot",
+                ));
+            }
+            validate_upstreams(
+                &format!("services.{name}.upstreams"),
+                &svc.upstreams,
+                issues,
+            );
+        } else {
+            if !svc.upstreams.is_empty() {
+                issues.push(ValidationIssue::new(
+                    format!("services.{name}"),
+                    "service cannot specify both 'slots' and top-level 'upstreams'",
+                ));
+            }
+            let mut weight_sum: u32 = 0;
+            for (slot_name, slot) in &svc.slots {
+                if slot_name.trim().is_empty() {
+                    issues.push(ValidationIssue::new(
+                        format!("services.{name}.slots"),
+                        "slot name cannot be empty",
+                    ));
+                }
+                if slot.weight > 100 {
+                    issues.push(ValidationIssue::new(
+                        format!("services.{name}.slots.{slot_name}.weight"),
+                        format!("slot weight {} exceeds maximum 100", slot.weight),
+                    ));
+                }
+                if slot.weight > 0 && slot.upstreams.is_empty() {
+                    issues.push(ValidationIssue::new(
+                        format!("services.{name}.slots.{slot_name}.upstreams"),
+                        "slot with weight > 0 must define at least one upstream",
+                    ));
+                }
+                validate_upstreams(
+                    &format!("services.{name}.slots.{slot_name}.upstreams"),
+                    &slot.upstreams,
+                    issues,
+                );
+                weight_sum += u32::from(slot.weight);
+            }
+            if weight_sum > 100 {
+                issues.push(ValidationIssue::new(
+                    format!("services.{name}.slots"),
+                    format!("sum of slot weights is {weight_sum}, which exceeds 100"),
+                ));
+            }
+        }
+
+        validate_service_policies(name, svc, issues);
+    }
+}
+
+fn validate_service_policies(name: &str, svc: &ServiceConfig, issues: &mut Vec<ValidationIssue>) {
+    if let Some(rollback) = &svc.auto_rollback {
+        if !rollback.error_rate_threshold.is_finite()
+            || rollback.error_rate_threshold <= 0.0
+            || rollback.error_rate_threshold > 1.0
+        {
+            issues.push(ValidationIssue::new(
+                format!("services.{name}.auto_rollback.error_rate_threshold"),
+                "error_rate_threshold must be finite and in (0.0, 1.0]",
+            ));
+        }
+        if rollback.enabled {
+            if rollback.eval_interval.0.is_zero() {
+                issues.push(ValidationIssue::new(
+                    format!("services.{name}.auto_rollback.eval_interval"),
+                    "eval_interval must be > 0 when auto_rollback is enabled",
+                ));
+            } else if rollback.watch_window.0 < rollback.eval_interval.0 {
+                issues.push(ValidationIssue::new(
+                    format!("services.{name}.auto_rollback.watch_window"),
+                    "watch_window must be >= eval_interval",
+                ));
+            }
+        }
+    }
+
+    if let Some(hc) = &svc.health_check {
+        if !hc.path.starts_with('/') {
+            issues.push(ValidationIssue::new(
+                format!("services.{name}.health_check.path"),
+                "health check path must start with '/'",
+            ));
+        }
+        if hc.interval.0.is_zero() || hc.timeout.0.is_zero() {
+            issues.push(ValidationIssue::new(
+                format!("services.{name}.health_check"),
+                "health check interval and timeout must be > 0",
+            ));
+        }
+        if hc.healthy_threshold == 0 || hc.unhealthy_threshold == 0 {
+            issues.push(ValidationIssue::new(
+                format!("services.{name}.health_check"),
+                "healthy_threshold and unhealthy_threshold must be >= 1",
+            ));
+        }
+    }
+
+    if let Some(cb) = &svc.circuit_breaker
+        && cb.failure_threshold == 0
+    {
+        issues.push(ValidationIssue::new(
+            format!("services.{name}.circuit_breaker.failure_threshold"),
+            "failure_threshold must be >= 1",
+        ));
+    }
+
+    if let Some(bh) = &svc.bulkhead
+        && bh.max_in_flight == 0
+    {
+        issues.push(ValidationIssue::new(
+            format!("services.{name}.bulkhead.max_in_flight"),
+            "max_in_flight must be >= 1",
+        ));
+    }
+}
+
+fn validate_upstreams(path: &str, upstreams: &[UpstreamConfig], issues: &mut Vec<ValidationIssue>) {
+    for (idx, upstream) in upstreams.iter().enumerate() {
+        if upstream.address.trim().is_empty() {
+            issues.push(ValidationIssue::new(
+                format!("{path}[{idx}].address"),
+                "upstream address cannot be empty",
+            ));
+        }
+    }
+}
+
+fn validate_routes(
+    routes: &BTreeMap<String, HttpRouteConfig>,
+    services: &BTreeMap<String, ServiceConfig>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    for (name, route) in routes {
+        if name.trim().is_empty() {
+            issues.push(ValidationIssue::new("routes", "route name cannot be empty"));
+        }
+
+        if route.service.trim().is_empty() {
+            issues.push(ValidationIssue::new(
+                format!("routes.{name}.service"),
+                "route must specify a target service",
+            ));
+        } else if !services.contains_key(&route.service) {
+            issues.push(ValidationIssue::new(
+                format!("routes.{name}.service"),
+                format!("referenced service '{}' does not exist", route.service),
+            ));
+        }
+
+        for (idx, host) in route.hosts.iter().enumerate() {
+            if !is_valid_host_pattern(host) {
+                issues.push(ValidationIssue::new(
+                    format!("routes.{name}.hosts[{idx}]"),
+                    format!("invalid host pattern '{host}'"),
+                ));
+            }
+        }
+
+        for (idx, path) in route.paths.iter().enumerate() {
+            if !is_valid_route_path(path) {
+                issues.push(ValidationIssue::new(
+                    format!("routes.{name}.paths[{idx}]"),
+                    format!(
+                        "invalid path pattern '{path}' (must start with '/' and have balanced braces)"
+                    ),
+                ));
+            }
+        }
+
+        for (idx, method) in route.methods.iter().enumerate() {
+            if http::Method::from_bytes(method.as_bytes()).is_err() {
+                issues.push(ValidationIssue::new(
+                    format!("routes.{name}.methods[{idx}]"),
+                    format!("invalid HTTP method '{method}'"),
+                ));
+            }
+        }
+
+        if let Some(retry) = &route.retry {
+            if retry.max_attempts == 0 {
+                issues.push(ValidationIssue::new(
+                    format!("routes.{name}.retry.max_attempts"),
+                    "retry max_attempts must be >= 1",
+                ));
+            }
+            if retry.base_delay.0 > retry.max_delay.0 {
+                issues.push(ValidationIssue::new(
+                    format!("routes.{name}.retry.base_delay"),
+                    "retry base_delay cannot exceed max_delay",
+                ));
+            }
+        }
+
+        if let Some(rl) = &route.rate_limit {
+            let has_positive_limit = [rl.per_second, rl.per_minute, rl.per_hour, rl.per_day]
+                .into_iter()
+                .flatten()
+                .any(|v| v > 0);
+            if !has_positive_limit {
+                issues.push(ValidationIssue::new(
+                    format!("routes.{name}.rate_limit"),
+                    "rate_limit must set at least one positive limit (per_second, per_minute, per_hour, or per_day)",
+                ));
+            }
+        }
+
+        if let Some(jwt) = &route.jwt_auth
+            && jwt.jwks_json.is_none()
+            && jwt.jwks_url.is_none()
+        {
+            issues.push(ValidationIssue::new(
+                format!("routes.{name}.jwt_auth"),
+                "jwt_auth requires either 'jwks_json' or 'jwks_url'",
+            ));
+        }
+    }
+}
+
+fn validate_tcp_services(
+    tcp_services: &BTreeMap<String, TcpServiceConfig>,
+    listeners: &BTreeMap<String, ListenerConfig>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    for (name, tcp) in tcp_services {
+        if name.trim().is_empty() {
+            issues.push(ValidationIssue::new(
+                "tcp_services",
+                "tcp service name cannot be empty",
+            ));
+        }
+
+        if tcp.listener.trim().is_empty() {
+            issues.push(ValidationIssue::new(
+                format!("tcp_services.{name}.listener"),
+                "tcp service must reference a listener",
+            ));
+        } else if let Some(listener) = listeners.get(&tcp.listener) {
+            if listener.protocol != ListenerProtocol::Tcp {
+                issues.push(ValidationIssue::new(
+                    format!("tcp_services.{name}.listener"),
+                    format!(
+                        "listener '{}' has protocol {:?}, expected Tcp",
+                        tcp.listener, listener.protocol
+                    ),
+                ));
+            }
+        } else {
+            issues.push(ValidationIssue::new(
+                format!("tcp_services.{name}.listener"),
+                format!("referenced listener '{}' does not exist", tcp.listener),
+            ));
+        }
+
+        if tcp.upstreams.is_empty() {
+            issues.push(ValidationIssue::new(
+                format!("tcp_services.{name}.upstreams"),
+                "tcp service must define at least one upstream",
+            ));
+        } else {
+            validate_upstreams(
+                &format!("tcp_services.{name}.upstreams"),
+                &tcp.upstreams,
+                issues,
+            );
+        }
+
+        for (idx, sni) in tcp.sni.iter().enumerate() {
+            if !is_valid_host_pattern(sni) {
+                issues.push(ValidationIssue::new(
+                    format!("tcp_services.{name}.sni[{idx}]"),
+                    format!("invalid SNI pattern '{sni}'"),
+                ));
+            }
+        }
+    }
+}
+
+fn validate_admin_and_dashboard(
+    admin: &AdminConfig,
+    dashboard: &DashboardConfig,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if admin.enabled {
+        let is_loopback = admin.bind.ip().is_loopback();
+        let has_auth = !admin.bearer_tokens.is_empty() || admin.jwt.is_some();
+        if !is_loopback && !has_auth && !admin.allow_insecure_no_auth {
+            issues.push(ValidationIssue::new(
+                "admin.bind",
+                format!(
+                    "refusing non-loopback admin bind '{}' without bearer_tokens, jwt, or allow_insecure_no_auth = true",
+                    admin.bind
+                ),
+            ));
+        }
+
+        if !admin.metrics_path.starts_with('/') {
+            issues.push(ValidationIssue::new(
+                "admin.metrics_path",
+                "admin metrics_path must start with '/'",
+            ));
+        }
+
+        if let Some(jwt) = &admin.jwt
+            && jwt.jwks_json.is_none()
+            && jwt.jwks_url.is_none()
+        {
+            issues.push(ValidationIssue::new(
+                "admin.jwt",
+                "admin jwt config requires either 'jwks_json' or 'jwks_url'",
+            ));
+        }
+    }
+
+    if dashboard.enabled && !dashboard.base_path.starts_with('/') {
+        issues.push(ValidationIssue::new(
+            "dashboard.base_path",
+            "dashboard base_path must start with '/'",
+        ));
+    }
+}
+
+fn validate_tls_and_acme(tls: &TlsConfig, acme: &AcmeConfig, issues: &mut Vec<ValidationIssue>) {
+    if tls.require_client_cert && tls.client_ca_pem.is_none() {
+        issues.push(ValidationIssue::new(
+            "tls.client_ca_pem",
+            "require_client_cert = true requires 'client_ca_pem' to be set",
+        ));
+    }
+
+    if acme.enabled {
+        if !(acme.directory_url.starts_with("https://")
+            || acme.directory_url.starts_with("http://"))
+        {
+            issues.push(ValidationIssue::new(
+                "acme.directory_url",
+                "acme directory_url must start with 'https://' or 'http://'",
+            ));
+        }
+
+        match &acme.email {
+            Some(email) if !email.trim().is_empty() && email.contains('@') => {}
+            _ => issues.push(ValidationIssue::new(
+                "acme.email",
+                "acme requires a valid contact email when enabled",
+            )),
+        }
+
+        if !acme.agree_tos {
+            issues.push(ValidationIssue::new(
+                "acme.agree_tos",
+                "acme.agree_tos must be true when ACME is enabled",
+            ));
+        }
+
+        if acme.renew_before_days == 0 {
+            issues.push(ValidationIssue::new(
+                "acme.renew_before_days",
+                "acme.renew_before_days must be >= 1",
+            ));
+        }
+
+        if acme.check_interval.0.is_zero() {
+            issues.push(ValidationIssue::new(
+                "acme.check_interval",
+                "acme.check_interval must be > 0",
+            ));
+        }
+    }
+}
+
+fn validate_observability(obs: &ObservabilityConfig, issues: &mut Vec<ValidationIssue>) {
+    if !obs.otel.sample_rate.is_finite() || !(0.0..=1.0).contains(&obs.otel.sample_rate) {
+        issues.push(ValidationIssue::new(
+            "observability.otel.sample_rate",
+            "otel sample_rate must be finite and in [0.0, 1.0]",
+        ));
+    }
+    if obs.otel.enabled
+        && obs
+            .otel
+            .endpoint
+            .as_deref()
+            .is_none_or(|e| e.trim().is_empty())
+    {
+        issues.push(ValidationIssue::new(
+            "observability.otel.endpoint",
+            "otel endpoint is required when otel is enabled",
+        ));
+    }
+}
+
+fn is_valid_host_pattern(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed.len() != pattern.len() {
+        return false;
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return false;
+    }
+    if trimmed == "*" {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("*.") {
+        return !rest.is_empty() && !rest.contains('*') && !rest.starts_with('.');
+    }
+    !trimmed.contains('*')
+}
+
+fn is_valid_route_path(pattern: &str) -> bool {
+    if pattern.is_empty()
+        || !pattern.starts_with('/')
+        || pattern.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+
+    let mut depth = 0_i32;
+    for ch in pattern.chars() {
+        match ch {
+            '{' => {
+                depth += 1;
+                if depth > 1 {
+                    return false;
+                }
+            }
+            '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}

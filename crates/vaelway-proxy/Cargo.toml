@@ -1,0 +1,52 @@
+[package]
+name = "vaelway-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "L7 HTTP/gRPC/WebSocket and L4 protocol-aware TLS proxy engine for Vaelway"
+
+[lints]
+workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+ipnet.workspace = true
+matchit.workspace = true
+metrics.workspace = true
+neotales-resilience.workspace = true
+neotales-resilience-http.workspace = true
+neotales-retry.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+vaelway-core.workspace = true
+vaelway-deploy.workspace = true
+vaelway-observability.workspace = true
+vaelway-tls.workspace = true
+vaelx-audit-core.workspace = true
+vaelx-auth-verify.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+neotales-x509.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true

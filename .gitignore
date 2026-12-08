@@ -1,0 +1,12 @@
+/target
+/.cargo-targets
+vaelway-state/
+*.pem
+*.key
+*.crt
+*.age
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
