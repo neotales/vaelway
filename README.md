@@ -1,5 +1,32 @@
 # Vaelway
 
+### Secret environment references
+
+Secret fields support `${VAR}`, `${VAR:-default}` (also `${VAR:default}`), and
+`${VAR:?message}` in config files **and** JSON sent to `PUT /api/v1/config`.
+For example, use `api_token = "${CF_API_TOKEN}"` and
+`bearer_tokens = ["${VAELWAY_ADMIN_TOKEN:-replace-me-admin-token}"]`.
+Replace the development fallback before exposing the Admin API.
+
+Files use the loader's `.env` plus environment snapshot (environment wins); the
+Admin API uses the server process environment and expands **only secret fields**.
+`GET /api/v1/config` always masks credentials as `[REDACTED]`.
+Missing or empty variables name the variable and exact secret field when its
+feature is enabled. Disabled ACME permits an unset `${CF_API_TOKEN}`; `:?` always
+requires a value. Literal `$foo` in raw passwords is preserved; only braced
+`${VAR}` references expand. In a string containing `${`, `$$` escapes a dollar.
+Expansion is single-pass, so dollar signs in substituted values stay literal.
+
+| Credential | Example reference |
+| --- | --- |
+| Cloudflare `api_token` | `${CF_API_TOKEN}` |
+| Porkbun `api_key`, `secret_api_key` | `${PORKBUN_API_KEY}`, `${PORKBUN_SECRET_API_KEY}` |
+| Route53 `access_key_id`, `secret_access_key`, `session_token` | `${AWS_ACCESS_KEY_ID}`, `${AWS_SECRET_ACCESS_KEY}`, `${AWS_SESSION_TOKEN}` |
+| Azure `client_secret` or `access_token` | `${AZURE_CLIENT_SECRET}` or `${AZURE_ACCESS_TOKEN}` |
+| GCP `service_account_json` or `access_token` | `${GCP_SERVICE_ACCOUNT_JSON}` or `${GCP_ACCESS_TOKEN}` |
+| ACME `eab_hmac_key` | `${ACME_EAB_HMAC_KEY}` |
+| Admin `bearer_tokens` entry | `${VAELWAY_ADMIN_TOKEN:?export the admin token}` |
+
 Fast, zero-`unsafe` Rust reverse proxy and edge server. `0.0.0-alpha.0` is built on `neotales-*` and `vaelx-*` for Docker, bare servers, and Kubernetes.
 
 Default branch is **`dev`**. License: MIT.

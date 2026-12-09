@@ -160,7 +160,8 @@ age_encrypt = false
 enabled = false
 
 [acme]
-enabled = true
+# Enable after exporting CF_API_TOKEN and configuring your domains.
+enabled = false
 directory_url = "https://acme-v02.api.letsencrypt.org/directory"
 email = "ops@example.com"
 agree_tos = true
@@ -171,14 +172,14 @@ check_interval = "6h"
 
 [acme.dns]
 provider = "cloudflare"
-api_token = "replace-with-a-scoped-cloudflare-token"
+api_token = "${CF_API_TOKEN}"
 propagation_delay = "5s"
 ttl = 60
 
 [admin]
 enabled = true
 bind = "0.0.0.0:9090"
-bearer_tokens = ["replace-me-admin-token"]
+bearer_tokens = ["${VAELWAY_ADMIN_TOKEN:-replace-me-admin-token}"]
 metrics_path = "/metrics"
 audit_log_path = "/var/lib/vaelway/audit.jsonl"
 allow_insecure_no_auth = false

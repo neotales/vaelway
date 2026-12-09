@@ -15,13 +15,48 @@ domains = ["*.example.com", "example.com"]
 
 [acme.dns]
 provider = "cloudflare"
-api_token = "replace-with-a-scoped-token"
+api_token = "${CF_API_TOKEN}"
 # zone_id = "optional-explicit-zone-id"
 propagation_delay = "5s"
 ttl = 60
 ```
 
 Use the generated configuration schema for every provider field:
+
+All credentials accept `${VAR}`, `${VAR:-default}` (or `${VAR:default}`), and
+`${VAR:?message}` in files and `PUT /api/v1/config` JSON. File loading uses
+`.env` plus the environment snapshot; PUT uses the server process environment
+and expands only secrets, never ordinary fields. GET masks them as `[REDACTED]`.
+Missing/empty references report the variable name and field for enabled features.
+With ACME disabled, unset `${CF_API_TOKEN}` resolves to empty without error;
+`:?` still fails. Raw `p$ssw0rd` and `$foo` remain literal: only `${...}` expands.
+When a string contains `${`, `$$` produces a literal dollar; substituted values
+are never recursively expanded.
+
+Use these references in the corresponding provider fields:
+
+```toml
+# Porkbun
+api_key = "${PORKBUN_API_KEY}"
+secret_api_key = "${PORKBUN_SECRET_API_KEY}"
+# Route53 (omit session_token unless used)
+access_key_id = "${AWS_ACCESS_KEY_ID}"
+secret_access_key = "${AWS_SECRET_ACCESS_KEY}"
+session_token = "${AWS_SESSION_TOKEN}"
+# Azure: client credentials or direct token
+client_secret = "${AZURE_CLIENT_SECRET}"
+access_token = "${AZURE_ACCESS_TOKEN}"
+# GCP: inline service account or direct token
+service_account_json = "${GCP_SERVICE_ACCOUNT_JSON}"
+access_token = "${GCP_ACCESS_TOKEN}"
+# In [acme], when eab_kid is configured
+eab_hmac_key = "${ACME_EAB_HMAC_KEY:?export the EAB key}"
+# In [admin]
+bearer_tokens = ["${VAELWAY_ADMIN_TOKEN:-replace-me-admin-token}"]
+```
+
+These are alternatives, not one combined provider configuration. Remove the
+development admin fallback for production.
 
 | Provider | Credentials | Zone selection |
 | --- | --- | --- |

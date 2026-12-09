@@ -210,6 +210,9 @@ async fn validate_and_apply(
     mut config: VaelwayConfig,
 ) -> Result<Value, ApiError> {
     config.preserve_redacted_secrets_from(&state.runtime.current_config().await);
+    config
+        .resolve_secret_env_vars_from_env()
+        .map_err(VaelwayError::Validation)?;
     if let Err(issues) = config.validate() {
         return Err(VaelwayError::Validation(issues).into());
     }
