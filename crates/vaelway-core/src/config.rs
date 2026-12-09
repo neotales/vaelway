@@ -13,6 +13,8 @@ use crate::types::{ConfigByteSize, ConfigDuration, REDACTED_SENTINEL, SecretStri
 
 #[path = "dns_config.rs"]
 mod dns_config;
+#[path = "secret_env.rs"]
+mod secret_env;
 pub use dns_config::{AcmeDnsConfig, DnsProviderConfig};
 
 /// Top-level declarative configuration for Vaelway.
@@ -68,6 +70,57 @@ impl Default for VaelwayConfig {
 }
 
 impl VaelwayConfig {
+    /// Resolves braced environment references in secrets only, using a caller-supplied snapshot.
+    ///
+    /// Missing references fail for enabled features; explicit `:?` requirements always fail.
+    /// Unbraced dollar signs are literal. Substituted values are never expanded again.
+    pub fn resolve_secret_env_vars(
+        &mut self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), Vec<ValidationIssue>> {
+        let mut issues = Vec::new();
+        for (i, secret) in self.admin.bearer_tokens.iter_mut().enumerate() {
+            secret_env::resolve(
+                secret,
+                &format!("admin.bearer_tokens[{i}]"),
+                self.admin.enabled,
+                &lookup,
+                &mut issues,
+            );
+        }
+        if let Some(secret) = &mut self.acme.eab_hmac_key {
+            secret_env::resolve(
+                secret,
+                "acme.eab_hmac_key",
+                self.acme.enabled && self.acme.eab_kid.is_some(),
+                &lookup,
+                &mut issues,
+            );
+        }
+        if let Some(dns) = &mut self.acme.dns {
+            let required = self.acme.enabled && self.acme.challenge == AcmeChallengeType::Dns01;
+            for (name, secret) in dns.provider.secrets_mut() {
+                secret_env::resolve(
+                    secret,
+                    &format!("acme.dns.{name}"),
+                    required,
+                    &lookup,
+                    &mut issues,
+                );
+            }
+        }
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            Err(issues)
+        }
+    }
+
+    /// Resolves secret references using the current process environment.
+    pub fn resolve_secret_env_vars_from_env(&mut self) -> Result<(), Vec<ValidationIssue>> {
+        self.resolve_secret_env_vars(|name| std::env::var(name).ok())
+    }
+
     /// Resolves redaction markers against live credentials, never against public snapshots.
     pub fn preserve_redacted_secrets_from(&mut self, live: &VaelwayConfig) {
         if let (Some(dns), Some(original)) = (&mut self.acme.dns, &live.acme.dns) {
@@ -1752,6 +1805,16 @@ fn validate_admin_and_dashboard(
     dashboard: &DashboardConfig,
     issues: &mut Vec<ValidationIssue>,
 ) {
+    if admin.enabled {
+        for (i, token) in admin.bearer_tokens.iter().enumerate() {
+            if token.expose().trim().is_empty() {
+                issues.push(ValidationIssue::new(
+                    format!("admin.bearer_tokens[{i}]"),
+                    "supply a non-empty bearer token or remove this entry",
+                ));
+            }
+        }
+    }
     if admin.enabled {
         let is_loopback = admin.bind.ip().is_loopback();
         let has_auth = !admin.bearer_tokens.is_empty() || admin.jwt.is_some();

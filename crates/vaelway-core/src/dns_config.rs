@@ -84,7 +84,8 @@ pub enum DnsProviderConfig {
 }
 
 impl DnsProviderConfig {
-    fn secrets_mut(&mut self) -> Vec<(&'static str, &mut SecretString)> {
+    /// Visits every configured credential with its provider-local field name.
+    pub fn secrets_mut(&mut self) -> Vec<(&'static str, &mut SecretString)> {
         match self {
             Self::Cloudflare { api_token, .. } => vec![("api_token", api_token)],
             Self::Porkbun {

@@ -293,12 +293,20 @@ impl ConfigLoader {
             .cloned()
             .unwrap_or_else(|| Value::Map(BTreeMap::new()));
 
+        let env_map = build_env_snapshot(options);
         if options.interpolate_env {
-            expand_value_env(&mut value, options)?;
+            expand_value_recursive(&mut value, &env_map, "")?;
         }
 
         let hydrated = Builder::new().memory("merged", value.clone()).build()?;
-        let config: VaelwayConfig = hydrated.load()?;
+        let mut config: VaelwayConfig = hydrated.load()?;
+        if options.interpolate_env {
+            config
+                .resolve_secret_env_vars(|name| env_map.get(name).cloned())
+                .map_err(|issues| ConfigLoadError::Validation(VaelwayError::Validation(issues)))?;
+            // Runtime provider fragments must carry resolved credentials, not references or markers.
+            sync_secret_values(&mut value, &mut config);
+        }
         config
             .validate()
             .map_err(|issues| ConfigLoadError::Validation(VaelwayError::Validation(issues)))?;
@@ -408,15 +416,73 @@ fn build_env_snapshot(options: &LoadOptions) -> BTreeMap<String, String> {
     env_map
 }
 
-fn expand_value_env(value: &mut Value, options: &LoadOptions) -> Result<(), ConfigLoadError> {
-    let env_map = build_env_snapshot(options);
-    expand_value_recursive(value, &env_map)
+fn sync_secret_values(value: &mut Value, config: &mut VaelwayConfig) {
+    fn set(value: &mut Value, path: &[&str], replacement: Value) {
+        if let Some((key, tail)) = path.split_first() {
+            if let Value::Map(map) = value
+                && let Some(child) = map.get_mut(*key)
+            {
+                set(child, tail, replacement);
+            }
+        } else {
+            *value = replacement;
+        }
+    }
+    set(
+        value,
+        &["admin", "bearer_tokens"],
+        Value::Array(
+            config
+                .admin
+                .bearer_tokens
+                .iter()
+                .map(|s| Value::String(s.expose().to_owned()))
+                .collect(),
+        ),
+    );
+    if let Some(secret) = &config.acme.eab_hmac_key {
+        set(
+            value,
+            &["acme", "eab_hmac_key"],
+            Value::String(secret.expose().to_owned()),
+        );
+    }
+    if let Some(dns) = &mut config.acme.dns {
+        for (name, secret) in dns.provider.secrets_mut() {
+            set(
+                value,
+                &["acme", "dns", name],
+                Value::String(secret.expose().to_owned()),
+            );
+        }
+    }
 }
 
 fn expand_value_recursive(
     value: &mut Value,
     env_map: &BTreeMap<String, String>,
+    path: &str,
 ) -> Result<(), ConfigLoadError> {
+    if path == "admin.bearer_tokens"
+        || path == "acme.eab_hmac_key"
+        || path.starts_with("acme.dns.")
+            && matches!(
+                path.rsplit('.').next(),
+                Some(
+                    "api_token"
+                        | "api_key"
+                        | "secret_api_key"
+                        | "access_key_id"
+                        | "secret_access_key"
+                        | "session_token"
+                        | "client_secret"
+                        | "access_token"
+                        | "service_account_json"
+                )
+            )
+    {
+        return Ok(());
+    }
     match value {
         Value::String(text) => {
             if text.contains('$') {
@@ -426,12 +492,17 @@ fn expand_value_recursive(
         }
         Value::Array(items) => {
             for item in items {
-                expand_value_recursive(item, env_map)?;
+                expand_value_recursive(item, env_map, path)?;
             }
         }
         Value::Map(map) => {
-            for child in map.values_mut() {
-                expand_value_recursive(child, env_map)?;
+            for (key, child) in map {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                expand_value_recursive(child, env_map, &child_path)?;
             }
         }
         Value::Null | Value::Bool(_) | Value::Integer(_) | Value::Float(_) | Value::DateTime(_) => {

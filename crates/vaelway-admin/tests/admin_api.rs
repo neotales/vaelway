@@ -194,6 +194,65 @@ async fn config_get_masks_secret_strings() {
 }
 
 #[tokio::test]
+async fn config_put_resolves_only_secrets_and_reports_missing_variables() {
+    // Isolate live environment tests without unsafe process-global mutation or test races.
+    if std::env::var_os("VAELWAY_SECRET_ENV_TEST_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config_put_resolves_only_secrets_and_reports_missing_variables",
+                "--nocapture",
+            ])
+            .env("VAELWAY_SECRET_ENV_TEST_CHILD", "1")
+            .env("VAELWAY_TEST_CF_TOKEN", "live-cloudflare-secret")
+            .env_remove("VAELWAY_TEST_MISSING_CF_TOKEN")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let harness = Harness::start(false, AdminConfig::default(), DashboardConfig::default()).await;
+    let mut body = serde_json::to_value(sample_config()).unwrap();
+    body["acme"] = json!({
+        "enabled":true,"agree_tos":true,"email":"ops@example.com","domains":["example.com"],
+        "challenge":"dns-01","dns":{"provider":"cloudflare","api_token":"${VAELWAY_TEST_CF_TOKEN}"}
+    });
+    body["state_dir"] = json!("${VAELWAY_TEST_CF_TOKEN}");
+    let applied = harness.send("PUT", "/api/v1/config", &body).await;
+    assert_eq!(applied.status, 200, "{}", applied.json);
+    {
+        let mut live = harness.runtime.config.lock().unwrap();
+        assert_eq!(
+            live.acme.dns.as_mut().unwrap().provider.secrets_mut()[0]
+                .1
+                .expose(),
+            "live-cloudflare-secret"
+        );
+    }
+    let public = harness.get("/api/v1/config").await.json;
+    assert_eq!(public["acme"]["dns"]["api_token"], "[REDACTED]");
+    assert_eq!(public["state_dir"], "${VAELWAY_TEST_CF_TOKEN}");
+    assert!(!public.to_string().contains("live-cloudflare-secret"));
+    body["acme"]["dns"]["api_token"] = json!("${VAELWAY_TEST_MISSING_CF_TOKEN}");
+    let rejected = harness.send("PUT", "/api/v1/config", &body).await;
+    assert_eq!(rejected.status, 400, "{}", rejected.json);
+    assert!(
+        rejected
+            .json
+            .to_string()
+            .contains("VAELWAY_TEST_MISSING_CF_TOKEN")
+    );
+    assert!(rejected.json.to_string().contains("acme.dns.api_token"));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn disabled_dashboard_never_exempts_api_and_metrics_require_loopback_credentials() {
     let harness = Harness::start(
         false,
