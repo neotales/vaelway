@@ -2,7 +2,7 @@
 
 Fast, zero-`unsafe` Rust reverse proxy and edge server. `0.0.0-alpha.0` is built on `neotales-*` and `vaelx-*` for Docker, bare servers, and Kubernetes.
 
-Default branch is **`dev`**. License: MIT OR Apache-2.0.
+Default branch is **`dev`**. License: MIT.
 
 ## Key features (`0.0.0-alpha.0`)
 
