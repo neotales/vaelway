@@ -52,6 +52,8 @@ pub struct RuntimeOptions {
     pub dotenv_path: Option<PathBuf>,
     /// Additional named configuration providers.
     pub extra_providers: Vec<Arc<dyn ConfigProvider>>,
+    /// Override the configured certificate store.
+    pub cert_store: Option<Arc<dyn CertificateStore>>,
     /// Install the process-global tracing subscriber.
     pub init_global_logging: bool,
 }
@@ -70,6 +72,10 @@ impl fmt::Debug for RuntimeOptions {
                     .iter()
                     .map(|p| p.name())
                     .collect::<Vec<_>>(),
+            )
+            .field(
+                "cert_store",
+                &self.cert_store.as_ref().map(|_| "<injected>"),
             )
             .field("init_global_logging", &self.init_global_logging)
             .finish()
@@ -200,7 +206,10 @@ impl VaelwayRuntime {
             VaelwayAuditLog::open(audit_path, "vaelway")
                 .map_err(|error| observability_error(&error))?,
         );
-        let store = open_certificate_store(&cfg.tls.store)?;
+        let store = match opts.cert_store {
+            Some(store) => store,
+            None => open_certificate_store(&cfg.tls.store)?,
+        };
         let challenges = Arc::new(AcmeChallengeRegistry::new());
         let certificates = Arc::new(Certificates::new(&cfg, store, challenges.clone()).await?);
         let deployments = Arc::new(DeploymentManager::open(&cfg.state_dir)?);

@@ -31,6 +31,17 @@ Fast, zero-`unsafe` Rust reverse proxy and edge server. `0.0.0-alpha.0` is built
 
 Default branch is **`dev`**. License: MIT.
 
+## Embedding Vaelway
+
+Host applications can call `vaelway_runtime::VaelwayRuntime::start` with
+`RuntimeOptions::initial_config`, `extra_providers`, and an injected `cert_store`.
+`init_global_logging` defaults to false so the host controls its subscriber.
+`vaelway_admin::build_router` is also available as a separate admin-router boundary.
+Install the rustls ring crypto provider (`rustls::crypto::ring::default_provider().install_default()`);
+runtime startup also attempts installation. Shut down the returned runtime explicitly.
+The certificate store may be in memory, but runtime state, deployment ledger and audit
+log currently require filesystem storage.
+
 ## Key features (`0.0.0-alpha.0`)
 
 - **Config.** UCL (nginx-style, pure Rust, `.include`), TOML, YAML, JSON, `conf.d/`, `.env`, and `${VAR}` / `${VAR:-default}` interpolation. Hot reload. `VAELWAY_` environment overrides use `__` as the nesting separator (`VAELWAY_ADMIN__BIND`).

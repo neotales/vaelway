@@ -54,6 +54,8 @@ Workspace lints: `unsafe_code = "forbid"`, `edition = "2024"`, `rust-version = "
 
 ## Invariants
 
+- **Embedding.** `VaelwayRuntime::start` accepts extra providers and a certificate store through `RuntimeOptions`; global logging is opt-in. `vaelway-admin::build_router` is a separate router boundary. Install the ring crypto provider; runtime startup also attempts installation. Runtime state and audit remain file-backed.
+
 - **One TLS crypto provider.** Call `rustls::crypto::ring::default_provider().install_default()` and ignore `AlreadyInstalled`. `reqwest` is `rustls-no-provider`. Do not add `aws-lc-rs` or native-tls.
 - **Offline feature pins.** `neotales-config` is `default-features = false` with `args`, `dotenv`, `environment`, `ini`, `json`, `reload`, `toml`, `yaml`. UCL is in `vaelway-config`, not a neotales feature. `tower-http` is `default-features = false`. Do not enable openssl features on `axum`, `bollard`, `tower-http`, or `reqwest`.
 - **Atomic generation.** `ProxyEngine` publishes `ActiveGeneration` (snapshot + compiled router + forked health) with one `ArcSwap` store after compile. A rejected reload leaves the previous generation in place. Do not mix routes from one generation with backends from another.
