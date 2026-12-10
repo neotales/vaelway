@@ -36,11 +36,35 @@ struct ListenerState {
 }
 
 /// Shared data-plane engine with snapshot-bound L7 routing and live TLS resolution.
-#[derive(Debug)]
 pub(crate) struct ActiveGeneration {
     pub(crate) snapshot: Arc<RuntimeSnapshot>,
     pub(crate) router: CompiledRouter,
     pub(crate) health: Arc<HealthRegistry>,
+    pub(crate) clients: crate::l7::ClientPool,
+    pub(crate) l4_tls: tokio::sync::OnceCell<TlsAcceptor>,
+    pub(crate) postgres_tls: tokio::sync::OnceCell<TlsAcceptor>,
+    l7_tls: tokio::sync::OnceCell<TlsAcceptor>,
+    l7_h2_tls: tokio::sync::OnceCell<TlsAcceptor>,
+}
+
+impl ActiveGeneration {
+    fn new(
+        snapshot: Arc<RuntimeSnapshot>,
+        router: CompiledRouter,
+        health: Arc<HealthRegistry>,
+    ) -> Self {
+        let clients = crate::l7::ClientPool::new(&snapshot);
+        Self {
+            snapshot,
+            router,
+            health,
+            clients,
+            l4_tls: tokio::sync::OnceCell::new(),
+            postgres_tls: tokio::sync::OnceCell::new(),
+            l7_tls: tokio::sync::OnceCell::new(),
+            l7_h2_tls: tokio::sync::OnceCell::new(),
+        }
+    }
 }
 
 /// Shared data-plane engine with one atomic publication boundary.
@@ -89,11 +113,11 @@ impl ProxyEngine {
         crate::install_ring();
         let router = CompiledRouter::new(snapshot.clone())?;
         Ok(Self {
-            active: ArcSwap::from_pointee(ActiveGeneration {
-                snapshot: snapshot.clone(),
+            active: ArcSwap::from_pointee(ActiveGeneration::new(
+                snapshot.clone(),
                 router,
-                health: Arc::new(health.fork(snapshot)),
-            }),
+                Arc::new(health.fork(snapshot)),
+            )),
             resolver,
             health,
             outcomes,
@@ -122,11 +146,11 @@ impl ProxyEngine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let health = Arc::new(self.active.load().health.fork(snapshot.clone()));
-        self.active.store(Arc::new(ActiveGeneration {
+        self.active.store(Arc::new(ActiveGeneration::new(
             snapshot,
             router,
-            health: health.clone(),
-        }));
+            health.clone(),
+        )));
         self.health.follow(&health);
         self.health.sync_probes();
         Ok(())
@@ -218,6 +242,7 @@ impl ProxyEngine {
                             break;
                         }
                     };
+                    let _ = stream.set_nodelay(true);
                     if state.config.max_connections.is_some_and(|max| state.active.load(Ordering::Relaxed) >= max as u64) { continue; }
                     state.active.fetch_add(1, Ordering::Relaxed);
                     metrics::gauge!("vaelway_active_connections", "listener" => state.config.name.clone()).increment(1.0);
@@ -230,20 +255,21 @@ impl ProxyEngine {
                         let generation = engine.active.load_full();
                         let snapshot = generation.snapshot.clone();
                         if config.protocol == ListenerProtocol::Tcp {
-                            if let Err(error) = crate::l4::serve(stream, peer, &config.name, snapshot, engine.resolver.clone(), generation.health.clone()).await {
+                            if let Err(error) = crate::l4::serve(stream, peer, &config.name, generation.clone(), engine.resolver.clone()).await {
                                 tracing::debug!(listener = %config.name, bind = %state.bind, %peer, %error, "TCP connection closed");
                             }
                             return;
                         }
                         let io: crate::l4::BoxIo = if config.tls {
-                            let tls = match server_tls(&engine.resolver, &snapshot, &config) {
+                            let cell = if config.http2 { &generation.l7_h2_tls } else { &generation.l7_tls };
+                            let tls = match cell.get_or_try_init(|| async { server_tls(&engine.resolver, &snapshot, &config).map(TlsAcceptor::from) }).await {
                                 Ok(tls) => tls,
                                 Err(error) => {
                                     tracing::error!(listener = %config.name, bind = %state.bind, %error, "listener TLS configuration failed");
                                     return;
                                 }
                             };
-                            match tokio::time::timeout(config.read_timeout, TlsAcceptor::from(tls).accept(stream)).await {
+                            match tokio::time::timeout(config.read_timeout, tls.accept(stream)).await {
                                 Ok(Ok(stream)) => Box::new(stream),
                                 error => {
                                     tracing::debug!(listener = %config.name, bind = %state.bind, %peer, ?error, "TLS handshake failed");
