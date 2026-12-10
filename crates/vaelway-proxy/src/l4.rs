@@ -627,6 +627,39 @@ async fn negotiate_client<S: Io + 'static>(
     .map_err(io_error)?
 }
 
+async fn tls_acceptor<'a>(
+    generation: &'a crate::engine::ActiveGeneration,
+    resolver: &Arc<DynamicCertResolver>,
+    mode: TcpTlsMode,
+) -> io::Result<Option<&'a TlsAcceptor>> {
+    let acceptor = if matches!(mode, TcpTlsMode::Tcp | TcpTlsMode::SniPassthrough) {
+        None
+    } else {
+        let cell = if mode == TcpTlsMode::Postgres {
+            &generation.postgres_tls
+        } else {
+            &generation.l4_tls
+        };
+        Some(
+            cell.get_or_try_init(|| async {
+                resolver
+                    .build_server_config_with_alpn(
+                        &generation.snapshot.config.tls,
+                        if mode == TcpTlsMode::Postgres {
+                            vec![b"postgresql".to_vec()]
+                        } else {
+                            Vec::new()
+                        },
+                    )
+                    .map(TlsAcceptor::from)
+                    .map_err(io_error)
+            })
+            .await?,
+        )
+    };
+    Ok(acceptor)
+}
+
 pub(crate) async fn serve(
     stream: TcpStream,
     peer: SocketAddr,
@@ -660,35 +693,24 @@ pub(crate) async fn serve(
         .select_tcp(&service.name, service.lb, peer.ip())
         .ok_or_else(|| invalid("no healthy TCP upstream"))?;
     let address = &selected.upstream.target.address;
-    let cell = if service.mode == TcpTlsMode::Postgres {
-        &generation.postgres_tls
-    } else {
-        &generation.l4_tls
-    };
-    let acceptor = cell
-        .get_or_try_init(|| async {
-            resolver
-                .build_server_config_with_alpn(
-                    &snapshot.config.tls,
-                    if service.mode == TcpTlsMode::Postgres {
-                        vec![b"postgresql".to_vec()]
-                    } else {
-                        Vec::new()
-                    },
-                )
-                .map(TlsAcceptor::from)
-                .map_err(io_error)
-        })
-        .await?;
     metrics::counter!("vaelway_tcp_connections_total", "service" => service.name.clone(), "mode" => format!("{:?}", service.mode)).increment(1);
     let result = async {
+        let acceptor = tls_acceptor(&generation, &resolver, service.mode).await?;
         if service.mode == TcpTlsMode::Mysql {
             let negotiated = tokio::time::timeout_at(deadline, async {
                 let backend = IdleStream::new(
                     connect(address, service.connect_timeout).await?,
                     service.idle_timeout,
                 );
-                mysql_until(stream, backend, acceptor, service, address, deadline).await
+                mysql_until(
+                    stream,
+                    backend,
+                    acceptor.expect("MySQL terminates TLS"),
+                    service,
+                    address,
+                    deadline,
+                )
+                .await
             })
             .await
             .map_err(io_error)??;
@@ -697,7 +719,11 @@ pub(crate) async fn serve(
             };
             return tokio::io::copy_bidirectional(&mut client, &mut backend).await;
         }
-        let client = negotiate_client(stream, prefix, service, acceptor, deadline).await?;
+        let client = if let Some(acceptor) = acceptor {
+            negotiate_client(stream, prefix, service, acceptor, deadline).await?
+        } else {
+            Some(Box::new(PrefixedStream::new(prefix, stream)) as BoxIo)
+        };
         let Some(client) = client else {
             return Ok((0, 0));
         };
