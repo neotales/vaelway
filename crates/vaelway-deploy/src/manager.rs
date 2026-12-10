@@ -308,7 +308,22 @@ impl DeploymentManager {
 
                 let mut merged_slots = BTreeMap::new();
                 for (slot_name, cfg_slot) in config_slots {
-                    let weight = *entry.weights.entry(slot_name.clone()).or_insert(0);
+                    let total: u16 = entry.weights.values().copied().map(u16::from).sum();
+                    let initial_weight = if entry.state == DeploymentState::Unconfigured
+                        && total == 0
+                        && u16::from(cfg_slot.weight) <= 100
+                    {
+                        cfg_slot.weight
+                    } else {
+                        0
+                    };
+                    let weight = *entry
+                        .weights
+                        .entry(slot_name.clone())
+                        .or_insert(initial_weight);
+                    if initial_weight > 0 && weight == initial_weight {
+                        entry.last_stable_weights = Some(entry.weights.clone());
+                    }
                     entry.generations.entry(slot_name.clone()).or_insert(1);
                     let upstreams = entry
                         .staged_upstreams
