@@ -135,6 +135,11 @@ impl DynamicCertResolver {
         Ok(())
     }
 
+    /// Returns the current fallback certificate, if any.
+    pub fn fallback_cert(&self) -> Option<Arc<CertifiedKey>> {
+        self.table.load().fallback.clone()
+    }
+
     /// Sets or clears the fallback certificate used when no SNI match is found.
     pub fn set_fallback(&self, cert: Option<Arc<CertifiedKey>>) -> Result<(), VaelwayError> {
         let _guard = self.write_lock.lock().map_err(|_| {

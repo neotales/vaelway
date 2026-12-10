@@ -720,6 +720,73 @@ async fn invalid_provider_patch_keeps_snapshot_then_recovers_and_admin_override_
 }
 
 #[tokio::test]
+async fn wildcard_certificate_and_no_sni_fallback_coexist() {
+    let backend = backend("tls", StatusCode::OK).await;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = config(&dir, backend.addr);
+    cfg.admin.enabled = false;
+    cfg.docker.enabled = false;
+    cfg.tls.fallback_self_signed = true;
+    cfg.listeners.insert(
+        "https".into(),
+        ListenerConfig {
+            bind: "127.0.0.2:0".parse().unwrap(),
+            protocol: ListenerProtocol::Https,
+            tls: true,
+            ..Default::default()
+        },
+    );
+    let store = Arc::new(MemoryCertificateStore::new());
+    let cert = DevCa::generate_self_signed(&["*.example.test".into()], 7).unwrap();
+    let pem = cert.cert_chain_pem.clone();
+    store.put(cert).await.unwrap();
+    let running = VaelwayRuntime::start(RuntimeOptions {
+        initial_config: Some(cfg),
+        cert_store: Some(store),
+        init_global_logging: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let addr = running
+        .listeners()
+        .iter()
+        .find(|l| l.name == "https")
+        .unwrap()
+        .bind;
+    let wildcard = Client::builder()
+        .no_proxy()
+        .resolve("pg.example.test", addr)
+        .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
+        .build()
+        .unwrap();
+    assert_eq!(
+        wildcard
+            .get(format!("https://pg.example.test:{}", addr.port()))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let no_sni = Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    assert_eq!(
+        no_sni
+            .get(format!("https://{addr}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn embedded_runtime_with_injected_cert_store() {
     let backend = backend("embedded", StatusCode::OK).await;
     let dir = TempDir::new().unwrap();
