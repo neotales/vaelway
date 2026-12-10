@@ -366,6 +366,10 @@ async fn postgres_upstream_sslrequest_and_direct_reencryption() {
                     Some(b"postgresql".as_slice())
                 );
             }
+            let mut startup = [0; 8];
+            stream.read_exact(&mut startup).await.unwrap();
+            assert_eq!(startup, [0, 0, 0, 8, 0, 3, 0, 0]);
+            stream.write_all(b"R\0\0\0\x08\0\0\0\0").await.unwrap();
             exchange_backend(&mut stream, b"PONG").await;
         });
         let mut config = config(address, TcpTlsMode::Postgres);
@@ -377,8 +381,86 @@ async fn postgres_upstream_sslrequest_and_direct_reencryption() {
         };
         let proxy = common::Running::new(config).await;
         let stream = TcpStream::connect(proxy.address).await.unwrap();
-        ping(&mut tls(stream, "localhost").await, b"PONG").await;
+        let mut stream = tls(stream, "localhost").await;
+        stream.write_all(&[0, 0, 0, 8, 0, 3, 0, 0]).await.unwrap();
+        let mut auth = [0; 9];
+        stream.read_exact(&mut auth).await.unwrap();
+        assert_eq!(&auth, b"R\0\0\0\x08\0\0\0\0");
+        ping(&mut stream, b"PONG").await;
+        drop(stream);
         backend.await.unwrap();
+        proxy.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn postgres_upstream_tls_filters_scram_after_notice_and_forwards_cancel() {
+    for cancel in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let acceptor = backend_acceptor();
+        let backend = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let len = stream.read_u32().await.unwrap();
+            let mut body = vec![0; (len - 4) as usize];
+            stream.read_exact(&mut body).await.unwrap();
+            if cancel {
+                assert_eq!(len, 16);
+                assert_eq!(&body[..4], &0x04d2_162e_u32.to_be_bytes());
+                return;
+            }
+            assert_eq!(body, [0, 3, 0, 0]);
+            stream.write_all(b"N\0\0\0\x05\0").await.unwrap();
+            let payload = b"\0\0\0\x0aSCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0";
+            stream.write_u8(b'R').await.unwrap();
+            stream
+                .write_u32(u32::try_from(payload.len() + 4).unwrap())
+                .await
+                .unwrap();
+            stream.write_all(payload).await.unwrap();
+            stream.flush().await.unwrap();
+            exchange_backend(&mut stream, b"PONG").await;
+        });
+        let mut cfg = config(address, TcpTlsMode::Postgres);
+        cfg.tcp_services.get_mut("db").unwrap().upstream_tls = UpstreamTlsConfig {
+            enabled: true,
+            insecure_skip_verify: true,
+            postgres_direct: true,
+            ..UpstreamTlsConfig::default()
+        };
+        let proxy = common::Running::new(cfg).await;
+        let mut client = tls(
+            TcpStream::connect(proxy.address).await.unwrap(),
+            "localhost",
+        )
+        .await;
+        if cancel {
+            client
+                .write_all(&[0, 0, 0, 16, 4, 210, 22, 46, 0, 0, 0, 1, 0, 0, 0, 2])
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), backend)
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            client.write_all(&[0, 0, 0, 8, 0, 3, 0, 0]).await.unwrap();
+            let mut notice = [0; 6];
+            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut notice))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&notice, b"N\0\0\0\x05\0");
+            assert_eq!(client.read_u8().await.unwrap(), b'R');
+            let len = client.read_u32().await.unwrap();
+            let mut payload = vec![0; (len - 4) as usize];
+            client.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"\0\0\0\x0aSCRAM-SHA-256\0\0");
+            ping(&mut client, b"PONG").await;
+            backend.await.unwrap();
+        }
+        drop(client);
         proxy.shutdown().await;
     }
 }

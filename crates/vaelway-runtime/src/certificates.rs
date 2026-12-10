@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use rustls::sign::CertifiedKey;
 use tokio::sync::{Mutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use vaelway_core::VaelwayError;
@@ -46,7 +47,7 @@ impl Certificates {
         let resolver = Arc::new(DynamicCertResolver::new_ring());
         resolver.sync_from_store(store.as_ref()).await?;
         resolver.load_static_certs(&cfg.tls.static_certs)?;
-        ensure_fallback(&cfg.tls, &resolver, store.as_ref()).await?;
+        ensure_fallback(&cfg.tls, &resolver, None)?;
         let plan = make_plan(cfg, &store, &resolver, &challenges)?;
         let (plans, _) = watch::channel(plan.clone());
         Ok(Self {
@@ -67,7 +68,7 @@ impl Certificates {
         let scratch = Arc::new(DynamicCertResolver::new_ring());
         scratch.sync_from_store(self.store.as_ref()).await?;
         scratch.load_static_certs(&cfg.tls.static_certs)?;
-        ensure_fallback(&cfg.tls, &scratch, self.store.as_ref()).await?;
+        ensure_fallback(&cfg.tls, &scratch, self.resolver.fallback_cert())?;
         scratch.build_server_config(&cfg.tls, cfg.acme.enabled)?;
         let mut plan = make_plan(cfg, &self.store, &self.resolver, &self.challenges)?;
         plan.prepared = scratch;
@@ -86,7 +87,7 @@ impl Certificates {
         let scratch = DynamicCertResolver::new_ring();
         scratch.sync_from_store(self.store.as_ref()).await?;
         scratch.load_static_certs(&plan.tls.static_certs)?;
-        ensure_fallback(&plan.tls, &scratch, self.store.as_ref()).await?;
+        ensure_fallback(&plan.tls, &scratch, self.resolver.fallback_cert())?;
         self.resolver.install_prepared_certificates(&scratch);
         Ok(())
     }
@@ -203,14 +204,18 @@ fn make_plan(
     })
 }
 
-async fn ensure_fallback(
+fn ensure_fallback(
     cfg: &TlsConfig,
     resolver: &DynamicCertResolver,
-    store: &dyn CertificateStore,
+    existing: Option<Arc<CertifiedKey>>,
 ) -> Result<(), VaelwayError> {
-    if cfg.fallback_self_signed && store.list().await?.is_empty() && cfg.static_certs.is_empty() {
-        let cert = DevCa::generate_self_signed(&["localhost".into(), "127.0.0.1".into()], 30)?;
-        resolver.set_fallback_from_stored(&cert)?;
+    if cfg.fallback_self_signed {
+        if let Some(cert) = existing {
+            resolver.set_fallback(Some(cert))?;
+        } else {
+            let cert = DevCa::generate_self_signed(&["localhost".into(), "127.0.0.1".into()], 30)?;
+            resolver.set_fallback_from_stored(&cert)?;
+        }
     } else {
         resolver.set_fallback(None)?;
     }
