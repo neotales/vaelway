@@ -263,8 +263,20 @@ struct ChallengeObject {
     #[serde(rename = "type")]
     challenge_type: String,
     url: String,
-    token: String,
+    #[serde(default)]
+    token: Option<String>,
     error: Option<serde_json::Value>,
+}
+
+impl ChallengeObject {
+    fn required_token(&self, domain: &str) -> Result<&str, VaelwayError> {
+        self.token.as_deref().ok_or_else(|| {
+            VaelwayError::Acme(format!(
+                "ACME '{}' challenge for '{domain}' is missing a token",
+                self.challenge_type
+            ))
+        })
+    }
 }
 
 /// Pure-Rust RFC 8555 ACME client supporting ES256 JWS, HTTP-01, TLS-ALPN-01, and DNS-01.
@@ -592,7 +604,8 @@ impl AcmeClient {
                 ))
             })?;
 
-        let key_auth = format!("{}.{}", chall.token, self.thumbprint);
+        let token = chall.required_token(&authz.identifier.value)?;
+        let key_auth = format!("{}.{}", token, self.thumbprint);
         if self.config.challenge == AcmeChallengeType::Dns01 {
             let provider = self
                 .dns
@@ -647,7 +660,7 @@ impl AcmeClient {
         match self.config.challenge {
             AcmeChallengeType::Http01 => {
                 _alpn_guard = None;
-                _http_guard = Some(self.challenges.register_http01(&chall.token, &key_auth));
+                _http_guard = Some(self.challenges.register_http01(token, &key_auth));
             }
             AcmeChallengeType::TlsAlpn01 => {
                 _http_guard = None;

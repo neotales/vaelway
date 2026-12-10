@@ -582,6 +582,15 @@ async fn handle_authz(
             "wildcard": wildcard,
             "status": authz.status,
             "challenges": [{
+                "type": "dns-persist-01",
+                "url": format!("{}/extension/{aid}", state.base_url),
+                "status": "pending",
+            }, {
+                "type": if authz.challenge_type == "http-01" { "dns-01" } else { "http-01" },
+                "url": format!("{}/other/{aid}", state.base_url),
+                "token": "other-token",
+                "status": "pending",
+            }, {
                 "type": authz.challenge_type,
                 "url": format!("{}/chall/{aid}", state.base_url),
                 "token": authz.token,
@@ -1239,6 +1248,36 @@ async fn acme_dns01_wildcard_apex_persists_hot_swaps_verifies_tls_and_cleans_up(
     // DNS-issued certificates participate in forced renewal.
     assert_eq!(manager.renew_all_due(true).await.unwrap().len(), 1);
     assert!(state.dns_records.lock().unwrap().is_empty());
+    tls_task.abort();
+    task.abort();
+}
+
+#[tokio::test]
+async fn dns_renewal_issues_separate_apex_and_wildcard_with_tokenless_extension() {
+    let provider = test_ring_provider();
+    let tmp = TempDir::new().unwrap();
+    let (state, ca, task) =
+        start_mock_acme_server(tmp.path(), None, None, 90, provider.clone()).await;
+    let resolver = Arc::new(DynamicCertResolver::new_ring());
+    let (addr, tls_task) = spawn_vaelway_tls_server(&resolver, false).await;
+    let store: Arc<dyn CertificateStore> = Arc::new(vaelway_tls::MemoryCertificateStore::new());
+    let mut cfg = dns_config(&state, ca);
+    cfg.domains = vec!["example.com".into(), "*.example.com".into()];
+    let client = Arc::new(
+        AcmeClient::new(
+            cfg.clone(),
+            tmp.path().join("acme"),
+            Arc::new(AcmeChallengeRegistry::new()),
+            resolver.clone(),
+        )
+        .unwrap(),
+    );
+    let manager = AcmeManager::new(cfg, Some(client), store.clone(), resolver, None);
+    assert_eq!(manager.renew_all_due(false).await.unwrap().len(), 2);
+    assert_eq!(store.list().await.unwrap().len(), 2);
+    assert!(state.dns_records.lock().unwrap().is_empty());
+    verify_https_handshake(addr, "example.com", &state.ca_cert_pem, provider.clone()).await;
+    verify_https_handshake(addr, "www.example.com", &state.ca_cert_pem, provider).await;
     tls_task.abort();
     task.abort();
 }

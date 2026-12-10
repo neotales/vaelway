@@ -153,6 +153,48 @@ fn unblock_appends(dir: &std::path::Path) {
 }
 
 #[tokio::test]
+async fn staggered_initial_slots_preserve_stable_weights_on_rollback() {
+    let dir = TempDir::new().unwrap();
+    let manager = DeploymentManager::open(dir.path()).unwrap();
+    let cfg = sample_blue_green_config(None);
+    let mut green_only = cfg.clone();
+    green_only
+        .services
+        .get_mut("api")
+        .unwrap()
+        .slots
+        .remove("blue");
+    manager.sync_from_config(&green_only);
+    manager.sync_from_config(&cfg);
+    let initial = BTreeMap::from([("blue".to_owned(), 100), ("green".to_owned(), 0)]);
+    assert_eq!(manager.authoritative_weights()["api"], initial);
+    manager
+        .promote_slot(
+            "api",
+            PromoteSlotRequest {
+                slot: "green".into(),
+                force: true,
+                auto_rollback: None,
+                actor: None,
+                reason: None,
+            },
+            "test",
+            &MockHealthChecker::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.authoritative_weights()["api"],
+        BTreeMap::from([("blue".to_owned(), 0), ("green".to_owned(), 100)])
+    );
+    manager
+        .rollback_service("api", RollbackRequest::default(), "test")
+        .await
+        .unwrap();
+    assert_eq!(manager.authoritative_weights()["api"], initial);
+}
+
+#[tokio::test]
 async fn restart_and_jsonl_only_replay_restore_exact_staged_endpoints() {
     let dir = TempDir::new().unwrap();
     let cfg = sample_blue_green_config(None);
