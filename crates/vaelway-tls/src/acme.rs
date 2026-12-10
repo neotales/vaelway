@@ -963,6 +963,42 @@ impl AcmeManager {
 
 #[async_trait::async_trait]
 impl AcmeAdminController for AcmeManager {
+    async fn import_certificate(
+        &self,
+        request: vaelway_core::traits::CertImportRequest,
+    ) -> Result<CertMetadata, VaelwayError> {
+        let id = request.id.as_deref().unwrap_or("imported");
+        let mut metadata =
+            parse_cert_metadata(id, &request.cert_chain_pem, CertSource::Imported, false)?;
+        if request.id.is_none() {
+            metadata.id = metadata
+                .domains
+                .first()
+                .cloned()
+                .unwrap_or_else(|| metadata.serial_hex.clone());
+        }
+        crate::store::sanitize_cert_id(&metadata.id)?;
+        let cert = StoredCertificate {
+            metadata,
+            cert_chain_pem: request.cert_chain_pem,
+            private_key_pem: Zeroizing::new(request.private_key_pem.expose().to_owned()),
+        };
+        // Validate the complete chain and matching key before making anything persistent.
+        let validator = DynamicCertResolver::new_ring();
+        validator.upsert_cert(&cert)?;
+        let metadata = self.store.put(cert).await?;
+        self.resolver.sync_from_store(self.store.as_ref()).await?;
+        record_cert_expiry_metric(&metadata);
+        Ok(metadata)
+    }
+
+    async fn delete_certificate(&self, id: &str) -> Result<bool, VaelwayError> {
+        let deleted = self.store.delete(id).await?;
+        if deleted {
+            self.resolver.sync_from_store(self.store.as_ref()).await?;
+        }
+        Ok(deleted)
+    }
     async fn issue_domains(&self, domains: Vec<String>) -> Result<Vec<CertMetadata>, VaelwayError> {
         let client = self.client.as_ref().ok_or_else(|| {
             VaelwayError::Acme("ACME client is not enabled/configured".to_owned())

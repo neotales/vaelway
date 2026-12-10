@@ -58,6 +58,9 @@ Admin defaults to `http://127.0.0.1:9090`. Token: `--token` or `VAELWAY_ADMIN_TO
 
 ## Configuration
 
+See [Product routing and IaC resources](docs/PRODUCTS-AND-IAC.md) for static
+responses, HTTP forward-auth, upload streaming, and conditional resource CRUD.
+
 Full validated files: [`examples/vaelway.ucl`](examples/vaelway.ucl) and [`examples/vaelway.toml`](examples/vaelway.toml). Excerpt:
 
 ```ucl

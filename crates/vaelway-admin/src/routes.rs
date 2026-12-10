@@ -31,6 +31,9 @@ use crate::state::AdminState;
 
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
+#[path = "resources.rs"]
+mod resources;
+
 pub(crate) fn router(state: Arc<AdminState>) -> Router {
     let metrics_path = normalize_metrics_path(&state.config.metrics_path);
     let mut router = Router::new()
@@ -43,6 +46,24 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/v1/config", get(get_config).put(put_config))
         .route("/api/v1/config/reload", post(reload_config))
         .route("/api/v1/routes", get(list_routes))
+        .route(
+            "/api/v1/routes/{name}",
+            get(resources::get_route)
+                .put(resources::put_route)
+                .delete(resources::delete_route),
+        )
+        .route(
+            "/api/v1/services/{name}",
+            get(resources::get_service)
+                .put(resources::put_service)
+                .delete(resources::delete_service),
+        )
+        .route(
+            "/api/v1/tcp-services/{name}",
+            get(resources::get_tcp_service)
+                .put(resources::put_tcp_service)
+                .delete(resources::delete_tcp_service),
+        )
         .route("/api/v1/services", get(list_services))
         .route("/api/v1/tcp-services", get(list_tcp_services))
         .route("/api/v1/deployments", get(list_deployments))
@@ -59,6 +80,11 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
             post(rollback_revision),
         )
         .route("/api/v1/certs", get(list_certs))
+        .route("/api/v1/certs/import", post(resources::import_cert))
+        .route(
+            "/api/v1/certs/{id}",
+            axum::routing::delete(resources::delete_cert),
+        )
         .route("/api/v1/certs/issue", post(issue_certs))
         .route("/api/v1/certs/renew", post(renew_certs))
         .route("/api/v1/certs/self-signed", post(self_signed_cert))
@@ -173,9 +199,12 @@ async fn metrics_summary(
     Json(state.metrics.summary())
 }
 
-async fn get_config(State(state): State<Arc<AdminState>>) -> Json<Value> {
+async fn get_config(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
     let config = state.runtime.current_config().await;
-    Json(config.redacted_json())
+    resources::conditional_get(&config.redacted_json(), &headers)
 }
 
 async fn put_config(
@@ -184,14 +213,22 @@ async fn put_config(
     headers: HeaderMap,
     Query(query): Query<ReasonQuery>,
     Json(config): Json<VaelwayConfig>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
+    let _guard = state.config_mutation.lock().await;
     let reason = first_reason(
         query.reason,
         header_reason(&headers),
         "apply config via admin API",
     );
-    let result = validate_and_apply(&state, &meta, &reason, config).await;
-    finish_mutation(
+    let result = async {
+        resources::check_match(
+            &headers,
+            Some(&state.runtime.current_config().await.redacted_json()),
+        )?;
+        validate_and_apply(&state, &meta, &reason, config).await
+    }
+    .await;
+    let value = finish_mutation(
         &state,
         &meta,
         "admin.config.apply",
@@ -200,7 +237,11 @@ async fn put_config(
         json!({ "reason": reason }),
         result,
     )
-    .await
+    .await?;
+    Ok(resources::with_etag(
+        value.into_response(),
+        &state.runtime.current_config().await.redacted_json(),
+    ))
 }
 
 async fn validate_and_apply(
@@ -229,6 +270,7 @@ async fn reload_config(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
+    let _guard = state.config_mutation.lock().await;
     let parsed = optional_json::<ReasonBody>(&body)?;
     let reason = first_reason(
         parsed.reason,
@@ -496,6 +538,7 @@ async fn rollback_revision(
     Path(revision_id): Path<String>,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
+    let _guard = state.config_mutation.lock().await;
     let parsed = optional_json::<RollbackRequest>(&body)?;
     let reason = first_reason(
         parsed.reason,

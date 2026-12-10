@@ -17,6 +17,11 @@ pub const DOCUMENTED_PATHS: &[&str] = &[
     "/api/v1/config",
     "/api/v1/config/reload",
     "/api/v1/routes",
+    "/api/v1/routes/{name}",
+    "/api/v1/services/{name}",
+    "/api/v1/tcp-services/{name}",
+    "/api/v1/certs/import",
+    "/api/v1/certs/{id}",
     "/api/v1/services",
     "/api/v1/tcp-services",
     "/api/v1/deployments",
@@ -45,6 +50,7 @@ pub fn build_openapi_spec() -> Value {
     insert_config_paths(&mut paths);
     insert_deployment_paths(&mut paths);
     insert_cert_and_audit_paths(&mut paths);
+    insert_resource_paths(&mut paths);
 
     json!({
         "openapi": "3.1.0",
@@ -71,6 +77,89 @@ pub fn build_openapi_spec() -> Value {
             { "apiKeyAuth": [] }
         ]
     })
+}
+
+fn insert_resource_paths(paths: &mut Map<String, Value>) {
+    let etag =
+        json!({"description": "Strong representation validator.", "schema": {"type": "string"}});
+    let conditional = |name: &str| json!({"name": name, "in": "header", "required": false, "schema": {"type": "string"}});
+    for (collection, schema) in [
+        ("routes", "HttpRouteConfig"),
+        ("services", "ServiceConfig"),
+        ("tcp-services", "TcpServiceConfig"),
+    ] {
+        let resource = json!({"$ref": format!("#/components/schemas/{schema}")});
+        let result = json!({"type": "object", "required": ["resource", "revision_id"], "properties": {"resource": resource, "revision_id": {"type": "string"}}});
+        let mut get = secured_op(
+            &format!("get-{collection}"),
+            "Read a resource.",
+            ok_json("Resource.", resource.clone()),
+        );
+        get["parameters"] = json!([conditional("If-None-Match")]);
+        get["responses"]["200"]["headers"] = json!({"ETag": etag});
+        get["responses"]["304"] = json!({"description": "Unchanged.", "headers": {"ETag": etag}});
+        get["responses"]["404"] = error_response("Resource not found.");
+        let mut put = mutation_op(
+            &format!("put-{collection}"),
+            "Validate merged configuration and upsert a resource.",
+            resource,
+            result,
+        );
+        put["parameters"] = json!([conditional("If-Match")]);
+        put["responses"]["200"]["headers"] = json!({"ETag": etag});
+        put["responses"]["412"] = error_response("Stale or missing resource validator.");
+        let mut delete = secured_op(
+            &format!("delete-{collection}"),
+            "Delete a resource; referenced services cannot be deleted.",
+            ok_json(
+                "Deleted.",
+                json!({"type": "object", "required": ["deleted", "revision_id"], "properties": {"deleted": {"const": true}, "revision_id": {"type": "string"}}}),
+            ),
+        );
+        delete["parameters"] = json!([conditional("If-Match")]);
+        delete["responses"]["404"] = error_response("Resource not found.");
+        delete["responses"]["409"] = error_response("Service is referenced.");
+        delete["responses"]["412"] = error_response("Stale resource validator.");
+        paths.insert(format!("/api/v1/{collection}/{{name}}"), json!({
+            "parameters": [{"name": "name", "in": "path", "required": true, "schema": {"type": "string"}}],
+            "get": get, "put": put, "delete": delete
+        }));
+    }
+    paths["/api/v1/config"]["get"]["parameters"] = json!([conditional("If-None-Match")]);
+    paths["/api/v1/config"]["get"]["responses"]["200"]["headers"] = json!({"ETag": etag});
+    paths["/api/v1/config"]["get"]["responses"]["304"] =
+        json!({"description": "Unchanged.", "headers": {"ETag": etag}});
+    paths["/api/v1/config"]["put"]["parameters"] = json!([conditional("If-Match")]);
+    paths["/api/v1/config"]["put"]["responses"]["200"]["headers"] = json!({"ETag": etag});
+    paths["/api/v1/config"]["put"]["responses"]["412"] =
+        error_response("Stale configuration validator.");
+    let mut import = mutation_op(
+        "importCertificate",
+        "Validate and atomically persist a matching PEM certificate/key; synchronize the resolver.",
+        json!({"$ref": "#/components/schemas/CertImportRequest"}),
+        json!({"$ref": "#/components/schemas/CertMetadata"}),
+    );
+    import["responses"]
+        .as_object_mut()
+        .expect("responses")
+        .remove("200");
+    import["responses"]["201"] = response_object(
+        "Imported certificate metadata.",
+        json!({"$ref": "#/components/schemas/CertMetadata"}),
+    );
+    paths.insert("/api/v1/certs/import".into(), json!({"post": import}));
+    let mut delete = secured_op(
+        "deleteCertificate",
+        "Delete certificate and synchronize the resolver.",
+        ok_json(
+            "Deleted.",
+            json!({"type": "object", "properties": {"deleted": {"const": true}}}),
+        ),
+    );
+    delete["parameters"] =
+        json!([{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}]);
+    delete["responses"]["404"] = error_response("Certificate not found.");
+    paths.insert("/api/v1/certs/{id}".into(), json!({"delete": delete}));
 }
 
 fn insert_probe_paths(paths: &mut Map<String, Value>) {
@@ -407,6 +496,19 @@ fn health_schemas() -> Map<String, Value> {
 
 fn schema_objects() -> Map<String, Value> {
     let mut schemas = error_and_status_schemas();
+    schemas.insert("CertMetadata".into(), json!({
+        "type": "object", "required": ["id", "domains", "issuer", "not_before", "not_after", "serial_hex", "source", "encrypted_at_rest"],
+        "properties": {
+            "id": {"type": "string"}, "domains": {"type": "array", "items": {"type": "string"}},
+            "issuer": {"type": "string"}, "not_before": {"type": "string", "format": "date-time"},
+            "not_after": {"type": "string", "format": "date-time"}, "serial_hex": {"type": "string"},
+            "source": {"type": "string"}, "encrypted_at_rest": {"type": "boolean"}
+        }
+    }));
+    schemas.insert("CertImportRequest".into(), json!({
+        "type": "object", "required": ["cert_chain_pem", "private_key_pem"],
+        "properties": {"id": {"type": ["string", "null"]}, "cert_chain_pem": {"type": "string"}, "private_key_pem": {"type": "string", "writeOnly": true}}
+    }));
     for (name, schema) in deployment_and_cert_schemas() {
         schemas.insert(name, schema);
     }

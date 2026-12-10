@@ -28,6 +28,63 @@ const BIN: &str = env!("CARGO_BIN_EXE_vaelway");
 const TOKEN: &str = "wu9-private-token";
 
 #[test]
+fn product_readiness_validate_and_explain_static_auth_and_unlimited() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("products.json"), serde_json::json!({
+        "services": {"app": {"upstreams": [{"address": "127.0.0.1:9000"}],
+            "health_check": {"host": "vault.example.com"}, "upstream_host": "backend.example.com"}},
+        "routes": {
+            "health": {"paths": ["/health"], "respond": {"body": "{\"ok\":true}", "content_type": "application/json"},
+                "forward_auth": {"url": "http://127.0.0.1:8080/forward-auth"}, "max_body_bytes": 0},
+            "app": {"paths": ["/app"], "service": "app"},
+            "old": {"paths": ["/old"], "redirect": {"to": "/health"}}
+        }
+    }).to_string()).unwrap();
+    parsed(
+        &cli(dir.path(), &["validate", "-c", "products.json", "--json"]),
+        0,
+    );
+    let explain = parsed(
+        &cli(
+            dir.path(),
+            &[
+                "explain",
+                "-c",
+                "products.json",
+                "--host",
+                "example.com",
+                "--path",
+                "/health",
+                "--json",
+            ],
+        ),
+        0,
+    );
+    assert_eq!(explain["respond"]["status"], 200);
+    assert_eq!(
+        explain["middleware"]["effective_max_body_bytes"],
+        "unlimited"
+    );
+    assert_eq!(explain["middleware"]["forward_auth"]["timeout"], "5s");
+    for path in ["/health", "/app", "/old"] {
+        let output = cli(
+            dir.path(),
+            &[
+                "explain",
+                "-c",
+                "products.json",
+                "--host",
+                "example.com",
+                "--path",
+                path,
+            ],
+        );
+        assert!(output.status.success());
+        assert_ne!(output.stdout, [] as [u8; 0]);
+    }
+}
+
+#[test]
 fn doctor_dns01_checks_service_account_file_without_mutation() {
     let dir = TempDir::new().unwrap();
     let account = dir.path().join("service-account.json");
@@ -73,6 +130,120 @@ fn cli(dir: &Path, args: &[&str]) -> Output {
         .args(args)
         .output()
         .expect("execute compiled vaelway")
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "complete real-runtime TLS import/delete lifecycle"
+)]
+async fn real_runtime_cert_import_delete_preserves_static_tls() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = TempDir::new().unwrap();
+    let static_cert =
+        vaelway_tls::DevCa::generate_self_signed(&["static.example.com".into()], 1).unwrap();
+    let cert_path = dir.path().join("static.pem");
+    let key_path = dir.path().join("static.key");
+    fs::write(&cert_path, &static_cert.cert_chain_pem).unwrap();
+    fs::write(&key_path, static_cert.private_key_pem.as_bytes()).unwrap();
+    let mut config = VaelwayConfig {
+        state_dir: dir.path().join("state"),
+        ..VaelwayConfig::default()
+    };
+    config.tls.store = CertStoreConfig::Memory;
+    config
+        .tls
+        .static_certs
+        .push(vaelway_core::config::StaticCertEntry {
+            domains: vec!["static.example.com".into()],
+            cert_pem: cert_path,
+            key_pem: key_path,
+        });
+    config.admin.enabled = true;
+    config.admin.bind = "127.0.0.1:0".parse().unwrap();
+    config
+        .admin
+        .bearer_tokens
+        .push(vaelway_core::types::SecretString::new(TOKEN));
+    config.listeners.insert(
+        "https".into(),
+        ListenerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            protocol: ListenerProtocol::Https,
+            tls: true,
+            ..ListenerConfig::default()
+        },
+    );
+    config.routes.insert(
+        "health".into(),
+        vaelway_core::config::HttpRouteConfig {
+            respond: Some(vaelway_core::config::StaticResponseConfig {
+                body: "ok".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    let running = VaelwayRuntime::start(RuntimeOptions {
+        initial_config: Some(config),
+        ..RuntimeOptions::default()
+    })
+    .await
+    .unwrap();
+    let address = running.listeners()[0].bind;
+    let client = || {
+        reqwest::Client::builder()
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .resolve("static.example.com", address)
+            .resolve("import.example.com", address)
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
+    };
+    let static_url = format!("https://static.example.com:{}/", address.port());
+    let import_url = format!("https://import.example.com:{}/", address.port());
+    assert_eq!(
+        client().get(&static_url).send().await.unwrap().status(),
+        200
+    );
+    let cert = vaelway_tls::DevCa::generate_self_signed(&["import.example.com".into()], 1).unwrap();
+    let admin = format!("http://{}", running.admin_addr().unwrap());
+    let http = reqwest::Client::new();
+    let res = http.post(format!("{admin}/api/v1/certs/import")).bearer_auth(TOKEN).json(&serde_json::json!({
+        "id": "imported", "cert_chain_pem": cert.cert_chain_pem, "private_key_pem": cert.private_key_pem.as_str()
+    })).send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    assert_eq!(
+        client()
+            .get(&import_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        client().get(&static_url).send().await.unwrap().status(),
+        200
+    );
+    assert_eq!(
+        http.delete(format!("{admin}/api/v1/certs/imported"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(client().get(&import_url).send().await.is_err());
+    assert_eq!(
+        client().get(&static_url).send().await.unwrap().status(),
+        200
+    );
+    running.shutdown().await.unwrap();
 }
 
 fn parsed(output: &Output, code: i32) -> Value {

@@ -81,6 +81,28 @@ impl Certificates {
         self.plans.send_replace(plan);
     }
 
+    async fn sync_store(&self) -> Result<(), VaelwayError> {
+        let plan = self.plans.borrow().clone();
+        let scratch = DynamicCertResolver::new_ring();
+        scratch.sync_from_store(self.store.as_ref()).await?;
+        scratch.load_static_certs(&plan.tls.static_certs)?;
+        ensure_fallback(&plan.tls, &scratch, self.store.as_ref()).await?;
+        self.resolver.install_prepared_certificates(&scratch);
+        Ok(())
+    }
+
+    fn import_controller(&self) -> AcmeManager {
+        // Validate/persist against a scratch resolver: publishing store-only state
+        // to the live resolver would temporarily erase configured static certificates.
+        AcmeManager::new(
+            vaelway_core::config::AcmeConfig::default(),
+            None,
+            self.store.clone(),
+            Arc::new(DynamicCertResolver::new_ring()),
+            None,
+        )
+    }
+
     pub(crate) fn spawn_store_sync(
         self: &Arc<Self>,
         mut shutdown: watch::Receiver<bool>,
@@ -98,16 +120,7 @@ impl Certificates {
                     event = events.recv() => {
                         if matches!(event, Err(broadcast::error::RecvError::Closed)) { break; }
                         let _sync = certificates.sync.lock().await;
-                        let plan = certificates.plans.borrow().clone();
-                         let result = async {
-                             let scratch = DynamicCertResolver::new_ring();
-                             scratch.sync_from_store(certificates.store.as_ref()).await?;
-                            // A store-wide resync must not erase configured static certificates.
-                             scratch.load_static_certs(&plan.tls.static_certs)?;
-                             ensure_fallback(&plan.tls, &scratch, certificates.store.as_ref()).await?;
-                             certificates.resolver.install_prepared_certificates(&scratch);
-                             Ok::<_, VaelwayError>(())
-                        }.await;
+                         let result = certificates.sync_store().await;
                         if let Err(error) = result {
                             tracing::error!(%error, "certificate store synchronization failed");
                         }
@@ -206,6 +219,24 @@ async fn ensure_fallback(
 
 #[async_trait::async_trait]
 impl AcmeAdminController for Certificates {
+    async fn import_certificate(
+        &self,
+        request: vaelway_core::traits::CertImportRequest,
+    ) -> Result<CertMetadata, VaelwayError> {
+        let _sync = self.sync.lock().await;
+        let metadata = self.import_controller().import_certificate(request).await?;
+        self.sync_store().await?;
+        Ok(metadata)
+    }
+
+    async fn delete_certificate(&self, id: &str) -> Result<bool, VaelwayError> {
+        let _sync = self.sync.lock().await;
+        let deleted = self.import_controller().delete_certificate(id).await?;
+        if deleted {
+            self.sync_store().await?;
+        }
+        Ok(deleted)
+    }
     async fn issue_domains(&self, domains: Vec<String>) -> Result<Vec<CertMetadata>, VaelwayError> {
         self.current.load_full().issue_domains(domains).await
     }

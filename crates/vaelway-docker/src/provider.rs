@@ -169,7 +169,8 @@ impl DockerConfigProvider {
                         if is_shutting_down || tx.is_closed() {
                             return Ok(None);
                         }
-                        let client = connect_docker(&endpoint)?;
+                        let client =
+                            connect_docker(&endpoint, self.config.api_version.as_deref()).await?;
                         let patch = self.sync_once(&client).await?;
                         if !self.emit_if_changed(tx, patch).await? {
                             return Ok(None);
@@ -221,10 +222,11 @@ impl ConfigProvider for DockerConfigProvider {
     }
 
     async fn initial_load(&self) -> Result<ConfigPatch, VaelwayError> {
-        let result = match connect_docker(&self.config.endpoint) {
-            Ok(client) => self.sync_once(&client).await,
-            Err(err) => Err(err),
-        };
+        let result =
+            match connect_docker(&self.config.endpoint, self.config.api_version.as_deref()).await {
+                Ok(client) => self.sync_once(&client).await,
+                Err(err) => Err(err),
+            };
 
         match result {
             Ok(patch) => {
@@ -364,19 +366,65 @@ impl ConfigProvider for DockerConfigProvider {
     }
 }
 
-fn connect_docker(endpoint: &str) -> Result<Docker, VaelwayError> {
+async fn connect_docker(endpoint: &str, api_version: Option<&str>) -> Result<Docker, VaelwayError> {
+    let explicit = api_version.filter(|v| *v != "auto");
+    let version = if let Some(raw) = explicit {
+        let (major, minor) = raw
+            .split_once('.')
+            .ok_or_else(|| VaelwayError::Docker("API version must be major.minor".into()))?;
+        bollard::ClientVersion {
+            major_version: major
+                .parse()
+                .map_err(|_| VaelwayError::Docker("invalid API major version".into()))?,
+            minor_version: minor
+                .parse()
+                .map_err(|_| VaelwayError::Docker("invalid API minor version".into()))?,
+        }
+    } else {
+        *API_DEFAULT_VERSION
+    };
     let trimmed = endpoint.trim();
-    if trimmed.starts_with("unix://") || trimmed.starts_with('/') {
-        Docker::connect_with_unix(trimmed, CLIENT_TIMEOUT_SECS, API_DEFAULT_VERSION)
+    let client = if trimmed.starts_with("unix://") || trimmed.starts_with('/') {
+        Docker::connect_with_unix(trimmed, CLIENT_TIMEOUT_SECS, &version)
             .map_err(|err| VaelwayError::Docker(format!("unix socket connect failed: {err}")))
     } else if trimmed.starts_with("http://") || trimmed.starts_with("tcp://") {
-        Docker::connect_with_http(trimmed, CLIENT_TIMEOUT_SECS, API_DEFAULT_VERSION)
+        Docker::connect_with_http(trimmed, CLIENT_TIMEOUT_SECS, &version)
             .map_err(|err| VaelwayError::Docker(format!("http connect failed: {err}")))
     } else {
         Err(VaelwayError::Docker(format!(
             "unsupported docker endpoint scheme '{trimmed}' (expected unix:// or http://)"
         )))
+    }?;
+    if explicit.is_some() {
+        return Ok(versioned_client(client));
     }
+    match client.clone().negotiate_version().await {
+        Ok(negotiated) => Ok(versioned_client(negotiated)),
+        Err(error) => {
+            debug!(%error, "Docker API negotiation unavailable; retaining default API version");
+            Ok(versioned_client(client))
+        }
+    }
+}
+
+fn versioned_client(client: Docker) -> Docker {
+    let version = client.client_version();
+    // Bollard 0.21.1's URL join drops its version prefix for root-relative
+    // endpoints. Enforce the selected version on the wire, including events,
+    // so restricted socket proxies and older daemons see the intended API.
+    client.with_request_modifier(move |mut request| {
+        let uri = request.uri();
+        let versioned = format!(
+            "{}://{}/v{}.{}{}",
+            uri.scheme_str().unwrap_or("http"),
+            uri.authority().map_or("", |authority| authority.as_str()),
+            version.major_version,
+            version.minor_version,
+            uri.path_and_query().map_or("/", |path| path.as_str())
+        );
+        *request.uri_mut() = versioned.parse().expect("valid versioned Docker URI");
+        request
+    })
 }
 
 async fn list_running_containers(client: &Docker) -> Result<Vec<ContainerSummary>, VaelwayError> {
@@ -567,6 +615,87 @@ mod tests {
             ip,
             8080,
         )
+    }
+
+    #[tokio::test]
+    async fn api_version_negotiation_explicit_and_denied_version_fallback() {
+        for (version, deny_version, expected) in [
+            (Some("1.47"), false, "v1.47"),
+            (Some("auto"), false, "v1.47"),
+            (None, false, "v1.47"),
+            (None, true, "v1.53"),
+        ] {
+            let container = make_container(
+                "vault",
+                "vault",
+                vec![
+                    ("vaelway.enable", "true"),
+                    ("vaelway.service", "vault"),
+                    ("vaelway.healthcheck.host", "vault.example.com"),
+                    ("vaelway.preserve_host", "false"),
+                    ("vaelway.upstream_host", "backend.example.com"),
+                    ("vaelway.hosts", "vault.example.com"),
+                ],
+                "172.20.0.2",
+                8787,
+            );
+            let calls = Arc::new(RwLock::new(Vec::new()));
+            let seen = calls.clone();
+            let app = Router::new().fallback(move |request: axum::extract::Request| {
+                let seen = seen.clone();
+                let container = container.clone();
+                async move {
+                    let path = request.uri().path().to_owned();
+                    seen.write().await.push(path.clone());
+                    if path.ends_with("/version") {
+                        if deny_version {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
+                        return Json(serde_json::json!({"ApiVersion": "1.47"})).into_response();
+                    }
+                    assert_eq!(path, format!("/{expected}/containers/json"));
+                    Json(vec![container]).into_response()
+                }
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let provider = DockerConfigProvider::new(DockerProviderConfig {
+                enabled: true,
+                endpoint: format!("http://{address}"),
+                api_version: version.map(str::to_owned),
+                ..Default::default()
+            });
+            let client = connect_docker(
+                &provider.config.endpoint,
+                provider.config.api_version.as_deref(),
+            )
+            .await
+            .unwrap();
+            let selected = client.client_version();
+            assert_eq!(
+                format!("v{}.{}", selected.major_version, selected.minor_version),
+                expected
+            );
+            let patch = provider.sync_once(&client).await.unwrap();
+            let service = &patch.services["vault"];
+            assert!(!service.preserve_host);
+            assert_eq!(
+                service.upstream_host.as_deref(),
+                Some("backend.example.com")
+            );
+            assert_eq!(
+                service.health_check.as_ref().unwrap().host.as_deref(),
+                Some("vault.example.com")
+            );
+            assert_eq!(
+                calls.read().await.len(),
+                if version == Some("1.47") { 1 } else { 2 }
+            );
+            task.abort();
+        }
     }
 
     #[tokio::test]

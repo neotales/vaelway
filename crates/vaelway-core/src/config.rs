@@ -292,6 +292,12 @@ pub struct HttpRouteConfig {
     pub headers: BTreeMap<String, HeaderMatch>,
     /// Target [`ServiceConfig`] key.
     pub service: String,
+    /// Edge-local synthetic response.
+    pub respond: Option<StaticResponseConfig>,
+    /// Edge-local redirect.
+    pub redirect: Option<StaticRedirectConfig>,
+    /// HTTP authentication subrequest policy.
+    pub forward_auth: Option<ForwardAuthConfig>,
     /// Optional URL path rewrite rule.
     pub rewrite: Option<PathRewriteConfig>,
     /// Optional per-route request/idle timeout overrides.
@@ -325,6 +331,9 @@ impl Default for HttpRouteConfig {
             methods: Vec::new(),
             headers: BTreeMap::new(),
             service: String::new(),
+            respond: None,
+            redirect: None,
+            forward_auth: None,
             rewrite: None,
             timeouts: None,
             retry: None,
@@ -347,6 +356,89 @@ impl HttpRouteConfig {
             service: service.into(),
             websocket: true,
             ..Self::default()
+        }
+    }
+}
+
+/// Edge-local HTTP response (body limited to 64 KiB).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StaticResponseConfig {
+    /// HTTP status.
+    pub status: u16,
+    /// Optional MIME type.
+    pub content_type: Option<String>,
+    /// UTF-8 response body.
+    pub body: String,
+    /// Additional response headers.
+    pub headers: BTreeMap<String, String>,
+}
+
+impl Default for StaticResponseConfig {
+    fn default() -> Self {
+        Self {
+            status: 200,
+            content_type: None,
+            body: String::new(),
+            headers: BTreeMap::new(),
+        }
+    }
+}
+
+/// Edge-local HTTP redirect.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StaticRedirectConfig {
+    /// Location header value.
+    pub to: String,
+    /// Redirect status.
+    pub status: u16,
+}
+
+impl Default for StaticRedirectConfig {
+    fn default() -> Self {
+        Self {
+            to: String::new(),
+            status: 308,
+        }
+    }
+}
+
+/// Failure policy for HTTP authentication subrequests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardAuthOnError {
+    /// Fail closed.
+    #[default]
+    Deny,
+    /// Continue without identity on transport failure.
+    Allow,
+}
+
+/// HTTP authentication subrequest policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForwardAuthConfig {
+    /// Absolute HTTP(S) endpoint.
+    pub url: String,
+    /// Subrequest deadline.
+    pub timeout: ConfigDuration,
+    /// Client headers supplied to the authentication server.
+    pub pass_headers: Vec<String>,
+    /// Verified identity headers copied to the backend.
+    pub copy_headers: Vec<String>,
+    /// Transport failure policy.
+    pub on_error: ForwardAuthOnError,
+}
+
+impl Default for ForwardAuthConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            timeout: ConfigDuration::from_secs(5),
+            pass_headers: vec!["Cookie".into(), "Authorization".into(), "X-API-Key".into()],
+            copy_headers: Vec::new(),
+            on_error: ForwardAuthOnError::Deny,
         }
     }
 }
@@ -406,6 +498,10 @@ pub struct HeaderMutationConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServiceConfig {
+    /// Preserve the original HTTP authority unless overridden.
+    pub preserve_host: bool,
+    /// Explicit backend Host header.
+    pub upstream_host: Option<String>,
     /// Upstream wire protocol.
     pub protocol: UpstreamProtocol,
     /// Load-balancing algorithm across healthy upstreams.
@@ -437,6 +533,8 @@ pub struct ServiceConfig {
 impl Default for ServiceConfig {
     fn default() -> Self {
         Self {
+            preserve_host: true,
+            upstream_host: None,
             protocol: UpstreamProtocol::Http1,
             lb: LbAlgorithm::RoundRobin,
             slots: BTreeMap::new(),
@@ -563,6 +661,12 @@ impl Default for AutoRollbackConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HealthCheckConfig {
+    /// Explicit probe Host header.
+    pub host: Option<String>,
+    /// Probe HTTP method.
+    pub method: String,
+    /// Additional probe headers.
+    pub headers: BTreeMap<String, String>,
     /// HTTP probe request path (e.g., `"/healthz"`).
     pub path: String,
     /// Probe interval.
@@ -580,6 +684,9 @@ pub struct HealthCheckConfig {
 impl Default for HealthCheckConfig {
     fn default() -> Self {
         Self {
+            host: None,
+            method: "GET".into(),
+            headers: BTreeMap::new(),
             path: "/healthz".to_owned(),
             interval: ConfigDuration::from_secs(10),
             timeout: ConfigDuration::from_secs(2),
@@ -1153,6 +1260,8 @@ impl Default for DashboardConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockerProviderConfig {
+    /// Docker API version; absent or `auto` negotiates with the daemon.
+    pub api_version: Option<String>,
     /// Enable Docker container label discovery.
     pub enabled: bool,
     /// Docker Engine socket or HTTP endpoint.
@@ -1170,6 +1279,7 @@ pub struct DockerProviderConfig {
 impl Default for DockerProviderConfig {
     fn default() -> Self {
         Self {
+            api_version: None,
             enabled: false,
             endpoint: "unix:///var/run/docker.sock".to_owned(),
             label_prefix: "vaelway".to_owned(),
@@ -1543,6 +1653,14 @@ fn validate_services(
 }
 
 fn validate_service_policies(name: &str, svc: &ServiceConfig, issues: &mut Vec<ValidationIssue>) {
+    if let Some(host) = &svc.upstream_host
+        && host.parse::<http::uri::Authority>().is_err()
+    {
+        issues.push(ValidationIssue::new(
+            format!("services.{name}.upstream_host"),
+            "invalid HTTP authority",
+        ));
+    }
     if let Some(rollback) = &svc.auto_rollback {
         if !rollback.error_rate_threshold.is_finite()
             || rollback.error_rate_threshold <= 0.0
@@ -1569,6 +1687,27 @@ fn validate_service_policies(name: &str, svc: &ServiceConfig, issues: &mut Vec<V
     }
 
     if let Some(hc) = &svc.health_check {
+        if http::Method::from_bytes(hc.method.as_bytes()).is_err() {
+            issues.push(ValidationIssue::new(
+                format!("services.{name}.health_check.method"),
+                "invalid HTTP method",
+            ));
+        }
+        if hc
+            .host
+            .as_ref()
+            .is_some_and(|h| h.parse::<http::uri::Authority>().is_err())
+        {
+            issues.push(ValidationIssue::new(
+                format!("services.{name}.health_check.host"),
+                "invalid HTTP authority",
+            ));
+        }
+        validate_header_values(
+            &hc.headers,
+            &format!("services.{name}.health_check.headers"),
+            issues,
+        );
         if !hc.path.starts_with('/') {
             issues.push(ValidationIssue::new(
                 format!("services.{name}.health_check.path"),
@@ -1619,6 +1758,24 @@ fn validate_upstreams(path: &str, upstreams: &[UpstreamConfig], issues: &mut Vec
     }
 }
 
+fn validate_header_values(
+    headers: &BTreeMap<String, String>,
+    path: &str,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    for (name, value) in headers {
+        if http::HeaderName::from_bytes(name.as_bytes()).is_err()
+            || http::HeaderValue::from_str(value).is_err()
+        {
+            issues.push(ValidationIssue::new(path, "invalid HTTP header"));
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "route constraints are reviewed together"
+)]
 fn validate_routes(
     routes: &BTreeMap<String, HttpRouteConfig>,
     services: &BTreeMap<String, ServiceConfig>,
@@ -1629,16 +1786,61 @@ fn validate_routes(
             issues.push(ValidationIssue::new("routes", "route name cannot be empty"));
         }
 
-        if route.service.trim().is_empty() {
+        let actions = usize::from(!route.service.is_empty())
+            + usize::from(route.respond.is_some())
+            + usize::from(route.redirect.is_some());
+        if actions != 1 {
             issues.push(ValidationIssue::new(
-                format!("routes.{name}.service"),
-                "route must specify a target service",
+                format!("routes.{name}"),
+                "route must specify exactly one action: service, respond, or redirect",
             ));
-        } else if !services.contains_key(&route.service) {
+        } else if !route.service.is_empty() && !services.contains_key(&route.service) {
             issues.push(ValidationIssue::new(
                 format!("routes.{name}.service"),
                 format!("referenced service '{}' does not exist", route.service),
             ));
+        }
+        if let Some(respond) = &route.respond {
+            if !(100..=599).contains(&respond.status) || respond.body.len() > 65_536 {
+                issues.push(ValidationIssue::new(
+                    format!("routes.{name}.respond"),
+                    "invalid status or body larger than 65536 bytes",
+                ));
+            }
+            validate_header_values(
+                &respond.headers,
+                &format!("routes.{name}.respond.headers"),
+                issues,
+            );
+        }
+        if let Some(redirect) = &route.redirect
+            && (!(300..=399).contains(&redirect.status)
+                || redirect.to.trim().is_empty()
+                || http::HeaderValue::from_str(&redirect.to).is_err())
+        {
+            issues.push(ValidationIssue::new(
+                format!("routes.{name}.redirect"),
+                "redirect requires a valid location and 3xx status",
+            ));
+        }
+        if let Some(auth) = &route.forward_auth {
+            let valid = auth.url.parse::<http::Uri>().is_ok_and(|uri| {
+                matches!(uri.scheme_str(), Some("http" | "https")) && uri.authority().is_some()
+            });
+            if !valid || auth.timeout.0.is_zero() {
+                issues.push(ValidationIssue::new(
+                    format!("routes.{name}.forward_auth"),
+                    "requires an absolute HTTP(S) URL and positive timeout",
+                ));
+            }
+            for header in auth.pass_headers.iter().chain(&auth.copy_headers) {
+                if http::HeaderName::from_bytes(header.as_bytes()).is_err() {
+                    issues.push(ValidationIssue::new(
+                        format!("routes.{name}.forward_auth"),
+                        "invalid header name",
+                    ));
+                }
+            }
         }
 
         for (idx, host) in route.hosts.iter().enumerate() {

@@ -134,6 +134,12 @@ pub struct CompiledRoute {
     pub headers: BTreeMap<String, HeaderMatch>,
     /// Target [`CompiledService`] key.
     pub service: String,
+    /// Edge-local response.
+    pub respond: Option<crate::config::StaticResponseConfig>,
+    /// Edge-local redirect.
+    pub redirect: Option<crate::config::StaticRedirectConfig>,
+    /// HTTP authentication subrequest.
+    pub forward_auth: Option<crate::config::ForwardAuthConfig>,
     /// Optional path rewrite config.
     pub rewrite: Option<PathRewriteConfig>,
     /// Optional route timeout overrides.
@@ -161,6 +167,10 @@ pub struct CompiledRoute {
 /// Compiled L7 service specification with authoritative slot weights.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompiledService {
+    /// Preserve original HTTP authority.
+    pub preserve_host: bool,
+    /// Explicit backend Host.
+    pub upstream_host: Option<String>,
     /// Service name.
     pub name: String,
     /// Upstream wire protocol.
@@ -335,6 +345,8 @@ fn compile_services(
         compiled.insert(
             svc_name.clone(),
             CompiledService {
+                preserve_host: svc.preserve_host,
+                upstream_host: svc.upstream_host.clone(),
                 name: svc_name.clone(),
                 protocol: svc.protocol,
                 lb: svc.lb,
@@ -394,6 +406,9 @@ fn compile_http_hosts(config: &VaelwayConfig) -> Result<CompiledHttpHosts, Vaelw
             methods,
             headers,
             service: route.service.clone(),
+            respond: route.respond.clone(),
+            redirect: route.redirect.clone(),
+            forward_auth: route.forward_auth.clone(),
             rewrite: route.rewrite.clone(),
             timeouts: route.timeouts.clone(),
             retry: route.retry.clone(),
