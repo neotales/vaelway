@@ -5,8 +5,8 @@ Unified control-plane/data-plane lifecycle for Vaelway.
 ## API
 
 - `VaelwayRuntime::start(RuntimeOptions) -> Result<RunningVaelway, VaelwayError>`
-- `RuntimeOptions`: file/`conf.d`/dotenv inputs, direct `initial_config`, extra
-  `Arc<dyn ConfigProvider>` sources, and optional process-global logging.
+- `RuntimeOptions`: file/`conf.d`/dotenv inputs, direct `initial_config`,
+  `extra_providers`, an injected `cert_store`, and optional process-global logging.
 - `RuntimeHandle` implements `RuntimeControl`: current configuration, apply,
   revision rollback, immediate reload, and provider health.
 - `RunningVaelway`: actual listener/admin addresses, runtime control, deployment

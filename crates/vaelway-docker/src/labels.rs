@@ -468,24 +468,7 @@ impl CollectedContainerLabels {
         }
 
         if let Some(tcp_rest) = subkey.strip_prefix("tcp.") {
-            if is_tcp_field(tcp_rest) {
-                let builder = self
-                    .default_tcp
-                    .get_or_insert_with(TcpLabelBuilder::default);
-                return apply_tcp_label(builder, &full_key, tcp_rest, raw_val);
-            }
-            if let Some((tcp_name, field)) = tcp_rest.split_once('.') {
-                if tcp_name.trim().is_empty() {
-                    return Err(LabelParseError::InvalidLabelValue {
-                        label: full_key,
-                        reason: "tcp service name cannot be empty".to_owned(),
-                    });
-                }
-                let builder = self.named_tcp.entry(tcp_name.to_owned()).or_default();
-                return apply_tcp_label(builder, &full_key, field, raw_val);
-            }
-            warn!(label = %full_key, "ignoring unrecognized docker tcp label");
-            return Ok(());
+            return self.apply_tcp(&full_key, tcp_rest, raw_val);
         }
 
         match subkey {
@@ -546,6 +529,39 @@ impl CollectedContainerLabels {
             }
             _ => debug!(label = %full_key, "ignoring unrecognized docker label"),
         }
+        Ok(())
+    }
+    fn apply_tcp(
+        &mut self,
+        full_key: &str,
+        tcp_rest: &str,
+        raw_val: &str,
+    ) -> Result<(), LabelParseError> {
+        if is_tcp_field(tcp_rest) {
+            let builder = self
+                .default_tcp
+                .get_or_insert_with(TcpLabelBuilder::default);
+            return apply_tcp_label(builder, full_key, tcp_rest, raw_val);
+        }
+        if tcp_rest.starts_with("upstream_tls.") {
+            warn!(label = %full_key, "ignoring unrecognized docker tcp label");
+            return Ok(());
+        }
+        if let Some((tcp_name, field)) = tcp_rest.split_once('.') {
+            if tcp_name.trim().is_empty() {
+                return Err(LabelParseError::InvalidLabelValue {
+                    label: full_key.to_owned(),
+                    reason: "tcp service name cannot be empty".to_owned(),
+                });
+            }
+            if !is_tcp_field(field) {
+                warn!(label = %full_key, "ignoring unrecognized docker tcp label");
+                return Ok(());
+            }
+            let builder = self.named_tcp.entry(tcp_name.to_owned()).or_default();
+            return apply_tcp_label(builder, full_key, field, raw_val);
+        }
+        warn!(label = %full_key, "ignoring unrecognized docker tcp label");
         Ok(())
     }
 }
@@ -1625,6 +1641,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["172.18.0.4:8080", "172.18.0.5:8080"]
         );
+    }
+
+    #[test]
+    fn unknown_tcp_upstream_tls_labels_do_not_create_services() {
+        let container = make_container(
+            "db",
+            "db",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.tcp.port", "5432"),
+                ("vaelway.tcp.upstream_tls.unknown", "foo"),
+                ("vaelway.tcp.upstream_tls.enabled", "true"),
+                ("vaelway.tcp.other.upstream_tls.unknown", "foo"),
+            ],
+            vec![("bridge", "172.19.0.8")],
+            vec![],
+        );
+        let patch = parse_containers(&[container], &DockerProviderConfig::default());
+        assert_eq!(patch.tcp_services.len(), 1);
+        assert!(patch.tcp_services.contains_key("db"));
+        assert!(!patch.tcp_services["db"].upstream_tls.enabled);
     }
 
     #[test]

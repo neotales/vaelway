@@ -188,6 +188,10 @@ Prefix defaults to `vaelway`. `vaelway.enable=true` is required unless `docker.e
 | `vaelway.tcp.sni` | SNI patterns (raw TLS, Redis, passthrough only) |
 | `vaelway.tcp.port` | Container port for that TCP service |
 | `vaelway.tcp.upstream_tls` | Re-encrypt to the upstream |
+| `vaelway.tcp.upstream_tls.server_name` | Upstream TLS server name |
+| `vaelway.tcp.upstream_tls.ca_pem` | Upstream CA certificate PEM path |
+| `vaelway.tcp.upstream_tls.insecure_skip_verify` | Skip upstream certificate verification (insecure) |
+| `vaelway.tcp.upstream_tls.postgres_direct` | Use PostgreSQL direct TLS upstream |
 | `vaelway.tcp.require_tls` | Reject plaintext clients |
 | `vaelway.tcp.<name>.<field>` | Named TCP service on one container |
 

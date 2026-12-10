@@ -21,18 +21,23 @@ struct Cli {
 
 #[derive(Debug, Args)]
 struct Output {
+    /// Write JSON report to this path.
     #[arg(long)]
     output: Option<PathBuf>,
+    /// Print a Markdown report instead of JSON.
     #[arg(long)]
     markdown: bool,
 }
 
 #[derive(Debug, Args)]
 struct Timing {
+    /// Number of concurrent clients.
     #[arg(long, default_value_t = 32)]
     concurrency: usize,
+    /// Measurement duration in seconds.
     #[arg(long, default_value_t = 5)]
     duration: u64,
+    /// Warmup duration in seconds.
     #[arg(long, default_value_t = 1)]
     warmup: u64,
 }
@@ -48,21 +53,29 @@ impl Timing {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run micro-benchmarks.
     Micro {
+        /// Measurement iterations.
         #[arg(long, default_value_t = 5000)]
         iterations: usize,
+        /// Warmup iterations.
         #[arg(long, default_value_t = 100)]
         warmup: usize,
         #[command(flatten)]
         output: Output,
     },
+    /// Run loopback scenarios or an explicitly authorized target.
     Load {
+        /// Loopback scenario; must be the default "all" with --target-url.
         #[arg(long, default_value = "all")]
         scenario: String,
+        /// Target URL for an explicitly authorized remote service.
         #[arg(long)]
         target_url: Option<String>,
+        /// Override the HTTP Host header.
         #[arg(long)]
         host: Option<String>,
+        /// Disable TLS certificate verification (insecure).
         #[arg(long)]
         insecure: bool,
         #[command(flatten)]
@@ -72,22 +85,30 @@ enum Command {
     },
     /// Load-test an explicitly authorized remote service.
     External {
+        /// URL of the authorized remote service.
         #[arg(long)]
         url: String,
+        /// Override the HTTP Host header.
         #[arg(long)]
         host: Option<String>,
+        /// Disable TLS certificate verification (insecure).
         #[arg(long)]
         insecure: bool,
+        /// Number of concurrent clients.
         #[arg(long, default_value_t = 32)]
         concurrency: usize,
+        /// Measurement duration in seconds.
         #[arg(long, default_value_t = 10)]
         duration: u64,
+        /// Warmup duration in seconds.
         #[arg(long, default_value_t = 1)]
         warmup: u64,
         #[command(flatten)]
         output: Output,
     },
+    /// Run all micro-benchmarks and loopback load scenarios.
     All {
+        /// Micro-benchmark measurement iterations.
         #[arg(long, default_value_t = 5000)]
         iterations: usize,
         #[command(flatten)]
@@ -95,11 +116,15 @@ enum Command {
         #[command(flatten)]
         output: Output,
     },
+    /// Compare benchmark reports for regressions.
     Compare {
+        /// Baseline JSON report.
         #[arg(long)]
         baseline: PathBuf,
+        /// Current JSON report.
         #[arg(long)]
         current: PathBuf,
+        /// Maximum allowed regression percentage.
         #[arg(long, default_value_t = 15.0)]
         max_regression_pct: f64,
     },
@@ -146,6 +171,10 @@ async fn main() -> Result<()> {
         } => {
             let opts = timing.options();
             if let Some(url) = target_url {
+                ensure!(
+                    scenario == "all",
+                    "--target-url requires the default --scenario all"
+                );
                 report.load.insert(
                     "external".into(),
                     load::external(url, host, insecure, &opts).await?,
