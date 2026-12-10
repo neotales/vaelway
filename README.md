@@ -31,6 +31,12 @@ Fast, zero-`unsafe` Rust reverse proxy and edge server. `0.0.0-alpha.0` is built
 
 Default branch is **`dev`**. License: MIT.
 
+## Benchmarks & Load Testing
+
+See [benchmarks/README.md](benchmarks/README.md) for opt-in micro-benchmarks,
+async L7/L4 load tests, authorized remote targets, and baseline regression
+comparison. These performance workloads do not run in CI by default.
+
 ## Embedding Vaelway
 
 Host applications can call `vaelway_runtime::VaelwayRuntime::start` with

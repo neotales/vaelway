@@ -1,0 +1,325 @@
+{
+  "schema_version": 1,
+  "git_sha": "2d5efb66e7ae77a8d414caa9304d49f83d5df799",
+  "timestamp": "2026-12-10T20:32:32.757377191Z",
+  "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "os_arch": "linux-x86_64",
+  "cpu_count": 8,
+  "micro": {
+    "host_wildcard_match": {
+      "iterations": 5000,
+      "stats": {
+        "samples": 5000,
+        "ops_per_sec": 14248464.727925567,
+        "mean_us": 0.04790240000000024,
+        "min_us": 0.039,
+        "p50_us": 0.049999999999999996,
+        "p95_us": 0.06,
+        "p99_us": 0.07,
+        "p999_us": 0.16899999999999998,
+        "max_us": 5.840999999999999,
+        "throughput_mib_s": 0.0,
+        "errors": 0,
+        "peak_rss_kib": 7524
+      }
+    },
+    "path_normalize_strict": {
+      "iterations": 5000,
+      "stats": {
+        "samples": 5000,
+        "ops_per_sec": 5572427.62809618,
+        "mean_us": 0.1533741999999923,
+        "min_us": 0.129,
+        "p50_us": 0.14,
+        "p95_us": 0.22,
+        "p99_us": 0.251,
+        "p999_us": 0.551,
+        "max_us": 12.373,
+        "throughput_mib_s": 0.0,
+        "errors": 0,
+        "peak_rss_kib": 7524
+      }
+    },
+    "prometheus_render_100_series": {
+      "iterations": 5000,
+      "stats": {
+        "samples": 5000,
+        "ops_per_sec": 144613.67007571217,
+        "mean_us": 6.889057399999909,
+        "min_us": 6.462,
+        "p50_us": 6.6819999999999995,
+        "p95_us": 7.063,
+        "p99_us": 11.482,
+        "p999_us": 19.196,
+        "max_us": 21.38,
+        "throughput_mib_s": 0.0,
+        "errors": 0,
+        "peak_rss_kib": 14988
+      }
+    },
+    "router_lookup_1000_routes": {
+      "iterations": 5000,
+      "stats": {
+        "samples": 5000,
+        "ops_per_sec": 259244.08675904086,
+        "mean_us": 3.819294799999937,
+        "min_us": 0.159,
+        "p50_us": 5.16,
+        "p95_us": 5.5,
+        "p99_us": 8.546,
+        "p999_us": 16.209999999999997,
+        "max_us": 33.603,
+        "throughput_mib_s": 0.0,
+        "errors": 0,
+        "peak_rss_kib": 15080
+      }
+    },
+    "router_lookup_100_routes": {
+      "iterations": 5000,
+      "stats": {
+        "samples": 5000,
+        "ops_per_sec": 1495876.914460672,
+        "mean_us": 0.6425546000000031,
+        "min_us": 0.15,
+        "p50_us": 0.731,
+        "p95_us": 1.2020000000000002,
+        "p99_us": 1.432,
+        "p999_us": 6.4110000000000005,
+        "max_us": 13.596,
+        "throughput_mib_s": 0.0,
+        "errors": 0,
+        "peak_rss_kib": 9256
+      }
+    },
+    "router_lookup_10_routes": {
+      "iterations": 5000,
+      "stats": {
+        "samples": 5000,
+        "ops_per_sec": 3291604.565060539,
+        "mean_us": 0.2773378000000008,
+        "min_us": 0.149,
+        "p50_us": 0.31,
+        "p95_us": 0.33,
+        "p99_us": 0.34099999999999997,
+        "p999_us": 0.371,
+        "max_us": 9.537,
+        "throughput_mib_s": 0.0,
+        "errors": 0,
+        "peak_rss_kib": 9256
+      }
+    },
+    "snapshot_compile_100_routes": {
+      "iterations": 5000,
+      "stats": {
+        "samples": 5000,
+        "ops_per_sec": 6920.16775588331,
+        "mean_us": 144.46889739999975,
+        "min_us": 116.607,
+        "p50_us": 128.911,
+        "p95_us": 219.039,
+        "p99_us": 229.218,
+        "p999_us": 276.586,
+        "max_us": 382.23400000000004,
+        "throughput_mib_s": 0.0,
+        "errors": 0,
+        "peak_rss_kib": 9192
+      }
+    },
+    "ucl_parse_100_routes": {
+      "iterations": 5000,
+      "stats": {
+        "samples": 5000,
+        "ops_per_sec": 11376.540307903697,
+        "mean_us": 87.85856700000019,
+        "min_us": 75.612,
+        "p50_us": 81.623,
+        "p95_us": 119.72399999999999,
+        "p99_us": 148.628,
+        "p999_us": 493.051,
+        "max_us": 1081.8690000000001,
+        "throughput_mib_s": 0.0,
+        "errors": 0,
+        "peak_rss_kib": 7380
+      }
+    },
+    "ucl_parse_small": {
+      "iterations": 5000,
+      "stats": {
+        "samples": 5000,
+        "ops_per_sec": 24451.230519423454,
+        "mean_us": 40.84262720000003,
+        "min_us": 36.948,
+        "p50_us": 39.214,
+        "p95_us": 51.235,
+        "p99_us": 63.839,
+        "p999_us": 78.156,
+        "max_us": 100.318,
+        "throughput_mib_s": 0.0,
+        "errors": 0,
+        "peak_rss_kib": 7224
+      }
+    }
+  },
+  "load": {
+    "l4_postgres_tls_handshakes": {
+      "concurrency": 32,
+      "duration_secs": 3.0,
+      "stats": {
+        "samples": 2240,
+        "ops_per_sec": 736.3442345865897,
+        "mean_us": 43071.00258526783,
+        "min_us": 11342.008,
+        "p50_us": 42951.359000000004,
+        "p95_us": 45760.015,
+        "p99_us": 49546.616,
+        "p999_us": 52526.258,
+        "max_us": 91871.47499999999,
+        "throughput_mib_s": 0.0,
+        "errors": 0,
+        "peak_rss_kib": 169536
+      },
+      "proxy_overhead_us": null,
+      "throughput_retained_pct": null
+    },
+    "l4_tcp_throughput": {
+      "concurrency": 32,
+      "duration_secs": 3.0,
+      "stats": {
+        "samples": 3348,
+        "ops_per_sec": 1099.5739215097433,
+        "mean_us": 28870.78229390684,
+        "min_us": 1120.753,
+        "p50_us": 41993.1,
+        "p95_us": 44466.88,
+        "p99_us": 50306.261999999995,
+        "p999_us": 54077.735,
+        "max_us": 55180.845,
+        "throughput_mib_s": 2199.1478430194866,
+        "errors": 0,
+        "peak_rss_kib": 169536
+      },
+      "proxy_overhead_us": null,
+      "throughput_retained_pct": null
+    },
+    "l4_tls_throughput": {
+      "concurrency": 32,
+      "duration_secs": 3.0,
+      "stats": {
+        "samples": 2924,
+        "ops_per_sec": 960.250549676856,
+        "mean_us": 33071.59874726404,
+        "min_us": 1456.8,
+        "p50_us": 42936.663,
+        "p95_us": 46720.619,
+        "p99_us": 52252.176999999996,
+        "p999_us": 67289.996,
+        "max_us": 67899.65400000001,
+        "throughput_mib_s": 1920.501099353712,
+        "errors": 0,
+        "peak_rss_kib": 169536
+      },
+      "proxy_overhead_us": null,
+      "throughput_retained_pct": null
+    },
+    "l7_hot_reload_under_load": {
+      "concurrency": 32,
+      "duration_secs": 3.0,
+      "stats": {
+        "samples": 2345,
+        "ops_per_sec": 776.7586940732432,
+        "mean_us": 41106.39906950957,
+        "min_us": 109.91499999999999,
+        "p50_us": 41014.553,
+        "p95_us": 42157.938,
+        "p99_us": 43857.261,
+        "p999_us": 44795.172,
+        "max_us": 45168.039,
+        "throughput_mib_s": 0.010370847432160765,
+        "errors": 0,
+        "peak_rss_kib": 169536
+      },
+      "proxy_overhead_us": null,
+      "throughput_retained_pct": null
+    },
+    "l7_http1_direct": {
+      "concurrency": 32,
+      "duration_secs": 3.0,
+      "stats": {
+        "samples": 345666,
+        "ops_per_sec": 115095.98800157373,
+        "mean_us": 277.6397921374969,
+        "min_us": 26.239,
+        "p50_us": 207.08700000000002,
+        "p95_us": 685.29,
+        "p99_us": 933.192,
+        "p999_us": 1530.207,
+        "max_us": 11861.557999999999,
+        "throughput_mib_s": 1.5366972274990387,
+        "errors": 0,
+        "peak_rss_kib": 39584
+      },
+      "proxy_overhead_us": null,
+      "throughput_retained_pct": null
+    },
+    "l7_http1_proxy": {
+      "concurrency": 32,
+      "duration_secs": 3.0,
+      "stats": {
+        "samples": 2338,
+        "ops_per_sec": 769.3060072772854,
+        "mean_us": 41139.54311505553,
+        "min_us": 140.883,
+        "p50_us": 41018.811,
+        "p95_us": 42039.426999999996,
+        "p99_us": 42114.267,
+        "p999_us": 42237.848,
+        "max_us": 42711.191,
+        "throughput_mib_s": 0.010271343328363415,
+        "errors": 0,
+        "peak_rss_kib": 39584
+      },
+      "proxy_overhead_us": 40861.903322918035,
+      "throughput_retained_pct": 0.6684038432918848
+    },
+    "l7_https_h2_proxy": {
+      "concurrency": 32,
+      "duration_secs": 3.0,
+      "stats": {
+        "samples": 5541,
+        "ops_per_sec": 1825.101269339125,
+        "mean_us": 17532.384350658725,
+        "min_us": 259.584,
+        "p50_us": 1256.8970000000002,
+        "p95_us": 42074.773,
+        "p99_us": 42718.055,
+        "p999_us": 43149.881,
+        "max_us": 43289.350999999995,
+        "throughput_mib_s": 0.02436773087572837,
+        "errors": 0,
+        "peak_rss_kib": 39584
+      },
+      "proxy_overhead_us": null,
+      "throughput_retained_pct": null
+    },
+    "l7_stream_16mib": {
+      "concurrency": 32,
+      "duration_secs": 3.0,
+      "stats": {
+        "samples": 487,
+        "ops_per_sec": 154.9700188939479,
+        "mean_us": 201751.43235523626,
+        "min_us": 63766.446,
+        "p50_us": 187724.515,
+        "p95_us": 356309.19,
+        "p99_us": 386269.03099999996,
+        "p999_us": 411905.61,
+        "max_us": 411905.61,
+        "throughput_mib_s": 3099.4003778789574,
+        "errors": 0,
+        "peak_rss_kib": 170212
+      },
+      "proxy_overhead_us": null,
+      "throughput_retained_pct": null
+    }
+  }
+}

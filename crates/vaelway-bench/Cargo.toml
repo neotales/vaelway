@@ -1,0 +1,50 @@
+[package]
+name = "vaelway-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+autobenches = false
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[[bin]]
+name = "vaelway-bench"
+path = "src/main.rs"
+bench = false
+
+[[bench]]
+name = "vaelway_bench"
+harness = false
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+metrics.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-rustls.workspace = true
+vaelway-config.workspace = true
+vaelway-core.workspace = true
+vaelway-deploy.workspace = true
+vaelway-observability.workspace = true
+vaelway-proxy.workspace = true
+vaelway-runtime.workspace = true
+vaelway-tls.workspace = true
