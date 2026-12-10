@@ -178,7 +178,7 @@ struct ParsedTcpService {
     sni: Vec<String>,
     lb: Option<LbAlgorithm>,
     upstream: UpstreamConfig,
-    upstream_tls: bool,
+    upstream_tls: UpstreamTlsConfig,
     require_tls: Option<bool>,
 }
 
@@ -298,7 +298,7 @@ struct TcpServiceAccumulator {
     lb: LbAlgorithm,
     lb_explicit: bool,
     upstreams: BTreeMap<String, UpstreamConfig>,
-    upstream_tls: bool,
+    upstream_tls: UpstreamTlsConfig,
     require_tls: bool,
 }
 
@@ -311,7 +311,7 @@ impl TcpServiceAccumulator {
             lb: parsed.lb.unwrap_or_default(),
             lb_explicit: parsed.lb.is_some(),
             upstreams: BTreeMap::new(),
-            upstream_tls: parsed.upstream_tls,
+            upstream_tls: parsed.upstream_tls.clone(),
             require_tls: parsed.require_tls.unwrap_or(true),
         }
     }
@@ -329,9 +329,19 @@ impl TcpServiceAccumulator {
             self.lb = lb;
             self.lb_explicit = true;
         }
-        if parsed.upstream_tls {
-            self.upstream_tls = true;
+        self.upstream_tls.enabled |= parsed.upstream_tls.enabled;
+        if self.upstream_tls.server_name.is_none() {
+            self.upstream_tls
+                .server_name
+                .clone_from(&parsed.upstream_tls.server_name);
         }
+        if self.upstream_tls.ca_pem.is_none() {
+            self.upstream_tls
+                .ca_pem
+                .clone_from(&parsed.upstream_tls.ca_pem);
+        }
+        self.upstream_tls.insecure_skip_verify |= parsed.upstream_tls.insecure_skip_verify;
+        self.upstream_tls.postgres_direct |= parsed.upstream_tls.postgres_direct;
         if let Some(req) = parsed.require_tls {
             self.require_tls = req;
         }
@@ -347,10 +357,7 @@ impl TcpServiceAccumulator {
             sni: self.sni.into_iter().collect(),
             lb: self.lb,
             upstreams: self.upstreams.into_values().collect(),
-            upstream_tls: UpstreamTlsConfig {
-                enabled: self.upstream_tls,
-                ..UpstreamTlsConfig::default()
-            },
+            upstream_tls: self.upstream_tls,
             require_tls: self.require_tls,
             ..TcpServiceConfig::default()
         }
@@ -549,6 +556,10 @@ struct TcpLabelBuilder {
     listener: Option<String>,
     sni: Vec<String>,
     upstream_tls: Option<bool>,
+    upstream_tls_server_name: Option<String>,
+    upstream_tls_ca_pem: Option<std::path::PathBuf>,
+    upstream_tls_insecure_skip_verify: Option<bool>,
+    upstream_tls_postgres_direct: Option<bool>,
     require_tls: Option<bool>,
     port: Option<u16>,
     lb: Option<LbAlgorithm>,
@@ -724,7 +735,14 @@ fn build_parsed_tcp_service(
             weight: 1,
             max_conns: None,
         },
-        upstream_tls: builder.upstream_tls.unwrap_or(false),
+        upstream_tls: UpstreamTlsConfig {
+            enabled: builder.upstream_tls.unwrap_or(false),
+            server_name: builder.upstream_tls_server_name,
+            ca_pem: builder.upstream_tls_ca_pem,
+            insecure_skip_verify: builder.upstream_tls_insecure_skip_verify.unwrap_or(false),
+            postgres_direct: builder.upstream_tls_postgres_direct.unwrap_or(false),
+            ..Default::default()
+        },
         require_tls: builder.require_tls,
     }
 }
@@ -920,7 +938,17 @@ fn apply_route_label(
 fn is_tcp_field(field: &str) -> bool {
     matches!(
         field,
-        "mode" | "listener" | "sni" | "upstream_tls" | "require_tls" | "port" | "lb"
+        "mode"
+            | "listener"
+            | "sni"
+            | "upstream_tls"
+            | "upstream_tls.server_name"
+            | "upstream_tls.ca_pem"
+            | "upstream_tls.insecure_skip_verify"
+            | "upstream_tls.postgres_direct"
+            | "require_tls"
+            | "port"
+            | "lb"
     )
 }
 
@@ -951,6 +979,18 @@ fn apply_tcp_label(
         }
         "upstream_tls" => {
             builder.upstream_tls = Some(parse_bool(full_key, raw_val)?);
+        }
+        "upstream_tls.server_name" => {
+            builder.upstream_tls_server_name = Some(parse_non_empty(full_key, raw_val)?);
+        }
+        "upstream_tls.ca_pem" => {
+            builder.upstream_tls_ca_pem = Some(parse_non_empty(full_key, raw_val)?.into());
+        }
+        "upstream_tls.insecure_skip_verify" => {
+            builder.upstream_tls_insecure_skip_verify = Some(parse_bool(full_key, raw_val)?);
+        }
+        "upstream_tls.postgres_direct" => {
+            builder.upstream_tls_postgres_direct = Some(parse_bool(full_key, raw_val)?);
         }
         "require_tls" => {
             builder.require_tls = Some(parse_bool(full_key, raw_val)?);
@@ -1584,6 +1624,49 @@ mod tests {
                 .map(|u| u.address.as_str())
                 .collect::<Vec<_>>(),
             vec!["172.18.0.4:8080", "172.18.0.5:8080"]
+        );
+    }
+
+    #[test]
+    fn tcp_upstream_tls_details_default_and_named() {
+        let container = make_container(
+            "db",
+            "db",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.tcp.port", "5432"),
+                ("vaelway.tcp.upstream_tls", "true"),
+                ("vaelway.tcp.upstream_tls.server_name", "db.example.com"),
+                ("vaelway.tcp.upstream_tls.ca_pem", "/ca.pem"),
+                ("vaelway.tcp.upstream_tls.insecure_skip_verify", "true"),
+                ("vaelway.tcp.upstream_tls.postgres_direct", "true"),
+                ("vaelway.tcp.other.port", "5433"),
+                ("vaelway.tcp.other.upstream_tls", "true"),
+                (
+                    "vaelway.tcp.other.upstream_tls.server_name",
+                    "other.example.com",
+                ),
+                ("vaelway.tcp.other.upstream_tls.ca_pem", "/other.pem"),
+                (
+                    "vaelway.tcp.other.upstream_tls.insecure_skip_verify",
+                    "false",
+                ),
+                ("vaelway.tcp.other.upstream_tls.postgres_direct", "false"),
+            ],
+            vec![("bridge", "172.19.0.8")],
+            vec![],
+        );
+        let patch = parse_containers(&[container], &DockerProviderConfig::default());
+        let tls = &patch.tcp_services["db"].upstream_tls;
+        assert!(tls.enabled && tls.insecure_skip_verify && tls.postgres_direct);
+        assert_eq!(tls.server_name.as_deref(), Some("db.example.com"));
+        assert_eq!(tls.ca_pem.as_deref(), Some(std::path::Path::new("/ca.pem")));
+        let tls = &patch.tcp_services["other"].upstream_tls;
+        assert!(tls.enabled && !tls.insecure_skip_verify && !tls.postgres_direct);
+        assert_eq!(tls.server_name.as_deref(), Some("other.example.com"));
+        assert_eq!(
+            tls.ca_pem.as_deref(),
+            Some(std::path::Path::new("/other.pem"))
         );
     }
 

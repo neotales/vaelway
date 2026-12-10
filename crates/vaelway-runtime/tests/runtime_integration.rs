@@ -21,10 +21,12 @@ use vaelway_core::config::{
     AutoRollbackConfig, CertStoreConfig, HttpRouteConfig, ListenerConfig, ListenerProtocol,
     ServiceConfig, SlotConfig, StaticCertEntry, TcpServiceConfig, UpstreamConfig, VaelwayConfig,
 };
-use vaelway_core::traits::{ConfigPatch, ConfigProvider, ProviderHealth, RevisionKind};
+use vaelway_core::traits::{
+    CertificateStore, ConfigPatch, ConfigProvider, ProviderHealth, RevisionKind,
+};
 use vaelway_core::types::{ConfigDuration, SecretString};
 use vaelway_runtime::{RunningVaelway, RuntimeOptions, VaelwayRuntime};
-use vaelway_tls::DevCa;
+use vaelway_tls::{DevCa, MemoryCertificateStore};
 
 const TOKEN: &str = "runtime-test-bearer";
 
@@ -713,6 +715,89 @@ async fn invalid_provider_patch_keeps_snapshot_then_recovers_and_admin_override_
     assert_eq!(
         client.get(&proxy).send().await.unwrap().headers()["x-source"],
         "admin"
+    );
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn embedded_runtime_with_injected_cert_store() {
+    let backend = backend("embedded", StatusCode::OK).await;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = config(&dir, backend.addr);
+    cfg.admin.enabled = false;
+    cfg.docker.enabled = false;
+    let cert_dir = dir.path().join("unused-certs");
+    cfg.tls.store = CertStoreConfig::File {
+        dir: cert_dir.clone(),
+        age_encrypt: false,
+        age_recipient: None,
+        age_identity_file: None,
+    };
+    cfg.listeners.insert(
+        "https".into(),
+        ListenerConfig {
+            bind: "127.0.0.2:0".parse().unwrap(),
+            protocol: ListenerProtocol::Https,
+            tls: true,
+            ..Default::default()
+        },
+    );
+    let store = Arc::new(MemoryCertificateStore::new());
+    let cert = DevCa::generate_self_signed(&["localhost".into()], 7).unwrap();
+    let pem = cert.cert_chain_pem.clone();
+    store.put(cert).await.unwrap();
+    let running = VaelwayRuntime::start(RuntimeOptions {
+        initial_config: Some(cfg),
+        cert_store: Some(store.clone()),
+        init_global_logging: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(Arc::ptr_eq(
+        &running.cert_store(),
+        &(store as Arc<dyn CertificateStore>)
+    ));
+    assert!(!cert_dir.exists());
+    let http = running
+        .listeners()
+        .iter()
+        .find(|l| l.name == "http")
+        .unwrap()
+        .bind;
+    let https = running
+        .listeners()
+        .iter()
+        .find(|l| l.name == "https")
+        .unwrap()
+        .bind;
+    assert_eq!(
+        client()
+            .get(format!("http://{http}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "embedded"
+    );
+    let secure = Client::builder()
+        .no_proxy()
+        .resolve("localhost", https)
+        .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
+        .build()
+        .unwrap();
+    assert_eq!(
+        secure
+            .get(format!("https://localhost:{}", https.port()))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "embedded"
     );
     running.shutdown().await.unwrap();
 }
