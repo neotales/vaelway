@@ -53,6 +53,13 @@ log currently require filesystem storage.
 - **Config.** UCL (nginx-style, pure Rust, `.include`), TOML, YAML, JSON, `conf.d/`, `.env`, and `${VAR}` / `${VAR:-default}` interpolation. Hot reload. `VAELWAY_` environment overrides use `__` as the nesting separator (`VAELWAY_ADMIN__BIND`).
 - **L7.** HTTP/1.1, HTTP/2, h2c/gRPC, WebSockets, GCRA rate limiting, Ed25519 JWT forward-auth, circuit breaker, bulkhead, idempotent retries, active and passive health checks.
 - **L4.** Plain TCP, SNI passthrough, raw TLS, Redis/Valkey TLS, PostgreSQL (`SSLRequest`, `GSSENCRequest`, PG17 direct TLS with ALPN `postgresql`), MySQL (`HandshakeV10` + `SSLRequest` STARTTLS, sequence-ID sync).
+
+  PostgreSQL TLS termination with `upstream_tls.enabled = false` works with default
+  `psql`. When re-encrypting to a TLS backend using `scram-sha-256`, clients must
+  set `channel_binding=disable`: RFC 5802 prevents a TLS-terminating proxy from
+  forging `tls-server-end-point` channel binding. For end-to-end
+  `SCRAM-SHA-256-PLUS`, use `mode = "sni_passthrough"` with PG17
+  `sslnegotiation=direct`.
 - **Certificates.** RFC 8555 ACME `http-01`, `tls-alpn-01`, and `dns-01`. Built-in DNS providers: Cloudflare, Porkbun, AWS Route53, Azure DNS, Google Cloud DNS. EAB for ZeroSSL, Google Trust Services, and Sectigo. Local Dev CA (`neotales-x509`). Atomic filesystem store, private keys mode `0600`, optional `neotales-age` encryption. `VaelguardStore` is a documented seam only.
 - **Blue/green.** Named slots, canary weights, header/cookie pinning, health-gated promotion, automatic error-rate and consecutive-failure rollback, immutable revision ledger, whole-config rollback.
 - **Docker labels.** Live `vaelway.*` discovery. A missing daemon degrades the provider; it does not stop the process.

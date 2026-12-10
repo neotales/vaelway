@@ -12,10 +12,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use vaelway_core::config::TcpTlsMode;
-use vaelway_core::snapshot::{CompiledTcpService, RuntimeSnapshot};
+use vaelway_core::snapshot::CompiledTcpService;
+#[cfg(test)]
+use vaelway_core::snapshot::RuntimeSnapshot;
 use vaelway_tls::{DynamicCertResolver, build_upstream_tls_config};
-
-use crate::health::HealthRegistry;
 
 /// A safe stream adapter that replays consumed negotiation bytes before reading the socket.
 #[derive(Debug)]
@@ -187,9 +187,11 @@ pub(crate) fn io_error(error: impl std::fmt::Display) -> io::Error {
 }
 
 pub(crate) async fn connect(address: &str, timeout: Duration) -> io::Result<TcpStream> {
-    tokio::time::timeout(timeout, TcpStream::connect(address))
+    let stream = tokio::time::timeout(timeout, TcpStream::connect(address))
         .await
-        .map_err(io_error)?
+        .map_err(io_error)??;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 pub(crate) async fn upstream_tls<S: Io + 'static>(
@@ -625,98 +627,15 @@ async fn negotiate_client<S: Io + 'static>(
     .map_err(io_error)?
 }
 
-fn strip_postgres_scram_plus(payload: &[u8]) -> Option<Vec<u8>> {
-    if payload.len() < 6 || payload[..4] != 10_u32.to_be_bytes() {
-        return None;
-    }
-    let mut remaining = &payload[4..];
-    let mut result = 10_u32.to_be_bytes().to_vec();
-    let mut removed = false;
-    let mut retained = false;
-    loop {
-        let end = remaining.iter().position(|byte| *byte == 0)?;
-        let mechanism = &remaining[..end];
-        remaining = &remaining[end + 1..];
-        if mechanism.is_empty() {
-            if !remaining.is_empty() {
-                return None;
-            }
-            break;
-        }
-        if mechanism == b"SCRAM-SHA-256-PLUS" {
-            removed = true;
-        } else {
-            retained = true;
-            result.extend_from_slice(mechanism);
-            result.push(0);
-        }
-    }
-    if !removed || !retained {
-        return None;
-    }
-    result.push(0);
-    Some(result)
-}
-
-async fn postgres_upstream_tls_startup(
-    mut client: BoxIo,
-    mut backend: BoxIo,
-    deadline: tokio::time::Instant,
-) -> io::Result<(BoxIo, BoxIo)> {
-    tokio::time::timeout_at(deadline, async {
-        let len = client.read_u32().await?;
-        if !(8..=65_536).contains(&len) {
-            return Err(invalid("invalid PostgreSQL startup length"));
-        }
-        let mut packet = vec![0; (len - 4) as usize];
-        client.read_exact(&mut packet).await?;
-        backend.write_u32(len).await?;
-        backend.write_all(&packet).await?;
-        backend.flush().await?;
-        if len == 16 && packet[..4] == 0x04d2_162e_u32.to_be_bytes() {
-            return Ok((client, backend));
-        }
-        for _ in 0..8 {
-            let tag = backend.read_u8().await?;
-            let len = backend.read_u32().await?;
-            if !(4..=65_536).contains(&len) {
-                return Err(invalid("invalid PostgreSQL message length"));
-            }
-            let mut payload = vec![0; (len - 4) as usize];
-            backend.read_exact(&mut payload).await?;
-            let rewritten = (tag == b'R')
-                .then(|| strip_postgres_scram_plus(&payload))
-                .flatten();
-            client.write_u8(tag).await?;
-            if let Some(rewritten) = rewritten {
-                client
-                    .write_u32(u32::try_from(4 + rewritten.len()).map_err(io_error)?)
-                    .await?;
-                client.write_all(&rewritten).await?;
-                client.flush().await?;
-                return Ok((client, backend));
-            }
-            client.write_u32(len).await?;
-            client.write_all(&payload).await?;
-            client.flush().await?;
-            if tag != b'N' && tag != b'v' {
-                return Ok((client, backend));
-            }
-        }
-        Ok((client, backend))
-    })
-    .await
-    .map_err(io_error)?
-}
-
 pub(crate) async fn serve(
     stream: TcpStream,
     peer: SocketAddr,
     listener: &str,
-    snapshot: Arc<RuntimeSnapshot>,
+    generation: Arc<crate::engine::ActiveGeneration>,
     resolver: Arc<DynamicCertResolver>,
-    health: Arc<HealthRegistry>,
 ) -> io::Result<()> {
+    let snapshot = &generation.snapshot;
+    let health = &generation.health;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let services: Vec<_> = snapshot
         .tcp_services
@@ -741,18 +660,26 @@ pub(crate) async fn serve(
         .select_tcp(&service.name, service.lb, peer.ip())
         .ok_or_else(|| invalid("no healthy TCP upstream"))?;
     let address = &selected.upstream.target.address;
-    let acceptor = TlsAcceptor::from(
-        resolver
-            .build_server_config_with_alpn(
-                &snapshot.config.tls,
-                if service.mode == TcpTlsMode::Postgres {
-                    vec![b"postgresql".to_vec()]
-                } else {
-                    Vec::new()
-                },
-            )
-            .map_err(io_error)?,
-    );
+    let cell = if service.mode == TcpTlsMode::Postgres {
+        &generation.postgres_tls
+    } else {
+        &generation.l4_tls
+    };
+    let acceptor = cell
+        .get_or_try_init(|| async {
+            resolver
+                .build_server_config_with_alpn(
+                    &snapshot.config.tls,
+                    if service.mode == TcpTlsMode::Postgres {
+                        vec![b"postgresql".to_vec()]
+                    } else {
+                        Vec::new()
+                    },
+                )
+                .map(TlsAcceptor::from)
+                .map_err(io_error)
+        })
+        .await?;
     metrics::counter!("vaelway_tcp_connections_total", "service" => service.name.clone(), "mode" => format!("{:?}", service.mode)).increment(1);
     let result = async {
         if service.mode == TcpTlsMode::Mysql {
@@ -761,7 +688,7 @@ pub(crate) async fn serve(
                     connect(address, service.connect_timeout).await?,
                     service.idle_timeout,
                 );
-                mysql_until(stream, backend, &acceptor, service, address, deadline).await
+                mysql_until(stream, backend, acceptor, service, address, deadline).await
             })
             .await
             .map_err(io_error)??;
@@ -770,7 +697,7 @@ pub(crate) async fn serve(
             };
             return tokio::io::copy_bidirectional(&mut client, &mut backend).await;
         }
-        let client = negotiate_client(stream, prefix, service, &acceptor, deadline).await?;
+        let client = negotiate_client(stream, prefix, service, acceptor, deadline).await?;
         let Some(client) = client else {
             return Ok((0, 0));
         };
@@ -790,12 +717,7 @@ pub(crate) async fn serve(
             } else {
                 Box::new(backend)
             };
-        let (mut client, mut backend) =
-            if service.mode == TcpTlsMode::Postgres && service.upstream_tls.enabled {
-                postgres_upstream_tls_startup(client, backend, deadline).await?
-            } else {
-                (client, backend)
-            };
+        let (mut client, mut backend) = (client, backend);
         tokio::io::copy_bidirectional(&mut client, &mut backend).await
     }
     .await;
@@ -812,22 +734,6 @@ pub(crate) async fn serve(
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
-
-    #[test]
-    fn scram_plus_filter_handles_valid_and_invalid_lists() {
-        let payload = b"\0\0\0\x0aSCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0";
-        assert_eq!(
-            strip_postgres_scram_plus(payload).unwrap(),
-            b"\0\0\0\x0aSCRAM-SHA-256\0\0"
-        );
-        for payload in [
-            b"\0\0\0\x0aSCRAM-SHA-256-PLUS\0\0".as_slice(),
-            b"\0\0\0\x09SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0",
-            b"\0\0\0\x0aSCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0",
-        ] {
-            assert!(strip_postgres_scram_plus(payload).is_none());
-        }
-    }
 
     fn acceptor() -> TlsAcceptor {
         let resolver = Arc::new(DynamicCertResolver::new_ring());

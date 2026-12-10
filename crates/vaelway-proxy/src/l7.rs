@@ -431,11 +431,48 @@ type PooledClient = hyper_util::client::legacy::Client<
     ProxyBody,
 >;
 
+#[derive(Debug)]
+pub(crate) struct ClientPool {
+    clients: std::collections::HashMap<String, tokio::sync::OnceCell<PooledClient>>,
+}
+
+impl ClientPool {
+    pub(crate) fn new(snapshot: &RuntimeSnapshot) -> Self {
+        Self {
+            clients: snapshot
+                .services
+                .keys()
+                .map(|name| (name.clone(), tokio::sync::OnceCell::new()))
+                .collect(),
+        }
+    }
+
+    async fn send(
+        &self,
+        service: &CompiledService,
+        address: &str,
+        request: Request<ProxyBody>,
+    ) -> Result<Response<Incoming>, BoxError> {
+        if matches!(
+            service.protocol,
+            UpstreamProtocol::Http1 | UpstreamProtocol::Https
+        ) && let Some(cell) = self.clients.get(&service.name)
+        {
+            let client = cell
+                .get_or_try_init(|| async { build_client(service) })
+                .await?;
+            return Ok(client.request(request).await?);
+        }
+        send(service, address, request).await
+    }
+}
+
 fn build_client(service: &CompiledService) -> Result<PooledClient, BoxError> {
     let mut tls = (*vaelway_tls::build_upstream_tls_config(&service.tls_upstream)?).clone();
     tls.alpn_protocols.clear();
     let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
     http.enforce_http(false);
+    http.set_nodelay(true);
     http.set_connect_timeout(Some(service.connect_timeout));
     let mut builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls)
@@ -448,7 +485,7 @@ fn build_client(service: &CompiledService) -> Result<PooledClient, BoxError> {
     let connector = builder.enable_http1().enable_http2().wrap_connector(http);
     Ok(
         hyper_util::client::legacy::Client::builder(TokioExecutor::new())
-            .pool_max_idle_per_host(16)
+            .pool_max_idle_per_host(64)
             .pool_idle_timeout(Duration::from_secs(60))
             .build::<_, ProxyBody>(connector),
     )
@@ -1354,7 +1391,7 @@ async fn dispatch(
         let selected_final = &selected_final;
         let rewritten = &rewritten;
         let host = &host;
-        let middleware = &engine.middleware;
+        let clients = &generation.clients;
         async move {
             let selected = selected.ok_or(AttemptError::Unavailable)?;
             let address = &selected.upstream.target.address;
@@ -1366,7 +1403,7 @@ async fn dispatch(
             }
             *req.version_mut() = if matches!(service.protocol, UpstreamProtocol::H2c | UpstreamProtocol::Grpc) { Version::HTTP_2 } else { Version::HTTP_11 };
             let timeout = route.timeouts.as_ref().and_then(|t| t.request).map_or(service.request_timeout, |t| t.0);
-            let result = tokio::time::timeout(timeout, middleware.send(service, address, req, snapshot.generation)).await;
+            let result = tokio::time::timeout(timeout, clients.send(service, address, req)).await;
             match result {
                 Ok(Ok(res)) => {
                     let success = !res.status().is_server_error();

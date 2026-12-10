@@ -621,7 +621,10 @@ impl HealthRegistry {
                             } else {
                                 tokio::net::TcpStream::connect(&state.target.address)
                                     .await
-                                    .is_ok()
+                                    .is_ok_and(|stream| {
+                                        let _ = stream.set_nodelay(true);
+                                        true
+                                    })
                             }
                         })
                         .await

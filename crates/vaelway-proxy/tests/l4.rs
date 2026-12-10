@@ -394,7 +394,7 @@ async fn postgres_upstream_sslrequest_and_direct_reencryption() {
 }
 
 #[tokio::test]
-async fn postgres_upstream_tls_filters_scram_after_notice_and_forwards_cancel() {
+async fn postgres_upstream_tls_preserves_scram_after_notice_and_forwards_cancel() {
     for cancel in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -456,7 +456,7 @@ async fn postgres_upstream_tls_filters_scram_after_notice_and_forwards_cancel() 
             let len = client.read_u32().await.unwrap();
             let mut payload = vec![0; (len - 4) as usize];
             client.read_exact(&mut payload).await.unwrap();
-            assert_eq!(&payload, b"\0\0\0\x0aSCRAM-SHA-256\0\0");
+            assert_eq!(&payload, b"\0\0\0\x0aSCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0");
             ping(&mut client, b"PONG").await;
             backend.await.unwrap();
         }
