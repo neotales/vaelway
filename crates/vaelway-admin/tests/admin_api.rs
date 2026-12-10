@@ -571,6 +571,266 @@ async fn dashboard_assets_honor_enabled_flag_and_csp() {
     disabled.shutdown().await;
 }
 
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "shared live fixture exercises the conditional CRUD lifecycle"
+)]
+async fn per_resource_crud_etags_conflicts_and_full_config_validation() {
+    let harness = Harness::start(false, AdminConfig::default(), DashboardConfig::default()).await;
+    let mut initial = harness.get("/api/v1/config").await.json;
+    initial["listeners"]["wu11"] = json!({"bind": "127.0.0.1:6543", "protocol": "tcp"});
+    assert_eq!(
+        harness
+            .client
+            .put(format!("{}/api/v1/config", harness.base))
+            .json(&initial)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let fixtures = [
+        (
+            "services",
+            json!({"upstreams": [{"address": "127.0.0.1:9000"}]}),
+        ),
+        (
+            "routes",
+            json!({"service": "wu11", "hosts": ["example.com"]}),
+        ),
+        (
+            "tcp-services",
+            json!({"listener": "wu11", "upstreams": [{"address": "127.0.0.1:5432"}]}),
+        ),
+    ];
+    for (kind, body) in &fixtures {
+        let url = format!("{}/api/v1/{kind}/wu11", harness.base);
+        let res = harness.client.put(&url).json(body).send().await.unwrap();
+        assert_eq!(res.status(), 200, "{kind}");
+        let tag = res.headers()["etag"].to_str().unwrap().to_owned();
+        let value: Value = res.json().await.unwrap();
+        assert!(value["revision_id"].is_string());
+        let res = harness.client.get(&url).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["etag"], tag);
+        assert_eq!(res.json::<Value>().await.unwrap(), value["resource"]);
+        assert_eq!(
+            harness
+                .client
+                .get(&url)
+                .header("if-none-match", &tag)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            304
+        );
+        assert_eq!(
+            harness
+                .client
+                .put(&url)
+                .header("if-match", "\"stale\"")
+                .json(body)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            412
+        );
+        assert_eq!(
+            harness
+                .client
+                .delete(&url)
+                .header("if-match", "\"stale\"")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            412
+        );
+        let res = harness
+            .client
+            .put(&url)
+            .header("if-match", &tag)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+    }
+    let service = format!("{}/api/v1/services/wu11", harness.base);
+    assert_eq!(
+        harness
+            .client
+            .delete(service)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    let route = format!("{}/api/v1/routes/wu11", harness.base);
+    let res = harness
+        .client
+        .put(&route)
+        .json(&json!({"service": "missing"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+    for kind in ["routes", "services", "tcp-services"] {
+        let url = format!("{}/api/v1/{kind}/wu11", harness.base);
+        let tag = harness.client.get(&url).send().await.unwrap().headers()["etag"].clone();
+        assert_eq!(
+            harness
+                .client
+                .delete(&url)
+                .header("if-match", tag)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(harness.client.get(&url).send().await.unwrap().status(), 404);
+        assert_eq!(
+            harness.client.delete(&url).send().await.unwrap().status(),
+            404
+        );
+    }
+    let url = format!("{}/api/v1/config", harness.base);
+    let res = harness.client.get(&url).send().await.unwrap();
+    let tag = res.headers()["etag"].clone();
+    let config: Value = res.json().await.unwrap();
+    assert_eq!(
+        harness
+            .client
+            .get(&url)
+            .header("if-none-match", tag.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        304
+    );
+    assert_eq!(
+        harness
+            .client
+            .put(&url)
+            .header("if-match", "\"stale\"")
+            .json(&config)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        412
+    );
+    assert_eq!(
+        harness
+            .client
+            .put(&url)
+            .header("if-match", tag)
+            .json(&config)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn certificate_import_validates_matching_key_lists_and_deletes() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let harness = Harness::start_inner(
+        false,
+        AdminConfig::default(),
+        DashboardConfig::default(),
+        true,
+    )
+    .await;
+    let cert = vaelway_tls::DevCa::generate_self_signed(&["import.example.com".into()], 1).unwrap();
+    let other = vaelway_tls::DevCa::generate_self_signed(&["other.example.com".into()], 1).unwrap();
+    let url = format!("{}/api/v1/certs/import", harness.base);
+    let res = harness.client.post(&url).json(&json!({
+        "id": "wu11", "cert_chain_pem": cert.cert_chain_pem, "private_key_pem": other.private_key_pem.as_str()
+    })).send().await.unwrap();
+    assert_eq!(res.status(), 400);
+    let res = harness.client.post(&url).json(&json!({
+        "id": "wu11", "cert_chain_pem": cert.cert_chain_pem, "private_key_pem": cert.private_key_pem.as_str()
+    })).send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let value: Value = res.json().await.unwrap();
+    assert_eq!(value["id"], "wu11");
+    assert_eq!(value["source"], "imported");
+    assert!(value.get("private_key_pem").is_none());
+    let certs = harness.get("/api/v1/certs").await;
+    assert!(
+        certs
+            .json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == "wu11")
+    );
+    let url = format!("{}/api/v1/certs/wu11", harness.base);
+    assert_eq!(
+        harness.client.delete(&url).send().await.unwrap().status(),
+        200
+    );
+    assert_eq!(
+        harness.client.delete(&url).send().await.unwrap().status(),
+        404
+    );
+    assert_eq!(
+        harness
+            .get("/api/v1/certs")
+            .await
+            .json
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_if_match_writers_do_not_lose_updates() {
+    let harness = Harness::start(false, AdminConfig::default(), DashboardConfig::default()).await;
+    let url = format!("{}/api/v1/routes/concurrent", harness.base);
+    let res = harness
+        .client
+        .put(&url)
+        .json(&json!({"respond": {"body": "initial"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let tag = res.headers()["etag"].clone();
+    let first = harness
+        .client
+        .put(&url)
+        .header("if-match", tag.clone())
+        .json(&json!({"respond": {"body": "first"}}));
+    let second = harness
+        .client
+        .put(&url)
+        .header("if-match", tag)
+        .json(&json!({"respond": {"body": "second"}}));
+    let (first, second) = tokio::join!(first.send(), second.send());
+    let mut statuses = [
+        first.unwrap().status().as_u16(),
+        second.unwrap().status().as_u16(),
+    ];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 412]);
+    harness.shutdown().await;
+}
+
 struct Harness {
     base: String,
     client: reqwest::Client,
@@ -593,6 +853,15 @@ struct HttpResult {
 
 impl Harness {
     async fn start(seed_revision: bool, admin: AdminConfig, dashboard: DashboardConfig) -> Self {
+        Self::start_inner(seed_revision, admin, dashboard, false).await
+    }
+
+    async fn start_inner(
+        seed_revision: bool,
+        admin: AdminConfig,
+        dashboard: DashboardConfig,
+        real_certs: bool,
+    ) -> Self {
         let ready = Arc::new(AtomicBool::new(false));
         let listening = Arc::new(AtomicBool::new(true));
         let healthy = Arc::new(AtomicBool::new(false));
@@ -617,6 +886,26 @@ impl Harness {
         let book = Arc::new(Mutex::new(Vec::new()));
         let mut admin = admin;
         admin.bind.set_port(0);
+        let (cert_store, acme): (Arc<dyn CertificateStore>, Arc<dyn AcmeAdminController>) =
+            if real_certs {
+                let store = Arc::new(vaelway_tls::MemoryCertificateStore::new());
+                let resolver = Arc::new(vaelway_tls::DynamicCertResolver::new_ring());
+                let manager = vaelway_tls::AcmeManager::new(
+                    vaelway_core::config::AcmeConfig::default(),
+                    None,
+                    store.clone(),
+                    resolver,
+                    None,
+                );
+                (store, Arc::new(manager))
+            } else {
+                (
+                    Arc::new(FakeCerts {
+                        book: Arc::clone(&book),
+                    }),
+                    Arc::new(FakeAcme { book }),
+                )
+            };
         let state = AdminState::try_new(
             admin,
             dashboard,
@@ -630,10 +919,8 @@ impl Harness {
                 health_checker: Arc::new(FakeHealth {
                     healthy: Arc::clone(&healthy),
                 }),
-                cert_store: Arc::new(FakeCerts {
-                    book: Arc::clone(&book),
-                }),
-                acme: Arc::new(FakeAcme { book }),
+                cert_store,
+                acme,
                 metrics: PrometheusRecorder::new().handle(),
                 audit: Arc::new(VaelwayAuditLog::new(None, "vaelway-admin").expect("audit")),
                 ready: Arc::clone(&ready),

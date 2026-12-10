@@ -51,6 +51,8 @@ impl fmt::Debug for AdminDependencies {
 
 /// Shared state for the admin REST API and embedded dashboard.
 pub struct AdminState {
+    /// Serializes admin read/modify/apply operations and conditional writes.
+    pub(crate) config_mutation: tokio::sync::Mutex<()>,
     /// Admin listener, auth, and metrics settings.
     pub config: AdminConfig,
     /// Embedded dashboard settings.
@@ -106,6 +108,7 @@ impl AdminState {
         let auth = validate_admin_auth(&config)?;
         validate_dashboard(&dashboard, &config)?;
         Ok(Self {
+            config_mutation: tokio::sync::Mutex::new(()),
             config,
             dashboard,
             runtime: deps.runtime,

@@ -4,10 +4,39 @@ use serde_json::{Map, Value, json};
 
 /// Generates a deterministic JSON Schema (Draft 2020-12) describing [`crate::config::VaelwayConfig`],
 /// every sub-section, type, default value, and configuration examples for AI agents and operators.
+#[expect(clippy::too_many_lines, reason = "declarative schema document")]
 pub fn vaelway_config_json_schema() -> Value {
     let mut defs = Map::new();
     insert_defs(&mut defs, schema_defs_scalars_and_listeners());
     insert_defs(&mut defs, schema_defs_routes());
+    insert_defs(
+        &mut defs,
+        json!({
+            "StaticResponseConfig": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "status": {"type": "integer", "minimum": 100, "maximum": 599, "default": 200},
+                    "content_type": {"type": ["string", "null"], "default": null},
+                    "body": {"type": "string", "maxLength": 65536, "default": "", "description": "At most 65536 UTF-8 bytes."},
+                    "headers": {"type": "object", "additionalProperties": {"type": "string"}, "default": {}}
+                }
+            },
+            "StaticRedirectConfig": {
+                "type": "object", "additionalProperties": false, "required": ["to"],
+                "properties": {"to": {"type": "string", "minLength": 1}, "status": {"type": "integer", "minimum": 300, "maximum": 399, "default": 308}}
+            },
+            "ForwardAuthConfig": {
+                "type": "object", "additionalProperties": false, "required": ["url"],
+                "properties": {
+                    "url": {"type": "string", "pattern": "^https?://[^/]+", "description": "Absolute authentication subrequest URL."},
+                    "timeout": {"$ref": "#/$defs/ConfigDuration", "default": "5s"},
+                    "pass_headers": {"type": "array", "items": {"type": "string"}, "default": ["Cookie", "Authorization", "X-API-Key"]},
+                    "copy_headers": {"type": "array", "items": {"type": "string"}, "default": []},
+                    "on_error": {"type": "string", "enum": ["deny", "allow"], "default": "deny"}
+                }
+            }
+        }),
+    );
     insert_defs(&mut defs, schema_defs_services());
     insert_defs(&mut defs, schema_defs_resilience_and_security());
     insert_defs(&mut defs, schema_defs_tcp());
@@ -133,6 +162,11 @@ fn schema_defs_routes() -> Value {
         "HttpRouteConfig": {
             "type": "object",
             "additionalProperties": false,
+            "oneOf": [
+                {"required": ["service"], "properties": {"service": {"minLength": 1}, "respond": {"type": "null"}, "redirect": {"type": "null"}}},
+                {"required": ["respond"], "properties": {"service": {"const": ""}, "respond": {"type": "object"}, "redirect": {"type": "null"}}},
+                {"required": ["redirect"], "properties": {"service": {"const": ""}, "respond": {"type": "null"}, "redirect": {"type": "object"}}}
+            ],
             "properties": {
                 "priority": { "type": "integer", "default": 0, "description": "Higher priority wins when routes tie." },
                 "hosts": { "type": "array", "items": { "type": "string" }, "default": [] },
@@ -144,13 +178,16 @@ fn schema_defs_routes() -> Value {
                     "additionalProperties": { "$ref": "#/$defs/HeaderMatch" }
                 },
                 "service": { "type": "string", "description": "Target key in top-level services map." },
+                "respond": {"oneOf": [{"$ref": "#/$defs/StaticResponseConfig"}, {"type": "null"}], "default": null},
+                "redirect": {"oneOf": [{"$ref": "#/$defs/StaticRedirectConfig"}, {"type": "null"}], "default": null},
+                "forward_auth": {"oneOf": [{"$ref": "#/$defs/ForwardAuthConfig"}, {"type": "null"}], "default": null},
                 "rewrite": { "oneOf": [{ "$ref": "#/$defs/PathRewriteConfig" }, { "type": "null" }], "default": null },
                 "timeouts": { "oneOf": [{ "$ref": "#/$defs/RouteTimeoutsConfig" }, { "type": "null" }], "default": null },
                 "retry": { "oneOf": [{ "$ref": "#/$defs/RetryConfig" }, { "type": "null" }], "default": null },
                 "rate_limit": { "oneOf": [{ "$ref": "#/$defs/RateLimitConfig" }, { "type": "null" }], "default": null },
                 "jwt_auth": { "oneOf": [{ "$ref": "#/$defs/JwtAuthConfig" }, { "type": "null" }], "default": null },
                 "ip_filter": { "oneOf": [{ "$ref": "#/$defs/IpFilterConfig" }, { "type": "null" }], "default": null },
-                "max_body_bytes": { "oneOf": [{ "$ref": "#/$defs/ConfigByteSize" }, { "type": "null" }], "default": null },
+                "max_body_bytes": { "oneOf": [{ "$ref": "#/$defs/ConfigByteSize" }, { "type": "null" }], "default": null, "description": "Zero means unlimited streaming; null inherits security.default_max_body_bytes (10mb)." },
                 "security_headers": { "oneOf": [{ "$ref": "#/$defs/SecurityHeadersConfig" }, { "type": "null" }], "default": null },
                 "request_headers": { "$ref": "#/$defs/HeaderMutationConfig" },
                 "response_headers": { "$ref": "#/$defs/HeaderMutationConfig" },
@@ -206,6 +243,8 @@ fn schema_defs_services() -> Value {
             "type": "object",
             "additionalProperties": false,
             "properties": {
+                "preserve_host": {"type": "boolean", "default": true},
+                "upstream_host": {"type": ["string", "null"], "default": null},
                 "protocol": { "type": "string", "enum": ["http1", "h2c", "grpc", "https"], "default": "http1" },
                 "lb": { "type": "string", "enum": ["round_robin", "weighted", "least_conn", "ip_hash"], "default": "round_robin" },
                 "slots": { "type": "object", "additionalProperties": { "$ref": "#/$defs/SlotConfig" }, "default": {} },
@@ -263,6 +302,9 @@ fn schema_defs_services() -> Value {
             "type": "object",
             "additionalProperties": false,
             "properties": {
+                "host": {"type": ["string", "null"], "default": null},
+                "method": {"type": "string", "default": "GET"},
+                "headers": {"type": "object", "additionalProperties": {"type": "string"}, "default": {}},
                 "path": { "type": "string", "default": "/healthz" },
                 "interval": { "$ref": "#/$defs/ConfigDuration", "default": "10s" },
                 "timeout": { "$ref": "#/$defs/ConfigDuration", "default": "2s" },
@@ -610,6 +652,7 @@ fn schema_defs_admin_and_observability() -> Value {
             "type": "object",
             "additionalProperties": false,
             "properties": {
+                "api_version": {"type": ["string", "null"], "default": null, "description": "Explicit Docker API version or auto negotiation."},
                 "enabled": { "type": "boolean", "default": false },
                 "endpoint": { "type": "string", "default": "unix:///var/run/docker.sock" },
                 "label_prefix": { "type": "string", "default": "vaelway" },

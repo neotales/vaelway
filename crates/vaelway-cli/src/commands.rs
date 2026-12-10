@@ -20,7 +20,9 @@ use crate::output;
 
 pub(crate) async fn run(args: &Cli) -> Result<u8> {
     match &args.command {
-        Command::Serve { source, log_level } => serve(args, source, log_level.as_deref()).await,
+        Command::Serve { source, log_level } => {
+            Box::pin(serve(args, source, log_level.as_deref())).await
+        }
         Command::Init {
             format,
             output,

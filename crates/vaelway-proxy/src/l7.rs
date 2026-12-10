@@ -283,7 +283,6 @@ fn hop_headers(headers: &mut HeaderMap, upgrade: bool, protected: &[HeaderName])
         "proxy-authorization",
         "proxy-connection",
         "transfer-encoding",
-        "content-length",
     ] {
         headers.remove(name);
     }
@@ -332,7 +331,7 @@ fn rewrite(route: &CompiledRoute, path: &str) -> Result<String, ()> {
 
 #[derive(Debug)]
 struct LimitedIncoming {
-    body: Limited<Incoming>,
+    body: ProxyBody,
     exceeded: Arc<AtomicBool>,
 }
 impl Body for LimitedIncoming {
@@ -418,27 +417,48 @@ pub(crate) async fn send(
     address: &str,
     request: Request<ProxyBody>,
 ) -> Result<Response<Incoming>, BoxError> {
-    if service.protocol == UpstreamProtocol::Https {
-        let mut tls = (*vaelway_tls::build_upstream_tls_config(&service.tls_upstream)?).clone();
-        tls.alpn_protocols.clear();
-        let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
-        http.enforce_http(false);
-        http.set_connect_timeout(Some(service.connect_timeout));
-        let mut builder = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(tls)
-            .https_only();
-        if let Some(name) = &service.tls_upstream.server_name {
-            builder =
-                builder.with_server_name_resolver(hyper_rustls::FixedServerNameResolver::new(
-                    rustls_pki_types::ServerName::try_from(name.clone())?,
-                ));
-        }
-        let connector = builder.enable_http1().enable_http2().wrap_connector(http);
-        let client = hyper_util::client::legacy::Client::builder(TokioExecutor::new())
-            .pool_max_idle_per_host(0)
-            .build::<_, ProxyBody>(connector);
-        return Ok(client.request(request).await?);
+    if matches!(
+        service.protocol,
+        UpstreamProtocol::Http1 | UpstreamProtocol::Https
+    ) {
+        return Ok(build_client(service)?.request(request).await?);
     }
+    send_unpooled(service, address, request).await
+}
+
+type PooledClient = hyper_util::client::legacy::Client<
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    ProxyBody,
+>;
+
+fn build_client(service: &CompiledService) -> Result<PooledClient, BoxError> {
+    let mut tls = (*vaelway_tls::build_upstream_tls_config(&service.tls_upstream)?).clone();
+    tls.alpn_protocols.clear();
+    let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(service.connect_timeout));
+    let mut builder = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http();
+    if let Some(name) = &service.tls_upstream.server_name {
+        builder = builder.with_server_name_resolver(hyper_rustls::FixedServerNameResolver::new(
+            rustls_pki_types::ServerName::try_from(name.clone())?,
+        ));
+    }
+    let connector = builder.enable_http1().enable_http2().wrap_connector(http);
+    Ok(
+        hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build::<_, ProxyBody>(connector),
+    )
+}
+
+async fn send_unpooled(
+    service: &CompiledService,
+    address: &str,
+    mut request: Request<ProxyBody>,
+) -> Result<Response<Incoming>, BoxError> {
     let stream = connect(address, service.connect_timeout).await?;
     let tls = service.protocol == UpstreamProtocol::Https || service.tls_upstream.enabled;
     let io: crate::l4::BoxIo = if tls {
@@ -469,6 +489,11 @@ pub(crate) async fn send(
         });
         Ok(sender.send_request(request).await?)
     } else {
+        *request.uri_mut() = request
+            .uri()
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str)
+            .parse()?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await?;
         tokio::spawn(async move {
             if let Err(error) = connection.with_upgrades().await {
@@ -486,10 +511,25 @@ pub(crate) async fn probe(
 ) -> bool {
     let scheme = upstream_scheme(service);
     let uri = format!("{scheme}://{address}{}", config.path);
-    let Ok(mut request) = Request::builder().uri(uri).body(full("")) else {
+    let Ok(mut request) = Request::builder()
+        .method(config.method.as_str())
+        .uri(uri)
+        .body(full(""))
+    else {
         return false;
     };
-    insert(request.headers_mut(), "host", address);
+    for (name, value) in &config.headers {
+        insert(request.headers_mut(), name, value);
+    }
+    insert(
+        request.headers_mut(),
+        "host",
+        config
+            .host
+            .as_deref()
+            .or(service.upstream_host.as_deref())
+            .unwrap_or(address),
+    );
     send(service, address, request).await.is_ok_and(|r| {
         if config.expected_statuses.is_empty() {
             (200..400).contains(&r.status().as_u16())
@@ -544,12 +584,14 @@ fn valid_websocket(headers: &HeaderMap) -> bool {
 
 #[derive(Debug)]
 pub(crate) struct Middleware {
+    clients: Mutex<BTreeMap<(u64, String), PooledClient>>,
     limiter: GcraRateLimiter<BoundedRateLimitStore>,
     jwks: tokio::sync::Mutex<BTreeMap<String, (Instant, TokenVerifier)>>,
 }
 impl Default for Middleware {
     fn default() -> Self {
         Self {
+            clients: Mutex::new(BTreeMap::new()),
             limiter: GcraRateLimiter::new(BoundedRateLimitStore::default()),
             jwks: tokio::sync::Mutex::new(BTreeMap::new()),
         }
@@ -557,6 +599,33 @@ impl Default for Middleware {
 }
 
 impl Middleware {
+    async fn send(
+        &self,
+        service: &CompiledService,
+        address: &str,
+        request: Request<ProxyBody>,
+        generation: u64,
+    ) -> Result<Response<Incoming>, BoxError> {
+        if !matches!(
+            service.protocol,
+            UpstreamProtocol::Http1 | UpstreamProtocol::Https
+        ) {
+            return send(service, address, request).await;
+        }
+        // Never retain old TLS trust/client material across snapshot reloads.
+        let key = (generation, service.name.clone());
+        let client = {
+            let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+            if clients.len() >= 128 && !clients.contains_key(&key) {
+                clients.clear();
+            }
+            if !clients.contains_key(&key) {
+                clients.insert(key.clone(), build_client(service)?);
+            }
+            clients[&key].clone()
+        };
+        Ok(client.request(request).await?)
+    }
     async fn verifier(&self, config: &JwtAuthConfig) -> Result<TokenVerifier, ()> {
         let mut verifier = if let Some(json) = &config.jwks_json {
             TokenVerifier::from_jwks_json(json).map_err(|_| ())?
@@ -580,6 +649,8 @@ impl Middleware {
                     format!("{}:{}", authority.host(), if tls { 443 } else { 80 })
                 };
                 let config_service = CompiledService {
+                    preserve_host: true,
+                    upstream_host: None,
                     name: "jwks".into(),
                     protocol: if tls {
                         UpstreamProtocol::Https
@@ -941,7 +1012,7 @@ pub(crate) async fn handle(
             status: response.status().as_u16(),
             bytes_sent: 0,
             latency_ms: 0.0,
-            service: route.map(|r| r.service),
+            service: route.and_then(|r| (!r.service.is_empty()).then_some(r.service)),
             slot: None,
             upstream: None,
             trace_id: trace.map(|t| t.trace_id),
@@ -1056,6 +1127,9 @@ async fn dispatch(
         "x-forwarded-for",
         "x-forwarded-proto",
         "x-forwarded-host",
+        "x-forwarded-port",
+        "x-forwarded-prefix",
+        "x-api-key",
         "sec-websocket-key",
         "sec-websocket-version",
     ]
@@ -1077,6 +1151,7 @@ async fn dispatch(
         );
     }
     hop_headers(request.headers_mut(), upgrade, &protected);
+    request.headers_mut().remove("expect");
     let ip = forwarded_headers(
         request.headers_mut(),
         peer.ip(),
@@ -1084,11 +1159,53 @@ async fn dispatch(
         tls,
         &host,
     );
+    insert(
+        request.headers_mut(),
+        "x-forwarded-port",
+        &authority
+            .port_u16()
+            .unwrap_or(listener.bind.port())
+            .to_string(),
+    );
+    request.headers_mut().remove("x-forwarded-prefix");
+    if let Some(prefix) = route.rewrite.as_ref().and_then(|r| r.strip_prefix.as_ref())
+        && (path == *prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/')))
+    {
+        insert(request.headers_mut(), "x-forwarded-prefix", prefix);
+    }
     if let Err(res) = engine
         .middleware
         .security(route, request.headers_mut(), ip)
         .await
     {
+        return Ok(res);
+    }
+    if let Some(auth) = &route.forward_auth
+        && let Err(res) =
+            forward_auth(&engine.middleware, auth, &mut request, snapshot.generation).await
+    {
+        return Ok(res);
+    }
+    if let Some(config) = &route.respond {
+        let mut res = Response::new(full(config.body.clone()));
+        *res.status_mut() = StatusCode::from_u16(config.status).expect("validated status");
+        for (name, value) in &config.headers {
+            insert(res.headers_mut(), name, value);
+        }
+        if let Some(value) = &config.content_type {
+            insert(res.headers_mut(), "content-type", value);
+        }
+        return Ok(res);
+    }
+    if let Some(config) = &route.redirect {
+        let mut res = response(
+            StatusCode::from_u16(config.status).expect("validated status"),
+            "",
+        );
+        insert(res.headers_mut(), "location", &config.to);
         return Ok(res);
     }
     let Some(service) = snapshot.services.get(&route.service) else {
@@ -1097,7 +1214,7 @@ async fn dispatch(
             "service unavailable",
         ));
     };
-    if content_length.is_some_and(|n| n > route.max_body_bytes) {
+    if route.max_body_bytes != 0 && content_length.is_some_and(|n| n > route.max_body_bytes) {
         return Ok(response(StatusCode::PAYLOAD_TOO_LARGE, "body too large"));
     }
     let Ok(permit) = generation
@@ -1142,7 +1259,7 @@ async fn dispatch(
             timestamp: OffsetDateTime::now_utc(),
             client_ip: ip.to_string(),
             method: request.method().to_string(),
-            host,
+            host: host.clone(),
             path: path.clone(),
             status: 502,
             bytes_sent: 0,
@@ -1175,15 +1292,29 @@ async fn dispatch(
     let exceeded = Arc::new(AtomicBool::new(false));
     let (parts, body) = request.into_parts();
     let body = LimitedIncoming {
-        body: Limited::new(
-            body,
-            usize::try_from(route.max_body_bytes).unwrap_or(usize::MAX),
-        ),
+        body: if route.max_body_bytes == 0 {
+            body.map_err(BoxError::from).boxed_unsync()
+        } else {
+            Limited::new(
+                body,
+                usize::try_from(route.max_body_bytes).unwrap_or(usize::MAX),
+            )
+            .boxed_unsync()
+        },
         exceeded: exceeded.clone(),
     };
     // Only retryable requests are buffered. All other requests and all responses stream frames.
     let cap = retry.map(|r| {
-        usize::try_from(r.max_buffered_body_bytes.0.min(route.max_body_bytes)).unwrap_or(usize::MAX)
+        usize::try_from(
+            r.max_buffered_body_bytes
+                .0
+                .min(if route.max_body_bytes == 0 {
+                    u64::MAX
+                } else {
+                    route.max_body_bytes
+                }),
+        )
+        .unwrap_or(usize::MAX)
     });
     let Ok((buffered, streaming)) = prepare_body(body, cap).await else {
         completion.entry.status = 413;
@@ -1222,14 +1353,20 @@ async fn dispatch(
         *req.method_mut() = parts.method.clone(); *req.headers_mut() = parts.headers.clone();
         let selected_final = &selected_final;
         let rewritten = &rewritten;
+        let host = &host;
+        let middleware = &engine.middleware;
         async move {
-            let selected = selected.ok_or_else(|| AttemptError::Transport("no healthy upstream".into()))?;
+            let selected = selected.ok_or(AttemptError::Unavailable)?;
             let address = &selected.upstream.target.address;
             let scheme = upstream_scheme(service);
             *req.uri_mut() = format!("{scheme}://{address}{rewritten}").parse().map_err(|e| AttemptError::Transport(io_error(e).to_string()))?;
+            let upstream_host = service.upstream_host.as_deref().unwrap_or(if service.preserve_host { host } else { address });
+            if matches!(service.protocol, UpstreamProtocol::Http1 | UpstreamProtocol::Https) {
+                insert(req.headers_mut(), "host", upstream_host);
+            }
             *req.version_mut() = if matches!(service.protocol, UpstreamProtocol::H2c | UpstreamProtocol::Grpc) { Version::HTTP_2 } else { Version::HTTP_11 };
             let timeout = route.timeouts.as_ref().and_then(|t| t.request).map_or(service.request_timeout, |t| t.0);
-            let result = tokio::time::timeout(timeout, send(service, address, req)).await;
+            let result = tokio::time::timeout(timeout, middleware.send(service, address, req, snapshot.generation)).await;
             match result {
                 Ok(Ok(res)) => {
                     let success = !res.status().is_server_error();
@@ -1241,10 +1378,15 @@ async fn dispatch(
                     if retryable { Err(AttemptError::Status(res, delay)) } else { Ok(res) }
                 }
                 other => {
+                    let timed_out = match &other {
+                        Err(_) => true,
+                        Ok(Err(error)) => is_timeout(error.as_ref()),
+                        Ok(Ok(_)) => false,
+                    };
                     selected.upstream.record_outcome(false);
                     metrics::counter!("vaelway_upstream_errors_total", "service" => service.name.clone(), "upstream" => address.clone(), "kind" => "transport").increment(1);
                     *selected_final.lock().unwrap_or_else(PoisonError::into_inner) = Some(selected);
-                    Err(AttemptError::Transport(format!("{other:?}")))
+                    if timed_out { Err(AttemptError::Timeout) } else { Err(AttemptError::Transport(format!("{other:?}"))) }
                 }
             }
         }
@@ -1268,6 +1410,20 @@ async fn dispatch(
     }
     let mut res = match result {
         Ok(res) | Err(AttemptError::Status(res, _)) => res,
+        Err(AttemptError::Timeout) => {
+            completion.entry.status = 504;
+            return Ok(recorded(response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream timeout",
+            )));
+        }
+        Err(AttemptError::Unavailable) => {
+            completion.entry.status = 503;
+            return Ok(recorded(response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no healthy upstream",
+            )));
+        }
         Err(AttemptError::Transport(error)) => {
             tracing::debug!(%error, "upstream request failed");
             let status = if exceeded.load(Ordering::Relaxed) {
@@ -1291,11 +1447,16 @@ async fn dispatch(
         && let Some(downstream) = downstream_upgrade
     {
         let upstream = hyper::upgrade::on(&mut res);
+        let idle = route
+            .timeouts
+            .as_ref()
+            .and_then(|t| t.idle)
+            .map_or(listener.idle_timeout, |t| t.0);
         engine.spawn_tunnel(listener.drain_timeout, async move {
             if let (Ok(client), Ok(server)) = tokio::join!(downstream, upstream) {
                 let _ = tokio::io::copy_bidirectional(
-                    &mut crate::l4::IdleStream::new(TokioIo::new(client), listener.idle_timeout),
-                    &mut crate::l4::IdleStream::new(TokioIo::new(server), listener.idle_timeout),
+                    &mut crate::l4::IdleStream::new(TokioIo::new(client), idle),
+                    &mut crate::l4::IdleStream::new(TokioIo::new(server), idle),
                 )
                 .await;
             }
@@ -1317,6 +1478,142 @@ async fn dispatch(
     Ok(recorded(res))
 }
 
+fn is_timeout(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+            || error
+                .downcast_ref::<hyper::Error>()
+                .is_some_and(hyper::Error::is_timeout)
+            || error.is::<tokio::time::error::Elapsed>()
+        {
+            return true;
+        }
+        let Some(source) = error.source() else {
+            return false;
+        };
+        error = source;
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered authentication trust boundary"
+)]
+async fn forward_auth(
+    middleware: &Middleware,
+    config: &vaelway_core::config::ForwardAuthConfig,
+    request: &mut Request<Incoming>,
+    generation: u64,
+) -> Result<(), Response<ProxyBody>> {
+    for name in &config.copy_headers {
+        request.headers_mut().remove(name);
+    }
+    let result = tokio::time::timeout(config.timeout.0, async {
+        let uri: Uri = config.url.parse()?;
+        let authority = uri.authority().ok_or("missing auth authority")?;
+        let mut cfg = vaelway_core::VaelwayConfig::default();
+        cfg.services.insert(
+            format!("forward-auth:{}", config.url),
+            vaelway_core::config::ServiceConfig {
+                protocol: if uri.scheme_str() == Some("https") {
+                    UpstreamProtocol::Https
+                } else {
+                    UpstreamProtocol::Http1
+                },
+                upstreams: vec![vaelway_core::config::UpstreamConfig {
+                    address: authority.to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let snapshot = RuntimeSnapshot::compile("auth", 0, cfg, &BTreeMap::new())?;
+        let mut auth = Request::new(full(""));
+        *auth.uri_mut() = uri.clone();
+        for name in &config.pass_headers {
+            for value in request.headers().get_all(name) {
+                auth.headers_mut()
+                    .append(HeaderName::try_from(name.as_str())?, value.clone());
+            }
+        }
+        for name in [
+            "x-forwarded-for",
+            "x-forwarded-proto",
+            "x-forwarded-host",
+            "x-forwarded-port",
+        ] {
+            if let Some(value) = request.headers().get(name) {
+                auth.headers_mut()
+                    .insert(HeaderName::from_static(name), value.clone());
+            }
+        }
+        insert(
+            auth.headers_mut(),
+            "x-forwarded-method",
+            request.method().as_str(),
+        );
+        let original = request
+            .uri()
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+        insert(auth.headers_mut(), "x-forwarded-uri", original);
+        insert(auth.headers_mut(), "x-original-uri", original);
+        insert(auth.headers_mut(), "host", authority.as_str());
+        middleware
+            .send(
+                &snapshot.services[&format!("forward-auth:{}", config.url)],
+                authority.as_str(),
+                auth,
+                generation,
+            )
+            .await
+    })
+    .await;
+    match result {
+        Ok(Ok(res)) if res.status().is_success() => {
+            for name in &config.copy_headers {
+                for value in res.headers().get_all(name) {
+                    if let Ok(name) = HeaderName::try_from(name.as_str()) {
+                        request.headers_mut().append(name, value.clone());
+                    }
+                }
+            }
+            Ok(())
+        }
+        Ok(Ok(res)) => {
+            let status = res.status();
+            let mut headers = HeaderMap::new();
+            for name in [
+                "location",
+                "www-authenticate",
+                "set-cookie",
+                "content-type",
+                "cache-control",
+            ] {
+                for value in res.headers().get_all(name) {
+                    headers.append(HeaderName::from_static(name), value.clone());
+                }
+            }
+            let mut denied = Response::new(res.into_body().map_err(BoxError::from).boxed_unsync());
+            *denied.status_mut() = status;
+            *denied.headers_mut() = headers;
+            Err(denied)
+        }
+        _ if config.on_error == vaelway_core::config::ForwardAuthOnError::Allow => {
+            tracing::warn!(
+                "forward-auth unavailable; explicitly allowing request without identity"
+            );
+            Ok(())
+        }
+        _ => Err(response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authentication unavailable",
+        )),
+    }
+}
+
 fn strict_request_path(path: &str) -> Result<String, ()> {
     let normalized = normalize_http_path_strict(path).map_err(|_| ())?;
     for segment in path.split('/') {
@@ -1335,6 +1632,8 @@ fn strict_request_path(path: &str) -> Result<String, ()> {
 
 #[derive(Debug)]
 enum AttemptError {
+    Timeout,
+    Unavailable,
     Status(Response<Incoming>, Option<Duration>),
     Transport(String),
 }

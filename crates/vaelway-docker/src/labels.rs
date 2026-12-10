@@ -158,6 +158,8 @@ struct ParsedContainer {
 }
 
 struct ParsedL7Service {
+    preserve_host: Option<bool>,
+    upstream_host: Option<String>,
     service_name: String,
     slot_name: String,
     slot_weight: Option<u8>,
@@ -181,6 +183,8 @@ struct ParsedTcpService {
 }
 
 struct ServiceAccumulator {
+    preserve_host: Option<bool>,
+    upstream_host: Option<String>,
     protocol: UpstreamProtocol,
     protocol_explicit: bool,
     lb: LbAlgorithm,
@@ -192,6 +196,8 @@ struct ServiceAccumulator {
 impl ServiceAccumulator {
     fn new(protocol: Option<UpstreamProtocol>, lb: Option<LbAlgorithm>) -> Self {
         Self {
+            preserve_host: None,
+            upstream_host: None,
             protocol: protocol.unwrap_or_default(),
             protocol_explicit: protocol.is_some(),
             lb: lb.unwrap_or_default(),
@@ -202,6 +208,12 @@ impl ServiceAccumulator {
     }
 
     fn merge_service_attrs(&mut self, parsed: &ParsedL7Service) {
+        if self.preserve_host.is_none() {
+            self.preserve_host = parsed.preserve_host;
+        }
+        if self.upstream_host.is_none() {
+            self.upstream_host.clone_from(&parsed.upstream_host);
+        }
         if let Some(proto) = parsed.protocol
             && !self.protocol_explicit
         {
@@ -261,6 +273,8 @@ impl ServiceAccumulator {
         };
 
         ServiceConfig {
+            preserve_host: self.preserve_host.unwrap_or(true),
+            upstream_host: self.upstream_host,
             protocol: self.protocol,
             lb: self.lb,
             slots,
@@ -385,6 +399,9 @@ impl RateLimitDraft {
 
 #[derive(Default)]
 struct CollectedContainerLabels {
+    preserve_host: Option<bool>,
+    upstream_host: Option<String>,
+    hc_host: Option<String>,
     service_name: Option<String>,
     slot_name: Option<String>,
     slot_weight: Option<u8>,
@@ -500,6 +517,18 @@ impl CollectedContainerLabels {
                 }
                 self.hc_path = Some(path);
             }
+            "healthcheck.host" => {
+                self.has_l7_markers = true;
+                self.hc_host = Some(parse_non_empty(&full_key, raw_val)?);
+            }
+            "preserve_host" => {
+                self.has_l7_markers = true;
+                self.preserve_host = Some(parse_bool(&full_key, raw_val)?);
+            }
+            "upstream_host" => {
+                self.has_l7_markers = true;
+                self.upstream_host = Some(parse_non_empty(&full_key, raw_val)?);
+            }
             "healthcheck.interval" => {
                 self.has_l7_markers = true;
                 self.hc_interval = Some(parse_duration(&full_key, raw_val)?);
@@ -589,7 +618,7 @@ fn parse_single_container(
     let l7 = if emit_l7 {
         let address =
             resolve_container_address(container, preferred_network, collected.container_port)?;
-        Some(build_parsed_l7_service(
+        let mut parsed = build_parsed_l7_service(
             resolved_service,
             address,
             collected.slot_name,
@@ -600,7 +629,16 @@ fn parse_single_container(
             collected.hc_interval,
             collected.default_route,
             collected.multi_routes,
-        ))
+        );
+        parsed.preserve_host = collected.preserve_host;
+        parsed.upstream_host = collected.upstream_host;
+        if let Some(host) = collected.hc_host {
+            parsed
+                .health_check
+                .get_or_insert_with(HealthCheckConfig::default)
+                .host = Some(host);
+        }
+        Some(parsed)
     } else {
         None
     };
@@ -651,6 +689,8 @@ fn build_parsed_l7_service(
     }
 
     ParsedL7Service {
+        preserve_host: None,
+        upstream_host: None,
         service_name,
         slot_name: slot_name.unwrap_or_else(|| "default".to_owned()),
         slot_weight,

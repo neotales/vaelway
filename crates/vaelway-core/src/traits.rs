@@ -320,9 +320,36 @@ pub trait AcmeChallengeHandler: Send + Sync {
     fn get_http01_key_authorization(&self, token: &str) -> Option<String>;
 }
 
+/// PEM certificate import; private key is redacted in all public representations.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CertImportRequest {
+    /// Optional stable certificate identifier.
+    pub id: Option<String>,
+    /// Leaf certificate and intermediates.
+    pub cert_chain_pem: String,
+    /// Matching PEM private key.
+    pub private_key_pem: crate::types::SecretString,
+}
+
 /// Decouples `vaelway-admin` certificate management endpoints from `vaelway-tls`.
 #[async_trait::async_trait]
 pub trait AcmeAdminController: Send + Sync {
+    /// Validates, persists, and installs a manually supplied certificate.
+    async fn import_certificate(
+        &self,
+        _request: CertImportRequest,
+    ) -> Result<CertMetadata, VaelwayError> {
+        Err(VaelwayError::Config(
+            "certificate import is unavailable".into(),
+        ))
+    }
+
+    /// Deletes a stored certificate and synchronizes the live resolver.
+    async fn delete_certificate(&self, _id: &str) -> Result<bool, VaelwayError> {
+        Err(VaelwayError::Config(
+            "certificate deletion is unavailable".into(),
+        ))
+    }
     /// Issues (or re-issues) ACME certificates for `domains`.
     async fn issue_domains(&self, domains: Vec<String>) -> Result<Vec<CertMetadata>, VaelwayError>;
 
