@@ -1,6 +1,6 @@
 //! Embedded single-binary dashboard assets and security headers.
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
@@ -100,6 +100,43 @@ pub(crate) fn mount_paths(dashboard: &DashboardConfig) -> Option<DashboardPaths>
 mod hardening_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn embedded_fonts_keep_the_existing_security_boundary() {
+        for font in [
+            "plex-400", "plex-500", "plex-600", "plex-700", "mono-400", "mono-500", "mono-600",
+        ] {
+            let response = styles(Query(FontQuery {
+                font: Some(font.into()),
+            }))
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "font/woff2");
+            assert_eq!(response.headers()[header::CONTENT_SECURITY_POLICY], CSP);
+            let bytes = axum::body::to_bytes(response.into_body(), 100_000)
+                .await
+                .unwrap();
+            assert!(bytes.starts_with(b"wOF2"), "{font}");
+        }
+        let response = styles(Query(FontQuery {
+            font: Some("../missing".into()),
+        }))
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn dashboard_sources_do_not_require_unsafe_csp_exceptions() {
+        assert!(!INDEX_HTML.contains("style="));
+        assert!(!INDEX_HTML.contains("<script>"));
+        assert!(!APP_JS.contains("innerHTML"));
+        assert!(!APP_JS.contains("outerHTML"));
+        assert!(!APP_JS.contains("insertAdjacentHTML"));
+        assert!(!CSP.contains("unsafe-inline"));
+        assert!(!CSP.contains("unsafe-eval"));
+        assert!(INDEX_HTML.contains("{{BASE}}/app.js"));
+        assert!(INDEX_HTML.contains("{{BASE}}/styles.css"));
+    }
+
     #[test]
     fn disabled_dashboard_cannot_collide_with_api_or_use_noncanonical_paths() {
         for enabled in [false, true] {
@@ -145,8 +182,38 @@ pub(crate) async fn index(State(state): State<Arc<AdminState>>) -> Response {
 }
 
 #[allow(clippy::unused_async)]
-pub(crate) async fn styles() -> Response {
-    asset_response("text/css; charset=utf-8", STYLES_CSS.as_bytes().to_vec())
+pub(crate) async fn styles(Query(query): Query<FontQuery>) -> Response {
+    // Keep fonts on the existing public asset boundary, including custom base paths.
+    // Same-origin font URLs need neither data: font permissions nor a relaxed CSP.
+    let font: &[u8] = match query.font.as_deref() {
+        None => return asset_response("text/css; charset=utf-8", STYLES_CSS.as_bytes().to_vec()),
+        Some("license-plex") => {
+            return asset_response(
+                "text/plain; charset=utf-8",
+                include_bytes!("../assets/fonts/OFL-Plex.txt").to_vec(),
+            );
+        }
+        Some("license-mono") => {
+            return asset_response(
+                "text/plain; charset=utf-8",
+                include_bytes!("../assets/fonts/OFL-Mono.txt").to_vec(),
+            );
+        }
+        Some("plex-400") => include_bytes!("../assets/fonts/plex-400.woff2"),
+        Some("plex-500") => include_bytes!("../assets/fonts/plex-500.woff2"),
+        Some("plex-600") => include_bytes!("../assets/fonts/plex-600.woff2"),
+        Some("plex-700") => include_bytes!("../assets/fonts/plex-700.woff2"),
+        Some("mono-400") => include_bytes!("../assets/fonts/mono-400.woff2"),
+        Some("mono-500") => include_bytes!("../assets/fonts/mono-500.woff2"),
+        Some("mono-600") => include_bytes!("../assets/fonts/mono-600.woff2"),
+        Some(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    asset_response("font/woff2", font.to_vec())
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct FontQuery {
+    font: Option<String>,
 }
 
 #[allow(clippy::unused_async)]
