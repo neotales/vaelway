@@ -1,148 +1,455 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Vaelway Admin</title>
-  <link rel="stylesheet" href="{{BASE}}/styles.css">
-</head>
-<body>
-  <a class="skip-link" href="#main">Skip to content</a>
-  <header class="topbar">
-    <div class="brand">
-      <span class="mark" aria-hidden="true"></span>
-      <div>
-        <p class="eyebrow">Vaelway</p>
-        <h1>Control plane</h1>
-      </div>
-    </div>
-    <div class="top-actions">
-      <span id="identity" class="status-pill" hidden></span>
-      <button type="button" id="sign-out" hidden>Sign out</button>
-      <p id="connection-status" class="status-pill" role="status">Connecting</p>
-      <button type="button" id="token-button">API token</button>
-    </div>
-  </header>
-  <nav class="tabs" aria-label="Dashboard sections">
-    <div role="tablist" aria-label="Sections">
-      <button type="button" class="tab" id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview">Overview</button>
-      <button type="button" class="tab" id="tab-deployments" role="tab" aria-selected="false" aria-controls="panel-deployments" tabindex="-1">Deployments</button>
-      <button type="button" class="tab" id="tab-routes" role="tab" aria-selected="false" aria-controls="panel-routes" tabindex="-1">Routes &amp; Services</button>
-      <button type="button" class="tab" id="tab-certs" role="tab" aria-selected="false" aria-controls="panel-certs" tabindex="-1">Certificates</button>
-      <button type="button" class="tab" id="tab-audit" role="tab" aria-selected="false" aria-controls="panel-audit" tabindex="-1">Revisions &amp; Audit</button>
-    </div>
-  </nav>
-  <main id="main">
-    <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
-      <div class="section-head">
-        <h2>Overview</h2>
-        <button type="button" id="reload-config">Reload config</button>
-      </div>
-      <div id="overview-cards" class="cards"></div>
-      <h3>Listeners</h3>
-      <div id="overview-listeners" class="stack"></div>
-      <h3>Providers</h3>
-      <div id="overview-providers" class="badge-row"></div>
-    </section>
-    <section id="panel-deployments" role="tabpanel" aria-labelledby="tab-deployments" hidden>
-      <div class="section-head">
-        <h2>Deployments</h2>
-        <p>Blue/Green weights, health, and watch windows.</p>
-      </div>
-      <div id="deployment-list" class="stack"></div>
-    </section>
-    <section id="panel-routes" role="tabpanel" aria-labelledby="tab-routes" hidden>
-      <h2>Routes &amp; services</h2>
-      <h3>HTTP routes</h3>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr><th>Name</th><th>Hosts</th><th>Paths</th><th>Methods</th><th>Service</th></tr>
-          </thead>
-          <tbody id="routes-body"></tbody>
-        </table>
-      </div>
-      <h3>L4 TCP / database services</h3>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr><th>Name</th><th>Mode</th><th>Listener</th><th>Upstreams</th></tr>
-          </thead>
-          <tbody id="tcp-body"></tbody>
-        </table>
-      </div>
-      <h3>Upstream health</h3>
-      <div id="upstream-health" class="stack"></div>
-    </section>
-    <section id="panel-certs" role="tabpanel" aria-labelledby="tab-certs" hidden>
-      <div class="section-head">
-        <h2>Certificates</h2>
-        <div class="inline-form">
-          <button type="button" id="renew-certs">Renew due</button>
-          <button type="button" id="renew-force">Renew all</button>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Vaelway · Control plane</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%236D28D9'/%3E%3Cpath d='m8 9 8 15 8-15h-5l-3 7-3-7Z' fill='white'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="{{BASE}}/styles.css" />
+    <script src="{{BASE}}/app.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <header class="topbar">
+      <div class="brand">
+        <span class="mark" aria-hidden="true">V</span>
+        <div>
+          <h1>Vaelway</h1>
+          <p class="brand-caption">Control plane</p>
         </div>
       </div>
-      <form id="self-signed-form" class="inline-form">
-        <label>Domains <input name="domains" required placeholder="app.example.com"></label>
-        <label>Days <input name="days" type="number" min="1" value="90"></label>
-        <button type="submit">Generate self-signed</button>
+      <div class="top-actions">
+        <span id="identity" class="status-pill" hidden></span>
+        <button type="button" id="sign-out" hidden>Sign out</button>
+        <p id="connection-status" class="status-pill" role="status">
+          Connecting…
+        </p>
+        <button type="button" id="token-button" hidden>Sign in</button>
+        <label class="theme-control"
+          >Theme
+          <select id="theme-select">
+            <option value="system">System</option>
+            <option value="obsidian-amethyst">Dark</option>
+            <option value="alabaster-amethyst">Light</option>
+            <option value="high-contrast-dark">High contrast dark</option>
+            <option value="high-contrast-light">High contrast light</option>
+          </select>
+        </label>
+      </div>
+    </header>
+    <nav class="tabs" aria-label="Dashboard sections">
+      <div role="tablist" aria-label="Sections">
+        <button
+          type="button"
+          class="tab"
+          id="tab-overview"
+          role="tab"
+          aria-selected="true"
+          aria-controls="panel-overview"
+        >
+          Overview
+        </button>
+        <button
+          type="button"
+          class="tab"
+          id="tab-deployments"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-deployments"
+          tabindex="-1"
+        >
+          Deployments
+        </button>
+        <button
+          type="button"
+          class="tab"
+          id="tab-routes"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-routes"
+          tabindex="-1"
+        >
+          Routes &amp; Services
+        </button>
+        <button
+          type="button"
+          class="tab"
+          id="tab-certs"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-certs"
+          tabindex="-1"
+        >
+          Certificates
+        </button>
+        <button
+          type="button"
+          class="tab"
+          id="tab-audit"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-audit"
+          tabindex="-1"
+        >
+          Revisions &amp; Audit
+        </button>
+      </div>
+    </nav>
+    <main id="main" tabindex="-1">
+      <div class="workspace-toolbar">
+        <p id="updated-at" class="muted">Waiting for first snapshot</p>
+        <div class="inline-form">
+          <button type="button" id="refresh-now">Refresh</button>
+          <button type="button" id="poll-toggle" aria-pressed="false">
+            Pause auto-refresh
+          </button>
+        </div>
+      </div>
+      <p id="flash" class="flash" role="status" aria-live="polite"></p>
+      <section
+        id="panel-overview"
+        role="tabpanel"
+        aria-labelledby="tab-overview"
+        tabindex="0"
+      >
+        <div class="section-head">
+          <h2>Overview</h2>
+          <button type="button" id="reload-config" class="primary">
+            Reload config
+          </button>
+        </div>
+        <div id="overview-cards" class="cards"></div>
+        <h3>Listeners</h3>
+        <div class="table-wrap">
+          <table>
+            <caption class="sr-only">
+              Listener status
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">Name</th>
+                <th scope="col">Bind address</th>
+                <th scope="col">Protocol</th>
+                <th scope="col">Status</th>
+              </tr>
+            </thead>
+            <tbody id="overview-listeners"></tbody>
+          </table>
+        </div>
+        <h3>Providers</h3>
+        <div id="overview-providers" class="badge-row"></div>
+      </section>
+      <section
+        id="panel-deployments"
+        role="tabpanel"
+        aria-labelledby="tab-deployments"
+        tabindex="0"
+        hidden
+      >
+        <div class="section-head">
+          <h2>Deployments</h2>
+          <p>Blue/Green weights, health, and watch windows.</p>
+        </div>
+        <div id="deployment-list" class="stack"></div>
+      </section>
+      <section
+        id="panel-routes"
+        role="tabpanel"
+        aria-labelledby="tab-routes"
+        tabindex="0"
+        hidden
+      >
+        <div class="section-head">
+          <h2>Routes &amp; services</h2>
+          <button type="button" id="create-resource" class="primary">
+            Create resource
+          </button>
+        </div>
+        <label class="search-label"
+          >Filter routes, services, or upstreams
+          <input
+            id="route-search"
+            type="search"
+            placeholder="Name, host, address…"
+            autocomplete="off"
+          />
+        </label>
+        <h3>HTTP routes</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Name</th>
+                <th scope="col">Hosts</th>
+                <th scope="col">Paths</th>
+                <th scope="col">Methods</th>
+                <th scope="col">Service</th>
+                <th scope="col">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="routes-body"></tbody>
+          </table>
+        </div>
+        <h3>L4 TCP / database services</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Name</th>
+                <th scope="col">Mode</th>
+                <th scope="col">Listener</th>
+                <th scope="col">Upstreams</th>
+                <th scope="col">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="tcp-body"></tbody>
+          </table>
+        </div>
+        <h3>HTTP services</h3>
+        <div id="service-list" class="stack"></div>
+        <h3>Upstream health</h3>
+        <div id="upstream-health" class="stack"></div>
+      </section>
+      <section
+        id="panel-certs"
+        role="tabpanel"
+        aria-labelledby="tab-certs"
+        tabindex="0"
+        hidden
+      >
+        <div class="section-head">
+          <h2>Certificates</h2>
+          <div class="inline-form">
+            <button type="button" id="renew-certs">Renew due</button>
+            <button type="button" id="renew-force">Force renew all</button>
+          </div>
+        </div>
+        <form id="issue-form" class="inline-form certificate-form">
+          <label
+            >ACME domains
+            <input
+              name="domains"
+              required
+              placeholder="app.example.com, www.example.com"
+          /></label>
+          <button type="submit" class="primary">Issue ACME certificate</button>
+        </form>
+        <details class="certificate-form">
+          <summary>Generate a development certificate</summary>
+          <form id="self-signed-form" class="inline-form">
+            <label
+              >Domains
+              <input name="domains" required placeholder="app.example.com"
+            /></label>
+            <label
+              >Days
+              <input
+                name="days"
+                type="number"
+                min="1"
+                max="4294967295"
+                value="90"
+                required
+            /></label>
+            <button type="submit">Generate self-signed</button>
+          </form>
+        </details>
+        <div id="cert-list" class="stack"></div>
+      </section>
+      <section
+        id="panel-audit"
+        role="tabpanel"
+        aria-labelledby="tab-audit"
+        tabindex="0"
+        hidden
+      >
+        <div class="section-head">
+          <h2>Revisions &amp; audit</h2>
+          <p id="chain-badge" class="status-pill">Checking chain</p>
+        </div>
+        <h3>Revisions</h3>
+        <ol id="revision-list" class="timeline"></ol>
+        <h3>Audit</h3>
+        <form id="audit-filter" class="inline-form">
+          <label
+            >Action prefix
+            <input
+              name="name_prefix"
+              placeholder="admin.deployments"
+              autocomplete="off"
+          /></label>
+          <label
+            >Outcome
+            <select name="outcome">
+              <option value="">All outcomes</option>
+              <option value="ok">OK</option>
+              <option value="denied">Denied</option>
+              <option value="error">Error</option>
+            </select></label
+          >
+          <button type="submit">Apply filter</button>
+        </form>
+        <p id="audit-count" class="muted"></p>
+        <ol id="audit-list" class="timeline"></ol>
+        <button type="button" id="audit-more" hidden>Load more</button>
+      </section>
+    </main>
+    <dialog id="token-dialog" aria-labelledby="token-title">
+      <form method="dialog" id="token-form">
+        <h2 id="token-title">API token</h2>
+        <p>
+          Stored in this tab only. Sent as <code>Authorization: Bearer</code>.
+        </p>
+        <label
+          >Bearer token
+          <input
+            id="token-input"
+            name="token"
+            type="password"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </label>
+        <div class="dialog-actions">
+          <button type="button" id="token-cancel">Cancel</button>
+          <button type="button" id="token-password" hidden>Use password</button>
+          <button type="button" id="token-clear" value="clear">Clear</button>
+          <button type="submit" value="save" class="primary">Sign in</button>
+        </div>
       </form>
-      <div id="cert-list" class="stack"></div>
-    </section>
-    <section id="panel-audit" role="tabpanel" aria-labelledby="tab-audit" hidden>
-      <div class="section-head">
-        <h2>Revisions &amp; audit</h2>
-        <p id="chain-badge" class="status-pill">Checking chain</p>
-      </div>
-      <h3>Revisions</h3>
-      <ol id="revision-list" class="timeline"></ol>
-      <h3>Audit</h3>
-      <ol id="audit-list" class="timeline"></ol>
-    </section>
-    <p id="flash" class="flash" role="status" aria-live="polite"></p>
-  </main>
-  <dialog id="token-dialog">
-    <form method="dialog" id="token-form">
-      <h2>API token</h2>
-      <p>Stored in this tab only. Sent as <code>Authorization: Bearer</code>.</p>
-      <label>Bearer token
-        <input id="token-input" name="token" type="password" autocomplete="off" spellcheck="false">
-      </label>
+    </dialog>
+    <dialog id="login-dialog" aria-labelledby="login-title">
+      <form id="login-form">
+        <h2 id="login-title">Sign in</h2>
+        <label
+          >Username
+          <input
+            name="username"
+            autocomplete="username"
+            required
+            maxlength="128"
+          />
+        </label>
+        <label
+          >Password
+          <input
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            required
+          />
+        </label>
+        <p id="login-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" id="login-cancel">Cancel</button>
+          <button type="button" id="login-token" hidden>Use API token</button>
+          <button type="submit" class="primary">Sign in</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog
+      id="confirm-dialog"
+      aria-labelledby="confirm-title"
+      aria-describedby="confirm-message"
+    >
+      <form method="dialog" id="confirm-form">
+        <h2 id="confirm-title">Confirm</h2>
+        <p id="confirm-message"></p>
+        <label
+          >Reason
+          <input
+            id="confirm-reason"
+            name="reason"
+            autocomplete="off"
+            required
+            maxlength="500"
+          />
+        </label>
+        <div class="dialog-actions">
+          <button type="button" id="confirm-cancel" value="cancel">
+            Cancel
+          </button>
+          <button type="submit" id="confirm-ok" value="confirm" class="primary">
+            Confirm
+          </button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="resource-dialog" aria-labelledby="resource-title">
+      <form id="resource-form">
+        <h2 id="resource-title">Create resource</h2>
+        <p>
+          Configuration is validated before it is applied. Existing names cannot
+          be replaced here.
+        </p>
+        <label
+          >Resource type
+          <select name="kind">
+            <option value="routes">HTTP route</option>
+            <option value="services">HTTP service</option>
+            <option value="tcp-services">TCP / database service</option>
+          </select></label
+        >
+        <label
+          >Name <input name="name" required maxlength="128" autocomplete="off"
+        /></label>
+        <label
+          >Configuration (JSON)
+          <textarea
+            name="config"
+            rows="10"
+            required
+            spellcheck="false"
+          ></textarea>
+        </label>
+        <p id="resource-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" id="resource-cancel">Cancel</button
+          ><button type="submit" class="primary">Review creation</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="detail-dialog" aria-labelledby="detail-title">
+      <h2 id="detail-title">Resource details</h2>
+      <dl id="detail-summary"></dl>
+      <details>
+        <summary>Full configuration</summary>
+        <pre id="detail-content" tabindex="0"></pre>
+      </details>
       <div class="dialog-actions">
-        <button type="button" id="token-clear" value="clear">Clear</button>
-        <button type="submit" value="save">Save token</button>
+        <button type="button" id="detail-close">Close</button>
       </div>
-    </form>
-  </dialog>
-  <dialog id="login-dialog" aria-labelledby="login-title">
-    <form id="login-form">
-      <h2 id="login-title">Sign in</h2>
-      <label>Username
-        <input name="username" autocomplete="username" required maxlength="128">
-      </label>
-      <label>Password
-        <input name="password" type="password" autocomplete="current-password" required>
-      </label>
-      <p id="login-error" role="alert"></p>
-      <div class="dialog-actions">
-        <button type="button" id="login-token" hidden>Use API token</button>
-        <button type="submit">Sign in</button>
-      </div>
-    </form>
-  </dialog>
-  <dialog id="confirm-dialog">
-    <form method="dialog" id="confirm-form">
-      <h2 id="confirm-title">Confirm</h2>
-      <p id="confirm-message"></p>
-      <label>Reason
-        <input id="confirm-reason" name="reason" autocomplete="off">
-      </label>
-      <div class="dialog-actions">
-        <button type="button" id="confirm-cancel" value="cancel">Cancel</button>
-        <button type="submit" id="confirm-ok" value="confirm">Confirm</button>
-      </div>
-    </form>
-  </dialog>
-  <script type="module" src="{{BASE}}/app.js"></script>
-</body>
+    </dialog>
+    <dialog id="stage-dialog" aria-labelledby="stage-title">
+      <form id="stage-form">
+        <h2 id="stage-title">Stage slot</h2>
+        <p>
+          Stage upstreams at zero traffic. Shifting traffic remains a separate
+          action.
+        </p>
+        <label
+          >Slot
+          <input name="slot" required placeholder="green" autocomplete="off"
+        /></label>
+        <label
+          >Upstream addresses
+          <textarea
+            name="upstreams"
+            rows="4"
+            required
+            placeholder="127.0.0.1:9001"
+            spellcheck="false"
+          ></textarea>
+        </label>
+        <div class="dialog-actions">
+          <button type="button" id="stage-cancel">Cancel</button
+          ><button type="submit" class="primary">Review stage</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
 </html>
