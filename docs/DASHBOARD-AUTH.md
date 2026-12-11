@@ -65,7 +65,7 @@ Untrusted peers' identity headers are ignored entirely.
   The limiter holds at most 4,096 peers and fails closed at capacity.
 - `POST /api/v1/auth/logout` revokes a valid session and clears the cookie.
 
-Cookie-authenticated POST/PUT/PATCH/DELETE requests, including logout, require a
+Cookie- and trusted-proxy-authenticated POST/PUT/PATCH/DELETE requests, including logout, require a
 non-empty `X-Vaelway-Requested-With` header. If supplied, `Sec-Fetch-Site` must be
 `same-origin` or `none`. The dashboard sends these requests with same-origin
 credentials and `X-Vaelway-Requested-With: dashboard`.

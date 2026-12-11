@@ -65,7 +65,7 @@ impl fmt::Display for ConfigFormat {
 /// Options controlling how [`ConfigLoader`] discovers, merges, and interpolates configuration.
 #[derive(Clone, Debug)]
 pub struct LoadOptions {
-    /// Optional path to the primary config file (`.ucl`, `.toml`, `.yaml`, `.yml`, `.json`, `.ini`).
+    /// Optional path to the primary config file (`.ucl`, `.conf`, `.toml`, `.yaml`, `.yml`, `.json`, `.ini`).
     pub main_file: Option<PathBuf>,
     /// Optional `conf.d/` fragment directory.
     pub conf_dir: Option<PathBuf>,
@@ -215,7 +215,7 @@ pub enum ConfigLoadError {
     Diagnostic(#[from] crate::ucl::UclError),
     /// Primary config file extension is not a supported format.
     #[error(
-        "unsupported configuration file format (expected .ucl, .toml, .yaml, .yml, .json, or .ini)"
+        "unsupported configuration file format (expected .ucl, .conf, .toml, .yaml, .yml, .json, or .ini)"
     )]
     UnsupportedFormat,
     /// Error from `neotales-config` source loading, merging, or strict deserialization.
@@ -340,7 +340,7 @@ impl ConfigLoader {
                 .ok_or(ConfigLoadError::UnsupportedFormat)?;
 
             builder = match ext.as_str() {
-                "ucl" => builder.source("main", UclSource::new(main_path)),
+                "ucl" | "conf" => builder.source("main", UclSource::new(main_path)),
                 "toml" => builder.toml_file("main", TomlFile::new(main_path)),
                 "yaml" | "yml" => builder.yaml_file("main", YamlFile::new(main_path)),
                 "json" => builder.json_file("main", JsonFile::new(main_path)),
@@ -748,6 +748,16 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use tempfile::tempdir;
+
+    #[test]
+    fn conf_extension_loads_as_ucl() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vaelway.conf");
+        fs::write(&path, render_starter_config(ConfigFormat::Ucl)).unwrap();
+        let loaded =
+            ConfigLoader::load(&LoadOptions::for_file(&path).with_env_prefix(None)).unwrap();
+        assert_eq!(loaded.format, Some(ConfigFormat::Ucl));
+    }
 
     #[test]
     fn starter_configs_roundtrip_parse_and_validate_in_all_formats() {

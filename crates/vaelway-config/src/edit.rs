@@ -395,6 +395,15 @@ fn tokens(text: &str) -> Result<Vec<Token>, ConfigLoadError> {
     Ok(out)
 }
 
+fn begins_statement(text: &str, ts: &[Token], i: usize, root_wrapped: bool) -> bool {
+    i == 0
+        || ts.get(i.wrapping_sub(1)).is_some_and(|prev| {
+            matches!(prev.symbol(), ";" | "}")
+                || (root_wrapped && i == 1)
+                || text[prev.end..ts[i].start].contains('\n')
+        })
+}
+
 fn rewrite_ucl(text: &str, entries: &[Value]) -> Result<String, ConfigLoadError> {
     let ts = tokens(text)?;
     let root_wrapped = ts.first().is_some_and(|t| t.symbol() == "{");
@@ -402,7 +411,7 @@ fn rewrite_ucl(text: &str, entries: &[Value]) -> Result<String, ConfigLoadError>
     let mut depth = 0;
     let mut admin = None;
     for (i, t) in ts.iter().enumerate() {
-        if depth == top_depth && t.text == "admin" {
+        if depth == top_depth && begins_statement(text, &ts, i, root_wrapped) && t.text == "admin" {
             let mut next = i + 1;
             if ts
                 .get(next)
@@ -510,6 +519,23 @@ mod tests {
             username: name.into(),
             password_hash: HASH.into(),
             roles: vec!["admin".into()],
+        }
+    }
+
+    #[test]
+    fn labeled_admin_sections_are_not_root_admin() {
+        for section in [
+            "services \"admin\" { note = \"unchanged\"; }",
+            "services admin { note = \"unchanged\"; }",
+            "routes \"admin\" { note = \"unchanged\"; }",
+        ] {
+            for existing in ["", "\nadmin { enabled = true; }"] {
+                let original = format!("{section}{existing}");
+                let rewritten = rewrite_ucl(&original, &[json!({"username": "alice"})]).unwrap();
+                assert!(rewritten.starts_with(section), "{rewritten}");
+                assert!(rewritten.find("users").unwrap() > section.len());
+                assert_eq!(rewritten.matches("users").count(), 1);
+            }
         }
     }
 
