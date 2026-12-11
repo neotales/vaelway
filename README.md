@@ -82,6 +82,44 @@ Admin defaults to `http://127.0.0.1:9090`. Token: `--token` or `VAELWAY_ADMIN_TO
 
 ## Configuration
 
+When `--config` is omitted, file commands use `VAELWAY_CONFIG`, then
+`./vaelway.ucl`, then an existing machine config: `/etc/vaelway/vaelway.ucl`
+on Unix or `%ProgramData%\vaelway\etc\vaelway.ucl` on Windows
+(`C:\ProgramData` fallback). `auth set-user` creates `./vaelway.ucl` if
+neither default file exists; it never creates a machine config implicitly.
+
+### Dashboard accounts
+
+Manage DB-less Argon2id accounts in `admin.users` without a running server:
+
+```sh
+vaelway auth set-user alice --config vaelway.ucl
+vaelway auth set-user automation --password-file /secure/password --roles admin
+vaelway auth set-user bob --generate --json
+vaelway auth list-users
+vaelway auth remove-user bob --if-exists
+vaelway auth hash-password --password-stdin
+```
+
+`set-user` (alias `add-user`) preserves existing roles unless `--roles` is
+provided; new users default to `admin`. Password sources are mutually exclusive:
+hidden Unix TTY prompt with confirmation, `--password-file`, `--password-env VAR`,
+`--password-stdin`, or `--generate` (24 random characters, shown once). There is
+no plaintext `--password` argument. `hash-password` intentionally prints the PHC
+hash for `${VAELWAY_ADMIN_PASSWORD_HASH}` in dotenv or a secret manager; other
+auth commands never print hashes. `--json` works on every command.
+Config edits preserve unrelated raw `${VAR}` references; UCL and TOML also
+preserve unrelated comments and formatting. JSON/YAML are reserialized.
+
+Local login creates a signed `vaelway_session` cookie. Set
+`admin.session_secret` to a persistent random secret (at least 16 bytes) to
+retain sessions across restarts; `admin.session_ttl` defaults to `8h`.
+For Vaelspire identity forwarding, configure `admin.trusted_proxy` with
+explicit `trusted_cidrs`, identity/group headers and an optional paired shared
+secret/header. The proxy must strip incoming identity headers. Roles are
+session metadata, not an Admin API permission boundary. Account, session and
+proxy-trust changes require a restart. See [dashboard authentication](docs/DASHBOARD-AUTH.md).
+
 See [Product routing and IaC resources](docs/PRODUCTS-AND-IAC.md) for static
 responses, HTTP forward-auth, upload streaming, and conditional resource CRUD.
 

@@ -34,7 +34,7 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Args)]
 pub(crate) struct Source {
-    #[arg(short, long)]
+    #[arg(short, long, env = "VAELWAY_CONFIG")]
     pub config: Option<PathBuf>,
     #[arg(long)]
     pub conf_dir: Option<PathBuf>,
@@ -45,10 +45,7 @@ pub(crate) struct Source {
 impl Source {
     pub(crate) fn options(&self) -> vaelway_config::LoadOptions {
         vaelway_config::LoadOptions {
-            main_file: self.config.clone().or_else(|| {
-                let default = PathBuf::from("vaelway.ucl");
-                default.exists().then_some(default)
-            }),
+            main_file: self.config.clone().or_else(default_config_path),
             conf_dir: self.conf_dir.clone(),
             dotenv_file: self.dotenv.clone(),
             ..Default::default()
@@ -83,6 +80,11 @@ pub(crate) enum SchemaKind {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Manage file-backed dashboard credentials without a running server.
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
     /// Start listeners and drain gracefully on SIGINT/SIGTERM.
     Serve {
         #[command(flatten)]
@@ -153,7 +155,7 @@ pub(crate) enum Command {
 
 #[derive(Debug, Args)]
 pub(crate) struct Explain {
-    #[arg(short, long)]
+    #[arg(short, long, env = "VAELWAY_CONFIG")]
     pub config: Option<PathBuf>,
     #[arg(long, default_value = "localhost")]
     pub host: String,
@@ -165,6 +167,142 @@ pub(crate) struct Explain {
     pub header: Vec<(String, String)>,
     #[arg(long)]
     pub slot_pin: Option<String>,
+}
+
+/// Construct the Windows machine path, also testable on Unix.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_machine_config_path(program_data: Option<&std::ffi::OsStr>) -> PathBuf {
+    PathBuf::from(program_data.unwrap_or_else(|| std::ffi::OsStr::new(r"C:\ProgramData")))
+        .join("vaelway")
+        .join("etc")
+        .join("vaelway.ucl")
+}
+
+fn machine_config_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        windows_machine_config_path(std::env::var_os("ProgramData").as_deref())
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/etc/vaelway/vaelway.ucl")
+    }
+}
+
+fn resolve_config_path(env: Option<PathBuf>, local: PathBuf, machine: PathBuf) -> Option<PathBuf> {
+    env.or_else(|| local.exists().then_some(local))
+        .or_else(|| machine.exists().then_some(machine))
+}
+
+pub(crate) fn default_config_path() -> Option<PathBuf> {
+    resolve_config_path(
+        std::env::var_os("VAELWAY_CONFIG").map(PathBuf::from),
+        PathBuf::from("vaelway.ucl"),
+        machine_config_path(),
+    )
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct AuthSource {
+    #[arg(short, long, env = "VAELWAY_CONFIG")]
+    pub config: Option<PathBuf>,
+    #[arg(long, value_enum)]
+    pub format: Option<Format>,
+}
+
+impl AuthSource {
+    pub(crate) fn path(&self) -> PathBuf {
+        self.config
+            .clone()
+            .or_else(default_config_path)
+            .unwrap_or_else(|| PathBuf::from("vaelway.ucl"))
+    }
+}
+
+#[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("password_input").args(["password_file", "password_env", "password_stdin", "generate"]).multiple(false)))]
+pub(crate) struct PasswordInput {
+    #[arg(long)]
+    pub password_file: Option<PathBuf>,
+    #[arg(long)]
+    pub password_env: Option<String>,
+    #[arg(long)]
+    pub password_stdin: bool,
+    #[arg(long)]
+    pub generate: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AuthCommand {
+    /// Create or update a dashboard user; no plaintext password enters argv.
+    #[command(visible_alias = "add-user")]
+    SetUser {
+        username: String,
+        #[command(flatten)]
+        source: AuthSource,
+        #[command(flatten)]
+        password: PasswordInput,
+        #[arg(long, value_delimiter = ',')]
+        roles: Vec<String>,
+    },
+    /// Remove a dashboard user.
+    RemoveUser {
+        username: String,
+        #[command(flatten)]
+        source: AuthSource,
+        #[arg(long)]
+        if_exists: bool,
+    },
+    /// List usernames and roles, never hashes.
+    ListUsers {
+        #[command(flatten)]
+        source: AuthSource,
+    },
+    /// Produce an Argon2id PHC hash for a secret manager or dotenv file.
+    HashPassword {
+        #[command(flatten)]
+        password: PasswordInput,
+    },
+}
+
+#[cfg(test)]
+mod config_path_tests {
+    use super::*;
+
+    #[test]
+    fn lookup_order_and_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("vaelway.ucl");
+        let machine = dir.path().join("machine.ucl");
+        assert!(resolve_config_path(None, local.clone(), machine.clone()).is_none());
+        std::fs::write(&machine, "").unwrap();
+        assert_eq!(
+            resolve_config_path(None, local.clone(), machine.clone()),
+            Some(machine.clone())
+        );
+        std::fs::write(&local, "").unwrap();
+        assert_eq!(
+            resolve_config_path(None, local.clone(), machine.clone()),
+            Some(local.clone())
+        );
+        let env = dir.path().join("env.ucl");
+        assert_eq!(
+            resolve_config_path(Some(env.clone()), local, machine),
+            Some(env)
+        );
+    }
+
+    #[test]
+    fn windows_machine_paths() {
+        assert_eq!(
+            windows_machine_config_path(None),
+            PathBuf::from(r"C:\ProgramData").join("vaelway/etc/vaelway.ucl")
+        );
+        assert_eq!(
+            windows_machine_config_path(Some(std::ffi::OsStr::new("D:/Data"))),
+            PathBuf::from("D:/Data").join("vaelway/etc/vaelway.ucl")
+        );
+    }
 }
 
 fn header(input: &str) -> Result<(String, String), String> {

@@ -11,6 +11,10 @@ description = "UCL parser, conf.d loader, and hot-reloading ConfigProvider for V
 workspace = true
 
 [dependencies]
+argon2.workspace = true
+tempfile.workspace = true
+toml_edit = { version = "0.25.21", features = ["serde"] }
+serde_yaml = "0.9.34"
 async-trait.workspace = true
 neotales-config.workspace = true
 neotales-dotenv.workspace = true

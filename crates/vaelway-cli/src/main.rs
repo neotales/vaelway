@@ -1,5 +1,6 @@
 //! Agent-friendly Vaelway command line entrypoint.
 
+mod auth_cmd;
 mod cli;
 mod client;
 mod commands;

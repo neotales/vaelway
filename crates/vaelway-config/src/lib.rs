@@ -1,6 +1,7 @@
 //! UCL parser, `conf.d/` loader, and hot-reloading configuration provider for Vaelway.
 
 pub mod conf_dir;
+pub mod edit;
 pub mod loader;
 pub mod provider;
 pub mod ucl;
