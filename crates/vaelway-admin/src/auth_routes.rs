@@ -98,7 +98,12 @@ pub(crate) async fn login(
     let ttl = i64::try_from(state.config.session_ttl.as_duration().as_secs()).unwrap_or(28_800);
     let (token, claims) = state
         .sessions
-        .issue(user.username.clone(), user.roles, ttl)
+        .issue(
+            user.username.clone(),
+            user.roles,
+            ttl,
+            user.password_hash.expose(),
+        )
         .map_err(|_| ApiError::unauthorized("unable to create session"))?;
     let secure = uri.scheme_str() == Some("https")
         || (peer.is_some_and(|ip| {

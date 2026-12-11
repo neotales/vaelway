@@ -139,7 +139,7 @@ fn insert_auth_paths(paths: &mut Map<String, Value>) {
         ),
     );
     logout["description"] = json!(
-        "Valid session cookies require a non-empty X-Vaelway-Requested-With header. Sec-Fetch-Site, when supplied, must be same-origin or none. The same CSRF rule applies to all cookie-authenticated mutations."
+        "Valid session cookies require a non-empty X-Vaelway-Requested-With header. Sec-Fetch-Site, when supplied, must be same-origin or none. The same CSRF rule applies to cookie- and trusted-proxy-authenticated mutations."
     );
     logout["parameters"] =
         json!([{"name": "X-Vaelway-Requested-With", "in": "header", "schema": {"type": "string"}}]);

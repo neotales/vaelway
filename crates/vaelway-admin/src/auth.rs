@@ -315,6 +315,18 @@ pub(crate) fn authenticate_request(
             .sessions
             .verify(token)
             .ok_or(AuthFailure::Unauthorized)?;
+        let user = state
+            .config
+            .users
+            .iter()
+            .find(|user| user.username.eq_ignore_ascii_case(&claims.sub))
+            .ok_or(AuthFailure::Unauthorized)?;
+        if !state
+            .sessions
+            .credentials_match(&claims, user.password_hash.expose())
+        {
+            return Err(AuthFailure::Unauthorized);
+        }
         if is_mutating(method) {
             check_csrf(headers)?;
         }
@@ -365,6 +377,9 @@ pub(crate) fn authenticate_request(
                     "required proxy group is missing".to_owned(),
                 ));
             }
+            if is_mutating(method) {
+                check_csrf(headers)?;
+            }
             return Ok(AdminActor {
                 id: format!("proxy:{user}"),
                 auth_kind: "trusted_proxy".to_owned(),
@@ -389,7 +404,7 @@ pub(crate) fn check_csrf(headers: &HeaderMap) -> Result<(), AuthFailure> {
         Ok(())
     } else {
         Err(AuthFailure::Forbidden(
-            "session requests require X-Vaelway-Requested-With and same-origin fetch context"
+            "session and trusted proxy requests require X-Vaelway-Requested-With and same-origin fetch context"
                 .to_owned(),
         ))
     }

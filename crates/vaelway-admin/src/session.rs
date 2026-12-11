@@ -23,6 +23,7 @@ pub(crate) struct Claims {
     pub iat: i64,
     pub exp: i64,
     pub jti: String,
+    pub cred: String,
 }
 
 pub(crate) struct Sessions {
@@ -55,6 +56,7 @@ impl Sessions {
         sub: String,
         roles: Vec<String>,
         ttl: i64,
+        password_hash: &str,
     ) -> Result<(String, Claims), VaelwayError> {
         let mut random = [0_u8; 16];
         getrandom::fill(&mut random).map_err(|e| VaelwayError::Auth(e.to_string()))?;
@@ -69,6 +71,7 @@ impl Sessions {
             iat: now,
             exp: now + ttl,
             jti,
+            cred: self.credential_binding(password_hash),
         };
         let json = serde_json::to_vec(&claims).map_err(|e| VaelwayError::Auth(e.to_string()))?;
         let payload = URL_SAFE_NO_PAD.encode(json);
@@ -82,6 +85,22 @@ impl Sessions {
             ),
             claims,
         ))
+    }
+
+    fn credential_binding(&self, password_hash: &str) -> String {
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(self.key.as_ref()).expect("HMAC accepts any key");
+        mac.update(b"vaelway-session-credential\0");
+        mac.update(password_hash.as_bytes());
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    }
+
+    pub(crate) fn credentials_match(&self, claims: &Claims, password_hash: &str) -> bool {
+        bool::from(
+            self.credential_binding(password_hash)
+                .as_bytes()
+                .ct_eq(claims.cred.as_bytes()),
+        )
     }
 
     pub(crate) fn verify(&self, token: &str) -> Option<Claims> {
@@ -161,7 +180,7 @@ mod tests {
         let restarted = Sessions::new(&config).unwrap();
         let ephemeral = Sessions::new(&AdminConfig::default()).unwrap();
         let (token, claims) = sessions
-            .issue("admin".into(), vec!["admin".into()], 60)
+            .issue("admin".into(), vec!["admin".into()], 60, "hash")
             .unwrap();
         assert_eq!(claims.jti.len(), 32);
         assert_eq!(restarted.verify(&token).unwrap().roles, ["admin"]);
@@ -175,7 +194,7 @@ mod tests {
         ] {
             assert!(sessions.verify(malformed).is_none());
         }
-        let (expired, _) = sessions.issue("admin".into(), vec![], -1).unwrap();
+        let (expired, _) = sessions.issue("admin".into(), vec![], -1, "hash").unwrap();
         assert!(sessions.verify(&expired).is_none());
         assert!(sessions.revoke(&claims));
         assert!(sessions.verify(&token).is_none());

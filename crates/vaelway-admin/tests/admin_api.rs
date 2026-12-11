@@ -865,6 +865,68 @@ fn proxy_admin() -> AdminConfig {
 }
 
 #[tokio::test]
+async fn persistent_sessions_reject_removed_or_changed_credentials() {
+    let admin = password_admin();
+    let harness = Harness::start(false, admin.clone(), DashboardConfig::default()).await;
+    let login = harness
+        .client
+        .post(format!("{}/api/v1/auth/login", harness.base))
+        .json(&json!({"username": "admin", "password": "correct-password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    harness.shutdown().await;
+    let unchanged = Harness::start(false, admin.clone(), DashboardConfig::default()).await;
+    assert_eq!(
+        unchanged
+            .request(
+                "GET",
+                "/api/v1/status",
+                None,
+                Some(("cookie", &cookie)),
+                None
+            )
+            .await
+            .status,
+        200
+    );
+    unchanged.shutdown().await;
+    for removed in [true, false] {
+        let mut changed = admin.clone();
+        if removed {
+            changed.users.clear();
+        } else {
+            changed.users[0].password_hash = vaelway_admin::password::hash_password("new-password")
+                .unwrap()
+                .into();
+        }
+        let server = Harness::start(false, changed, DashboardConfig::default()).await;
+        assert_eq!(
+            server
+                .request(
+                    "GET",
+                    "/api/v1/status",
+                    None,
+                    Some(("cookie", &cookie)),
+                    None
+                )
+                .await
+                .status,
+            401
+        );
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "one end-to-end session lifecycle with negative CSRF and credential cases"
@@ -1157,6 +1219,43 @@ async fn trusted_proxy_auth_enforces_cidr_shared_secret_and_groups() {
             .status,
         404
     );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn trusted_proxy_mutations_require_csrf_headers() {
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt as _;
+    let harness = Harness::start(false, proxy_admin(), DashboardConfig::default()).await;
+    for (header, site, expected) in [
+        (None, None, 403),
+        (Some("dashboard"), None, 200),
+        (Some("dashboard"), Some("cross-site"), 403),
+        (Some("dashboard"), Some("same-origin"), 200),
+    ] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/config/reload")
+            .header("X-Forwarded-User", "alice")
+            .header("X-Forwarded-Groups", "admins")
+            .header("X-Proxy-Secret", "proxy-secret")
+            .header("content-type", "application/json");
+        if let Some(value) = header {
+            request = request.header("X-Vaelway-Requested-With", value);
+        }
+        if let Some(value) = site {
+            request = request.header("Sec-Fetch-Site", value);
+        }
+        let mut request = request.body(Body::from("{}")).unwrap();
+        request.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let response = vaelway_admin::build_router(harness.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), expected);
+    }
     harness.shutdown().await;
 }
 
