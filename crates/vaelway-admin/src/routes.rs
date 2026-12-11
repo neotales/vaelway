@@ -37,6 +37,9 @@ mod resources;
 pub(crate) fn router(state: Arc<AdminState>) -> Router {
     let metrics_path = normalize_metrics_path(&state.config.metrics_path);
     let mut router = Router::new()
+        .route("/api/v1/auth/me", get(crate::auth_routes::me))
+        .route("/api/v1/auth/login", post(crate::auth_routes::login))
+        .route("/api/v1/auth/logout", post(crate::auth_routes::logout))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/api/v1/openapi.json", get(openapi))

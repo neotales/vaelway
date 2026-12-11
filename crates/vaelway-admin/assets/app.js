@@ -9,6 +9,9 @@ const panels = {
 };
 const flash = document.querySelector("#flash");
 const tokenDialog = document.querySelector("#token-dialog");
+const loginDialog = document.querySelector("#login-dialog");
+let authMethods = {};
+let authenticated = false;
 const confirmDialog = document.querySelector("#confirm-dialog");
 let pollTimer = 0;
 let lastRequests = null;
@@ -34,13 +37,22 @@ async function api(path, options = {}) {
   if (options.body !== undefined) headers.set("content-type", "application/json");
   const bearer = token();
   if (bearer) headers.set("authorization", `Bearer ${bearer}`);
+  if (["POST", "PUT", "DELETE", "PATCH"].includes(options.method)) {
+    headers.set("X-Vaelway-Requested-With", "dashboard");
+  }
   const response = await fetch(path, {
+    credentials: "same-origin",
     method: options.method || "GET",
     headers,
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
   });
   if (response.status === 401) {
-    openTokenDialog();
+    if (path !== "/api/v1/auth/login") {
+      authenticated = false;
+      document.querySelector("#identity").hidden = true;
+      document.querySelector("#sign-out").hidden = true;
+      openSignIn();
+    }
     const error = new Error("authentication required");
     error.status = 401;
     throw error;
@@ -57,8 +69,27 @@ async function api(path, options = {}) {
 }
 
 function openTokenDialog() {
-  document.querySelector("#token-input").value = token();
+  loginDialog.close();
+  document.querySelector("#token-input").value = "";
   if (!tokenDialog.open) tokenDialog.showModal();
+}
+
+function openSignIn() {
+  if (tokenDialog.open || loginDialog.open) return;
+  if (authMethods.password) loginDialog.showModal();
+  else openTokenDialog();
+}
+
+async function discoverAuth() {
+  const info = await api("/api/v1/auth/me");
+  authMethods = info.methods;
+  authenticated = info.authenticated;
+  const identity = document.querySelector("#identity");
+  identity.textContent = info.actor ? info.actor.id : "";
+  identity.hidden = !authenticated;
+  document.querySelector("#sign-out").hidden = info.actor?.auth_kind !== "session";
+  document.querySelector("#login-token").hidden = !(authMethods.bearer || authMethods.jwt);
+  if (!authenticated) openSignIn();
 }
 
 function selectTab(id) {
@@ -148,6 +179,7 @@ async function confirmAction(title, message, confirmLabel) {
 }
 
 async function refresh() {
+  if (!authenticated) return;
   const statusNode = document.querySelector("#connection-status");
   try {
     const [status, summary, routes, services, tcp, deployments, certs, revisions, audit] = await Promise.all([
@@ -434,13 +466,58 @@ document.querySelector("#token-button").addEventListener("click", openTokenDialo
 document.querySelector("#token-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   setToken(document.querySelector("#token-input").value.trim());
+  document.querySelector("#token-input").value = "";
   tokenDialog.close();
+  await discoverAuth();
   await refresh();
 });
 document.querySelector("#token-clear").addEventListener("click", async () => {
   setToken("");
   tokenDialog.close();
+  await discoverAuth();
   await refresh();
+});
+document.querySelector("#login-token").addEventListener("click", openTokenDialog);
+document.querySelector("#login-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const error = document.querySelector("#login-error");
+  const submit = form.querySelector("button[type=submit]");
+  error.textContent = "";
+  submit.disabled = true;
+  try {
+    setToken("");
+    await api("/api/v1/auth/login", {
+      method: "POST",
+      body: { username: form.elements.username.value, password: form.elements.password.value },
+    });
+    form.reset();
+    loginDialog.close();
+    await discoverAuth();
+    await refresh();
+  } catch (failure) {
+    error.textContent = failure.status === 401 ? "Invalid username or password." : failure.message;
+  } finally {
+    form.elements.password.value = "";
+    submit.disabled = false;
+  }
+});
+document.querySelector("#sign-out").addEventListener("click", async () => {
+  try {
+    await api("/api/v1/auth/logout", { method: "POST", body: {} });
+    authenticated = false;
+    for (const id of ["overview-cards", "overview-listeners", "overview-providers",
+      "routes-body", "tcp-body", "upstream-health", "deployment-list",
+      "cert-list", "revision-list", "audit-list"]) {
+      clear(document.getElementById(id));
+    }
+    lastRequests = null;
+    lastPollAt = 0;
+    await discoverAuth();
+    selectTab("tab-overview");
+  } catch (error) {
+    showFlash(error.message);
+  }
 });
 document.querySelector("#confirm-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -517,6 +594,6 @@ for (const tab of tabs) {
 }
 
 selectTab("tab-overview");
-refresh();
+discoverAuth().then(refresh).catch((error) => showFlash(error.message));
 pollTimer = window.setInterval(refresh, 5000);
 void pollTimer;

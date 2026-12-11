@@ -78,6 +78,7 @@ pub struct AdminState {
     /// Process start timestamp.
     pub started_at: OffsetDateTime,
     auth: AuthMaterial,
+    pub(crate) sessions: crate::session::Sessions,
 }
 
 impl fmt::Debug for AdminState {
@@ -108,6 +109,7 @@ impl AdminState {
         let auth = validate_admin_auth(&config)?;
         validate_dashboard(&dashboard, &config)?;
         Ok(Self {
+            sessions: crate::session::Sessions::new(&config)?,
             config_mutation: tokio::sync::Mutex::new(()),
             config,
             dashboard,

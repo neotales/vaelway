@@ -17,6 +17,10 @@ mod dns_config;
 mod secret_env;
 pub use dns_config::{AcmeDnsConfig, DnsProviderConfig};
 
+#[cfg(test)]
+#[path = "admin_auth_tests.rs"]
+mod admin_auth_tests;
+
 /// Top-level declarative configuration for Vaelway.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -123,6 +127,36 @@ impl VaelwayConfig {
 
     /// Resolves redaction markers against live credentials, never against public snapshots.
     pub fn preserve_redacted_secrets_from(&mut self, live: &VaelwayConfig) {
+        for user in &mut self.admin.users {
+            if user.password_hash.expose() == REDACTED_SENTINEL
+                && let Some(original) = live
+                    .admin
+                    .users
+                    .iter()
+                    .find(|old| old.username.eq_ignore_ascii_case(&user.username))
+            {
+                user.password_hash.clone_from(&original.password_hash);
+            }
+        }
+        if self
+            .admin
+            .session_secret
+            .as_ref()
+            .is_some_and(|s| s.expose() == REDACTED_SENTINEL)
+        {
+            self.admin
+                .session_secret
+                .clone_from(&live.admin.session_secret);
+        }
+        if let (Some(proxy), Some(original)) =
+            (&mut self.admin.trusted_proxy, &live.admin.trusted_proxy)
+            && proxy
+                .shared_secret
+                .as_ref()
+                .is_some_and(|s| s.expose() == REDACTED_SENTINEL)
+        {
+            proxy.shared_secret.clone_from(&original.shared_secret);
+        }
         if let (Some(dns), Some(original)) = (&mut self.acme.dns, &live.acme.dns) {
             dns.provider.preserve_secrets(&original.provider);
         }
@@ -1207,6 +1241,14 @@ pub enum AcmeChallengeType {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdminConfig {
+    /// Local dashboard accounts; passwords must be Argon2id PHC hashes.
+    pub users: Vec<AdminUserConfig>,
+    /// Persistent session signing secret; absent means sessions expire on restart.
+    pub session_secret: Option<SecretString>,
+    /// Session lifetime (60 seconds through 30 days).
+    pub session_ttl: ConfigDuration,
+    /// Explicitly trusted identity-forwarding proxy.
+    pub trusted_proxy: Option<TrustedProxyAuthConfig>,
     /// Enable the Admin HTTP server.
     pub enabled: bool,
     /// Bind address (defaults to loopback `127.0.0.1:9090`).
@@ -1226,6 +1268,10 @@ pub struct AdminConfig {
 impl Default for AdminConfig {
     fn default() -> Self {
         Self {
+            users: Vec::new(),
+            session_secret: None,
+            session_ttl: ConfigDuration::from_secs(8 * 3_600),
+            trusted_proxy: None,
             enabled: false,
             bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090),
             bearer_tokens: Vec::new(),
@@ -1235,6 +1281,95 @@ impl Default for AdminConfig {
             audit_log_path: None,
         }
     }
+}
+
+impl AdminConfig {
+    /// Validates local accounts, sessions, and trusted-proxy settings for embedding.
+    pub fn validate_auth_settings(&self) -> Result<(), Vec<ValidationIssue>> {
+        let mut issues = Vec::new();
+        validate_admin_sessions(self, &mut issues);
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            Err(issues)
+        }
+    }
+}
+
+/// A DB-less local administrator account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminUserConfig {
+    /// Printable, whitespace-free account name.
+    pub username: String,
+    /// Argon2id PHC password hash.
+    pub password_hash: SecretString,
+    /// Roles carried in signed session claims.
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+/// Trust boundary for an identity-forwarding reverse proxy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrustedProxyAuthConfig {
+    /// Enable proxy authentication.
+    pub enabled: bool,
+    /// Allowed direct peer networks; catch-all networks are forbidden.
+    pub trusted_cidrs: Vec<IpNet>,
+    /// Header carrying the authenticated username.
+    pub user_header: String,
+    /// Optional comma/whitespace-separated group header.
+    pub groups_header: Option<String>,
+    /// At least one of these groups must be present.
+    pub required_groups: Vec<String>,
+    /// Optional header carrying a shared credential.
+    pub shared_secret_header: Option<String>,
+    /// Shared credential, paired with its header.
+    pub shared_secret: Option<SecretString>,
+}
+
+impl Default for TrustedProxyAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trusted_cidrs: Vec::new(),
+            user_header: "X-Forwarded-User".to_owned(),
+            groups_header: None,
+            required_groups: Vec::new(),
+            shared_secret_header: None,
+            shared_secret: None,
+        }
+    }
+}
+
+/// Checks the strict Argon2id PHC structure without performing a password hash.
+pub fn is_argon2id_phc(value: &str) -> bool {
+    let parts: Vec<_> = value.split('$').collect();
+    if parts.len() != 6 || !parts[0].is_empty() || parts[1] != "argon2id" {
+        return false;
+    }
+    let number = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && s.parse::<u32>().is_ok_and(|n| n > 0)
+    };
+    if !parts[2].strip_prefix("v=").is_some_and(number) {
+        return false;
+    }
+    let params: Vec<_> = parts[3].split(',').collect();
+    if params.len() != 3
+        || !params
+            .iter()
+            .zip(["m=", "t=", "p="])
+            .all(|(p, prefix)| p.strip_prefix(prefix).is_some_and(number))
+    {
+        return false;
+    }
+    parts[4..].iter().all(|p| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    })
 }
 
 /// Embedded Web Dashboard UI settings.
@@ -2007,6 +2142,7 @@ fn validate_admin_and_dashboard(
     dashboard: &DashboardConfig,
     issues: &mut Vec<ValidationIssue>,
 ) {
+    validate_admin_sessions(admin, issues);
     if admin.enabled {
         for (i, token) in admin.bearer_tokens.iter().enumerate() {
             if token.expose().trim().is_empty() {
@@ -2019,12 +2155,15 @@ fn validate_admin_and_dashboard(
     }
     if admin.enabled {
         let is_loopback = admin.bind.ip().is_loopback();
-        let has_auth = !admin.bearer_tokens.is_empty() || admin.jwt.is_some();
+        let has_auth = !admin.bearer_tokens.is_empty()
+            || admin.jwt.is_some()
+            || !admin.users.is_empty()
+            || admin.trusted_proxy.as_ref().is_some_and(|p| p.enabled);
         if !is_loopback && !has_auth && !admin.allow_insecure_no_auth {
             issues.push(ValidationIssue::new(
                 "admin.bind",
                 format!(
-                    "refusing non-loopback admin bind '{}' without bearer_tokens, jwt, or allow_insecure_no_auth = true",
+                    "refusing non-loopback admin bind '{}' without bearer_tokens, jwt, users, trusted_proxy, or allow_insecure_no_auth = true",
                     admin.bind
                 ),
             ));
@@ -2065,6 +2204,84 @@ fn validate_admin_and_dashboard(
             "dashboard.base_path",
             "dashboard base_path must be a canonical non-root path outside reserved admin routes, even when disabled",
         ));
+    }
+}
+
+fn validate_admin_sessions(admin: &AdminConfig, issues: &mut Vec<ValidationIssue>) {
+    let mut names = std::collections::HashSet::new();
+    for (index, user) in admin.users.iter().enumerate() {
+        if user.username.is_empty()
+            || user.username.len() > 128
+            || !user
+                .username
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b':')
+            || !names.insert(user.username.to_ascii_lowercase())
+        {
+            issues.push(ValidationIssue::new(format!("admin.users[{index}].username"), "username must be unique (case-insensitive), 1..=128 printable ASCII characters without whitespace or ':'"));
+        }
+        if !is_argon2id_phc(user.password_hash.expose()) {
+            issues.push(ValidationIssue::new(format!("admin.users[{index}].password_hash"), "expected an Argon2id PHC hash, not plaintext or [REDACTED]; use vaelway auth hash-password / vaelway auth set-user"));
+        }
+    }
+    if admin
+        .session_secret
+        .as_ref()
+        .is_some_and(|s| s.expose().len() < 16 || s.expose() == REDACTED_SENTINEL)
+    {
+        issues.push(ValidationIssue::new(
+            "admin.session_secret",
+            "session secret must be at least 16 bytes and not [REDACTED]",
+        ));
+    }
+    if !(std::time::Duration::from_mins(1)..=std::time::Duration::from_hours(30 * 24))
+        .contains(&admin.session_ttl.as_duration())
+    {
+        issues.push(ValidationIssue::new(
+            "admin.session_ttl",
+            "session TTL must be between 60s and 30d",
+        ));
+    }
+    if let Some(proxy) = &admin.trusted_proxy
+        && proxy.enabled
+    {
+        if proxy.trusted_cidrs.is_empty()
+            || proxy.trusted_cidrs.iter().any(|net| net.prefix_len() == 0)
+        {
+            issues.push(ValidationIssue::new(
+                "admin.trusted_proxy.trusted_cidrs",
+                "explicit non-catch-all trusted networks are required",
+            ));
+        }
+        for (field, name) in [
+            ("user_header", Some(&proxy.user_header)),
+            ("groups_header", proxy.groups_header.as_ref()),
+            ("shared_secret_header", proxy.shared_secret_header.as_ref()),
+        ] {
+            if name.is_some_and(|s| http::header::HeaderName::from_bytes(s.as_bytes()).is_err()) {
+                issues.push(ValidationIssue::new(
+                    format!("admin.trusted_proxy.{field}"),
+                    "expected a non-empty HTTP header name",
+                ));
+            }
+        }
+        if proxy.shared_secret_header.is_some() != proxy.shared_secret.is_some()
+            || proxy
+                .shared_secret
+                .as_ref()
+                .is_some_and(|s| s.expose().is_empty() || s.expose() == REDACTED_SENTINEL)
+        {
+            issues.push(ValidationIssue::new(
+                "admin.trusted_proxy.shared_secret",
+                "pair a non-empty, non-redacted secret with shared_secret_header",
+            ));
+        }
+        if !proxy.required_groups.is_empty() && proxy.groups_header.is_none() {
+            issues.push(ValidationIssue::new(
+                "admin.trusted_proxy.groups_header",
+                "required_groups requires groups_header",
+            ));
+        }
     }
 }
 

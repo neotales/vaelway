@@ -627,11 +627,36 @@ fn schema_dns() -> Value {
 
 fn schema_defs_admin_and_observability() -> Value {
     json!({
+        "AdminUserConfig": {
+            "type": "object", "additionalProperties": false,
+            "required": ["username", "password_hash"],
+            "properties": {
+                "username": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-9;-~]+$"},
+                "password_hash": {"type": "string", "format": "password", "writeOnly": true, "pattern": "^\\$argon2id\\$"},
+                "roles": {"type": "array", "items": {"type": "string"}, "default": []}
+            }
+        },
+        "TrustedProxyAuthConfig": {
+            "type": "object", "additionalProperties": false,
+            "properties": {
+                "enabled": {"type": "boolean", "default": false},
+                "trusted_cidrs": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Direct peer CIDRs; /0 is forbidden."},
+                "user_header": {"type": "string", "minLength": 1, "default": "X-Forwarded-User"},
+                "groups_header": {"type": ["string", "null"], "default": null},
+                "required_groups": {"type": "array", "items": {"type": "string"}, "default": []},
+                "shared_secret_header": {"type": ["string", "null"], "default": null},
+                "shared_secret": {"type": ["string", "null"], "format": "password", "writeOnly": true, "default": null}
+            }
+        },
         "AdminConfig": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
                 "enabled": { "type": "boolean", "default": false },
+                "users": {"type": "array", "items": {"$ref": "#/$defs/AdminUserConfig"}, "default": []},
+                "session_secret": {"type": ["string", "null"], "format": "password", "writeOnly": true, "minLength": 16, "default": null},
+                "session_ttl": {"$ref": "#/$defs/ConfigDuration", "default": "8h", "description": "60s through 30d inclusive."},
+                "trusted_proxy": {"oneOf": [{"$ref": "#/$defs/TrustedProxyAuthConfig"}, {"type": "null"}], "default": null},
                 "bind": { "type": "string", "default": "127.0.0.1:9090" },
                 "bearer_tokens": { "type": "array", "items": { "type": "string", "format": "password" }, "default": [] },
                 "jwt": { "oneOf": [{ "$ref": "#/$defs/JwtAuthConfig" }, { "type": "null" }], "default": null },
