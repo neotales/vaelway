@@ -20,6 +20,7 @@ use crate::output;
 
 pub(crate) async fn run(args: &Cli) -> Result<u8> {
     match &args.command {
+        Command::Auth { command } => crate::auth_cmd::run(command, args.json),
         Command::Serve { source, log_level } => {
             Box::pin(serve(args, source, log_level.as_deref())).await
         }

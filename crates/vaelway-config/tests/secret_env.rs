@@ -77,3 +77,57 @@ fn literal_passwords_and_disabled_interpolation_are_preserved() {
         "${TOKEN:-fallback}"
     );
 }
+
+#[test]
+fn admin_hash_and_session_references_are_resolved_once_and_synced() {
+    const HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQxMjM0NTY3OA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.ucl");
+    fs::write(
+        &path,
+        r#"admin {
+        enabled = true;
+        session_secret = "${SESSION_SECRET}";
+        users = [{ username = "alice"; password_hash = "${PASSWORD_HASH}"; roles = ["admin"]; }];
+        trusted_proxy {
+            enabled = true;
+            trusted_cidrs = ["127.0.0.1/32"];
+            shared_secret_header = "X-Proxy-Secret";
+            shared_secret = "${PROXY_SECRET}";
+        }
+    }"#,
+    )
+    .unwrap();
+    let options = LoadOptions::for_file(&path)
+        .with_env_prefix(None)
+        .with_env_overrides([
+            ("PASSWORD_HASH", HASH),
+            ("SESSION_SECRET", "session$literal${not_expanded}"),
+            ("PROXY_SECRET", "proxy$literal${not_expanded}"),
+        ]);
+    let loaded = ConfigLoader::load(&options).unwrap();
+    assert_eq!(loaded.config.admin.users[0].password_hash.expose(), HASH);
+    assert_eq!(
+        loaded
+            .config
+            .admin
+            .session_secret
+            .as_ref()
+            .unwrap()
+            .expose(),
+        "session$literal${not_expanded}"
+    );
+    let fragment = loaded.to_config_patch("file", 100).fragment;
+    assert_eq!(fragment["admin"]["users"][0]["password_hash"], HASH);
+    assert_eq!(
+        fragment["admin"]["session_secret"],
+        "session$literal${not_expanded}"
+    );
+    assert_eq!(
+        fragment["admin"]["trusted_proxy"]["shared_secret"],
+        "proxy$literal${not_expanded}"
+    );
+    assert!(
+        ConfigLoader::load(&options.with_env_overrides(Vec::<(String, String)>::new())).is_err()
+    );
+}

@@ -15,7 +15,11 @@ use crate::cli::{Cli, Explain};
 use crate::client::Client;
 
 pub(crate) async fn run(args: &Cli, request: &Explain) -> Result<Value> {
-    let (config, origin) = if let Some(path) = &request.config {
+    let config_path = request
+        .config
+        .clone()
+        .or_else(crate::cli::default_config_path);
+    let (config, origin) = if let Some(path) = &config_path {
         (
             ConfigLoader::load(&LoadOptions::for_file(path))?.config,
             "file",

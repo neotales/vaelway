@@ -37,7 +37,7 @@ impl ConfigFormat {
     pub fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         match ext.as_str() {
-            "ucl" => Some(Self::Ucl),
+            "ucl" | "conf" => Some(Self::Ucl),
             "toml" => Some(Self::Toml),
             "yaml" | "yml" => Some(Self::Yaml),
             "json" => Some(Self::Json),
@@ -207,6 +207,9 @@ impl LoadedConfig {
 /// Failure returned by [`ConfigLoader`].
 #[derive(Debug, Error)]
 pub enum ConfigLoadError {
+    /// A surgical configuration edit failed without replacing the original file.
+    #[error("configuration edit error: {0}")]
+    Edit(String),
     /// Structured source filename and UCL line/column diagnostic.
     #[error("{0}")]
     Diagnostic(#[from] crate::ucl::UclError),
@@ -428,6 +431,35 @@ fn sync_secret_values(value: &mut Value, config: &mut VaelwayConfig) {
             *value = replacement;
         }
     }
+    if let Value::Map(root) = value
+        && let Some(Value::Map(admin)) = root.get_mut("admin")
+        && let Some(Value::Array(users)) = admin.get_mut("users")
+    {
+        for (raw, user) in users.iter_mut().zip(&config.admin.users) {
+            if let Value::Map(raw) = raw {
+                raw.insert(
+                    "password_hash".into(),
+                    Value::String(user.password_hash.expose().to_owned()),
+                );
+            }
+        }
+    }
+    if let Some(secret) = &config.admin.session_secret {
+        set(
+            value,
+            &["admin", "session_secret"],
+            Value::String(secret.expose().to_owned()),
+        );
+    }
+    if let Some(proxy) = &config.admin.trusted_proxy
+        && let Some(secret) = &proxy.shared_secret
+    {
+        set(
+            value,
+            &["admin", "trusted_proxy", "shared_secret"],
+            Value::String(secret.expose().to_owned()),
+        );
+    }
     set(
         value,
         &["admin", "bearer_tokens"],
@@ -464,6 +496,9 @@ fn expand_value_recursive(
     path: &str,
 ) -> Result<(), ConfigLoadError> {
     if path == "admin.bearer_tokens"
+        || path == "admin.users.password_hash"
+        || path == "admin.session_secret"
+        || path == "admin.trusted_proxy.shared_secret"
         || path == "acme.eab_hmac_key"
         || path.starts_with("acme.dns.")
             && matches!(

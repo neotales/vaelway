@@ -8,6 +8,16 @@ they do not restrict Admin API permissions.
 
 ## Local accounts
 
+Use `vaelway auth set-user alice --config vaelway.ucl` for a confirmed hidden
+Unix TTY prompt, or supply `--password-file`, `--password-env VAR`,
+`--password-stdin`, or `--generate`. `add-user` is an alias. `--roles` accepts
+comma-delimited/repeated values; omission preserves an existing user's roles
+or defaults a new user to `admin`. `list-users` never exposes hashes;
+`remove-user` fails on missing users unless `--if-exists` is given.
+`hash-password` accepts the same inputs and emits a PHC hash for dotenv/secret
+managers. `--generate` displays the random password once; protect its output.
+All commands support `--json`. Restart Vaelway after editing credentials.
+
 Configure `admin.users` with `username`, `password_hash`, and optional `roles`.
 Usernames are case-insensitively unique, 1–128 printable ASCII characters with no
 whitespace or colon. Only Argon2id PHC hashes are accepted, never plaintext.

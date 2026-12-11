@@ -83,6 +83,35 @@ impl VaelwayConfig {
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<(), Vec<ValidationIssue>> {
         let mut issues = Vec::new();
+        for (i, user) in self.admin.users.iter_mut().enumerate() {
+            secret_env::resolve(
+                &mut user.password_hash,
+                &format!("admin.users[{i}].password_hash"),
+                self.admin.enabled,
+                &lookup,
+                &mut issues,
+            );
+        }
+        if let Some(secret) = &mut self.admin.session_secret {
+            secret_env::resolve(
+                secret,
+                "admin.session_secret",
+                self.admin.enabled,
+                &lookup,
+                &mut issues,
+            );
+        }
+        if let Some(proxy) = &mut self.admin.trusted_proxy
+            && let Some(secret) = &mut proxy.shared_secret
+        {
+            secret_env::resolve(
+                secret,
+                "admin.trusted_proxy.shared_secret",
+                self.admin.enabled && proxy.enabled,
+                &lookup,
+                &mut issues,
+            );
+        }
         for (i, secret) in self.admin.bearer_tokens.iter_mut().enumerate() {
             secret_env::resolve(
                 secret,

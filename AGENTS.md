@@ -70,6 +70,27 @@ Workspace lints: `unsafe_code = "forbid"`, `edition = "2024"`, `rust-version = "
 
 ## Where to edit
 
+### Local dashboard credentials and file lookup
+
+- `vaelway auth set-user <USERNAME>` (alias `add-user`), `remove-user`,
+  `list-users`, and `hash-password` operate offline. Dispatch:
+  `crates/vaelway-cli/src/auth_cmd.rs`; surgical editor:
+  `crates/vaelway-config/src/edit.rs`. Reuse `vaelway_admin::password` helpers;
+  never add a raw `--password` argument. Password input is hidden Unix TTY,
+  file, env, stdin, or one-time generation; buffers are zeroized.
+- DB-less Argon2id hashes live in `admin.users`. `admin.session_secret`
+  persists cookie signatures across restarts; `admin.session_ttl` defaults to
+  `8h`. Vaelspire forwarding uses `admin.trusted_proxy` with explicit direct
+  peer CIDRs and sanitized identity headers. All these settings are startup-only.
+- Shared config lookup: explicit `--config`, `VAELWAY_CONFIG`, existing
+  `./vaelway.ucl`, existing `/etc/vaelway/vaelway.ucl` (Unix) or
+  `%ProgramData%\vaelway\etc\vaelway.ucl` (Windows, `C:\ProgramData` fallback).
+  With no existing default, `auth set-user` creates only `./vaelway.ucl`.
+- Never interpolate the raw file during editing. Preserve unrelated comments
+  in UCL/TOML and raw `${VAR}` references in every format. Validate syntax,
+  sync a unique sibling temp file, and atomically replace the original while
+  retaining permissions (new files are Unix `0600`).
+
 | Change | Start here |
 | --- | --- |
 | Config field or validation | `crates/vaelway-core/src/config.rs`, `dns_config.rs`, `schema.rs` |

@@ -936,6 +936,11 @@ impl<'a, 'ctx> Parser<'a, 'ctx> {
 
             self.scanner.skip_trivia()?;
             match self.scanner.peek() {
+                Some('[') => {
+                    let value = self.parse_value()?;
+                    deep_merge_entry(&mut map, key, value);
+                    self.consume_optional_terminator()?;
+                }
                 Some('=' | ':') => {
                     self.scanner.advance();
                     let value = self.parse_value()?;
