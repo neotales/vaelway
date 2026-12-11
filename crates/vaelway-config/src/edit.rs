@@ -319,7 +319,7 @@ fn tokens(text: &str) -> Result<Vec<Token>, ConfigLoadError> {
             i += 1;
             continue;
         }
-        if b[i] == b'#' || b[i..].starts_with(b"//") {
+        if b[i] == b'#' || (b[i..].starts_with(b"//") && (i == 0 || b[i - 1] != b':')) {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
@@ -376,7 +376,7 @@ fn tokens(text: &str) -> Result<Vec<Token>, ConfigLoadError> {
                 && !b[i].is_ascii_whitespace()
                 && !b"{}[]=;,:\"'#".contains(&b[i])
                 && !b[i..].starts_with(b"/*")
-                && !b[i..].starts_with(b"//")
+                && !(b[i..].starts_with(b"//") && (i == 0 || b[i - 1] != b':'))
             {
                 i += 1;
             }
@@ -395,43 +395,67 @@ fn tokens(text: &str) -> Result<Vec<Token>, ConfigLoadError> {
     Ok(out)
 }
 
-fn begins_statement(text: &str, ts: &[Token], i: usize, root_wrapped: bool) -> bool {
-    i == 0
-        || ts.get(i.wrapping_sub(1)).is_some_and(|prev| {
-            matches!(prev.symbol(), ";" | "}")
-                || (root_wrapped && i == 1)
-                || text[prev.end..ts[i].start].contains('\n')
-        })
+fn find_root_admin(ts: &[Token], root_wrapped: bool) -> Result<Option<usize>, ConfigLoadError> {
+    let mut admin = None;
+    let mut i = usize::from(root_wrapped);
+    while i < ts.len() && !(root_wrapped && ts[i].symbol() == "}") {
+        if matches!(ts[i].symbol(), ";" | ",") {
+            i += 1;
+            continue;
+        }
+        let key = i;
+        i += 1;
+        let mut labeled = false;
+        while i < ts.len() && !matches!(ts[i].symbol(), "{" | "[" | "=" | ":") {
+            labeled = true;
+            i += 1;
+        }
+        if ts.get(i).is_some_and(|t| matches!(t.symbol(), "=" | ":")) {
+            i += 1;
+        }
+        if !labeled && ts[key].text == "admin" && ts.get(i).is_some_and(|t| t.symbol() == "{") {
+            if admin.is_some() {
+                return Err(error("ambiguous duplicate admin blocks"));
+            }
+            admin = Some(i);
+        }
+        if ts.get(i).is_some_and(|t| matches!(t.symbol(), "{" | "[")) {
+            let mut depth = 0;
+            while i < ts.len() {
+                match ts[i].symbol() {
+                    "{" | "[" => depth += 1,
+                    "}" | "]" => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        } else {
+            let scalar = i;
+            i += 1;
+            if ts.get(scalar).is_some_and(|t| !t.quoted) {
+                let mut braces = 0;
+                while i < ts.len() && ts[i - 1].end == ts[i].start {
+                    match ts[i].symbol() {
+                        "{" => braces += 1,
+                        "}" if braces > 0 => braces -= 1,
+                        ";" | "," | "]" | "}" if braces == 0 => break,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    Ok(admin)
 }
 
 fn rewrite_ucl(text: &str, entries: &[Value]) -> Result<String, ConfigLoadError> {
     let ts = tokens(text)?;
     let root_wrapped = ts.first().is_some_and(|t| t.symbol() == "{");
-    let top_depth = i32::from(root_wrapped);
-    let mut depth = 0;
-    let mut admin = None;
-    for (i, t) in ts.iter().enumerate() {
-        if depth == top_depth && begins_statement(text, &ts, i, root_wrapped) && t.text == "admin" {
-            let mut next = i + 1;
-            if ts
-                .get(next)
-                .is_some_and(|t| t.symbol() == "=" || t.symbol() == ":")
-            {
-                next += 1;
-            }
-            if ts.get(next).is_some_and(|t| t.symbol() == "{") {
-                if admin.is_some() {
-                    return Err(error("ambiguous duplicate admin blocks"));
-                }
-                admin = Some(next);
-            }
-        }
-        match t.symbol() {
-            "{" | "[" => depth += 1,
-            "}" | "]" => depth -= 1,
-            _ => {}
-        }
-    }
+    let admin = find_root_admin(&ts, root_wrapped)?;
     // JSON strings/objects are also valid UCL.
     let assignment = format!(
         "users = {};",
@@ -526,6 +550,7 @@ mod tests {
     fn labeled_admin_sections_are_not_root_admin() {
         for section in [
             "services \"admin\" { note = \"unchanged\"; }",
+            "services\n\"admin\" { note = \"unchanged\"; }",
             "services admin { note = \"unchanged\"; }",
             "routes \"admin\" { note = \"unchanged\"; }",
         ] {
