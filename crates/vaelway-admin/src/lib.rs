@@ -1,11 +1,14 @@
 //! Admin REST API, `OpenAPI` 3.1 specification, auth, audit logging, and embedded Dashboard UI for Vaelway.
 
 pub mod auth;
+mod auth_routes;
 mod dashboard;
 mod error;
 pub mod openapi;
+pub mod password;
 mod routes;
 pub mod server;
+mod session;
 pub mod state;
 
 pub use auth::{AdminActor, AuthMaterial, AuthMode, RequestMeta};

@@ -7,6 +7,9 @@ use crate::VERSION;
 
 /// Every path documented by [`build_openapi_spec`].
 pub const DOCUMENTED_PATHS: &[&str] = &[
+    "/api/v1/auth/me",
+    "/api/v1/auth/login",
+    "/api/v1/auth/logout",
     "/healthz",
     "/readyz",
     "/metrics",
@@ -51,6 +54,7 @@ pub fn build_openapi_spec() -> Value {
     insert_deployment_paths(&mut paths);
     insert_cert_and_audit_paths(&mut paths);
     insert_resource_paths(&mut paths);
+    insert_auth_paths(&mut paths);
 
     json!({
         "openapi": "3.1.0",
@@ -63,6 +67,7 @@ pub fn build_openapi_spec() -> Value {
         },
         "servers": [{ "url": "/" }],
         "tags": [
+            { "name": "auth" },
             { "name": "health" },
             { "name": "status" },
             { "name": "config" },
@@ -74,9 +79,76 @@ pub fn build_openapi_spec() -> Value {
         "components": components(),
         "security": [
             { "bearerAuth": [] },
-            { "apiKeyAuth": [] }
+            { "apiKeyAuth": [] },
+            { "sessionAuth": [] }
         ]
     })
+}
+
+fn insert_auth_paths(paths: &mut Map<String, Value>) {
+    let actor = json!({"type": "object", "required": ["id", "auth_kind"], "properties": {
+        "id": {"type": "string"}, "auth_kind": {"type": "string"}
+    }});
+    let mut me = public_op(
+        "authMe",
+        "Discover authentication methods and current identity.",
+        ok_json(
+            "Current identity (null when unauthenticated).",
+            json!({"type": "object", "required": ["authenticated", "actor", "methods"], "properties": {
+                "authenticated": {"type": "boolean"}, "actor": {"oneOf": [actor, {"type": "null"}]},
+                "methods": {"type": "object", "properties": {
+                    "password": {"type": "boolean"}, "bearer": {"type": "boolean"}, "jwt": {"type": "boolean"},
+                    "trusted_proxy": {"type": "boolean"}, "no_auth": {"type": "boolean"}
+                }}
+            }}),
+        ),
+    );
+    me["description"] = json!(
+        "Public discovery; optional bearer, cookie, or trusted-proxy credentials are evaluated without returning 401."
+    );
+    me["tags"] = json!(["auth"]);
+    paths.insert("/api/v1/auth/me".into(), json!({"get": me}));
+    let mut login = public_op(
+        "authLogin",
+        "Sign in with an Argon2id local account.",
+        ok_json(
+            "Session created; HttpOnly SameSite=Strict cookie returned.",
+            json!({"type": "object", "required": ["ok", "actor", "expires_at"], "properties": {
+                "ok": {"const": true}, "actor": actor, "expires_at": {"type": "string", "format": "date-time"}
+            }}),
+        ),
+    );
+    login["requestBody"] = json!({"required": true, "content": {"application/json": {"schema": {
+        "type": "object", "required": ["username", "password"], "properties": {
+            "username": {"type": "string"}, "password": {"type": "string", "format": "password", "writeOnly": true}
+        }
+    }}}});
+    login["responses"]["200"]["headers"] = json!({"Set-Cookie": {"description": "vaelway_session; Secure on HTTPS or trusted HTTPS forwarding.", "schema": {"type": "string"}}});
+    login["responses"]["401"] = error_response("Invalid credentials.");
+    login["responses"]["404"] = error_response("Password authentication is not configured.");
+    login["responses"]["429"] = error_response("Per-peer login attempt limit exceeded.");
+    login["responses"]["429"]["headers"] = json!({"Retry-After": {"schema": {"type": "integer"}, "description": "Retry after 60 seconds."}});
+    login["tags"] = json!(["auth"]);
+    paths.insert("/api/v1/auth/login".into(), json!({"post": login}));
+    let mut logout = public_op(
+        "authLogout",
+        "Revoke the current session and clear its cookie.",
+        ok_json(
+            "Logged out.",
+            json!({"type": "object", "properties": {"ok": {"const": true}}}),
+        ),
+    );
+    logout["description"] = json!(
+        "Valid session cookies require a non-empty X-Vaelway-Requested-With header. Sec-Fetch-Site, when supplied, must be same-origin or none. The same CSRF rule applies to all cookie-authenticated mutations."
+    );
+    logout["parameters"] =
+        json!([{"name": "X-Vaelway-Requested-With", "in": "header", "schema": {"type": "string"}}]);
+    logout["responses"]["403"] = error_response("Missing or invalid CSRF headers.");
+    logout["responses"]["503"] =
+        error_response("Revocation capacity exhausted; session was not cleared.");
+    logout["responses"]["200"]["headers"] = json!({"Set-Cookie": {"schema": {"type": "string"}, "description": "Clears vaelway_session."}});
+    logout["tags"] = json!(["auth"]);
+    paths.insert("/api/v1/auth/logout".into(), json!({"post": logout}));
 }
 
 fn insert_resource_paths(paths: &mut Map<String, Value>) {
@@ -422,6 +494,10 @@ fn components() -> Value {
     schemas.insert("VaelwayConfig".to_owned(), config);
     json!({
         "securitySchemes": {
+            "sessionAuth": {
+                "type": "apiKey", "in": "cookie", "name": "vaelway_session",
+                "description": "Signed session. Mutations require X-Vaelway-Requested-With and same-origin Sec-Fetch-Site when present."
+            },
             "bearerAuth": {
                 "type": "http",
                 "scheme": "bearer",
@@ -772,7 +848,7 @@ fn deployment_and_cert_schemas() -> Map<String, Value> {
 }
 
 fn security() -> Value {
-    json!([{ "bearerAuth": [] }, { "apiKeyAuth": [] }])
+    json!([{ "bearerAuth": [] }, { "apiKeyAuth": [] }, { "sessionAuth": [] }])
 }
 
 #[allow(clippy::needless_pass_by_value)]

@@ -63,7 +63,7 @@ log currently require filesystem storage.
 - **Certificates.** RFC 8555 ACME `http-01`, `tls-alpn-01`, and `dns-01`. Built-in DNS providers: Cloudflare, Porkbun, AWS Route53, Azure DNS, Google Cloud DNS. EAB for ZeroSSL, Google Trust Services, and Sectigo. Local Dev CA (`neotales-x509`). Atomic filesystem store, private keys mode `0600`, optional `neotales-age` encryption. `VaelguardStore` is a documented seam only.
 - **Blue/green.** Named slots, canary weights, header/cookie pinning, health-gated promotion, automatic error-rate and consecutive-failure rollback, immutable revision ledger, whole-config rollback.
 - **Docker labels.** Live `vaelway.*` discovery. A missing daemon degrades the provider; it does not stop the process.
-- **Admin and dashboard.** Optional Admin REST API (OpenAPI 3.1), Bearer or Ed25519 JWT auth, tamper-evident `vaelx-audit` hash chain, CSP-hardened dashboard at `/ui` in the same binary.
+- **Admin and dashboard.** Optional Admin REST API (OpenAPI 3.1), Bearer, Ed25519 JWT, DB-less Argon2id accounts, or trusted-proxy auth, tamper-evident `vaelx-audit` hash chain, CSP-hardened dashboard at `/ui` in the same binary. See [dashboard authentication](docs/DASHBOARD-AUTH.md).
 - **Observability.** Prometheus `/metrics`, W3C `traceparent` plus OTLP/HTTP export, rotating access and error logs.
 - **Agent and human CLI.** `--json` on every command. `vaelway schema` (JSON Schema 2020-12 and OpenAPI 3.1). `vaelway explain` dry-run route debugger. `vaelway doctor`.
 

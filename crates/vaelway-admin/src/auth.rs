@@ -1,7 +1,7 @@
 //! Authentication middleware for the admin API.
 //!
-//! Supports unauthenticated loopback mode, constant-time bearer / `API` key comparison, and
-//! stateless `Ed25519` `JWT` verification via `vaelx-auth-verify`.
+//! Supports permitted no-auth mode, constant-time bearer / `API` key comparison,
+//! `Ed25519` `JWT` verification, signed local sessions, and trusted identity proxies.
 
 use std::net::SocketAddr;
 
@@ -22,20 +22,20 @@ use crate::error::ApiError;
 use crate::state::AdminState;
 
 /// Identifies the principal responsible for an admin request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct AdminActor {
     /// Principal identifier for audit and revision records.
     pub id: String,
-    /// Authentication mechanism used by the principal (`bearer`, `api_key`, `jwt`, or `none`).
+    /// Mechanism (`bearer`, `api_key`, `jwt`, `session`, `trusted_proxy`, or `none`).
     pub auth_kind: String,
 }
 
 /// Whether admin requests must present credentials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthMode {
-    /// No bearer tokens and no `JWT` verifier are configured, and no-auth is permitted.
+    /// No credentials are configured, and no-auth is permitted.
     None,
-    /// Bearer tokens and/or `JWT` verification are required on `/api/v1/*`.
+    /// Configured credentials are required on protected admin endpoints.
     Required,
 }
 
@@ -80,7 +80,7 @@ pub(crate) enum AuthFailure {
 }
 
 impl AuthFailure {
-    fn into_api_error(self) -> ApiError {
+    pub(crate) fn into_api_error(self) -> ApiError {
         match self {
             Self::Unauthorized => ApiError::unauthorized("authentication required"),
             Self::Forbidden(message) => ApiError::forbidden(message),
@@ -93,6 +93,8 @@ impl AuthFailure {
 pub fn permits_no_auth(config: &AdminConfig) -> bool {
     config.bearer_tokens.is_empty()
         && config.jwt.is_none()
+        && config.users.is_empty()
+        && !config.trusted_proxy.as_ref().is_some_and(|p| p.enabled)
         && (config.bind.ip().is_loopback() || config.allow_insecure_no_auth)
 }
 
@@ -117,16 +119,32 @@ pub fn matches_static_token(config: &AdminConfig, token: &str) -> bool {
 ///
 /// Returns [`VaelwayError::Auth`] when `JWT` settings are present but the inline `JWKS` document
 /// is missing or invalid, or when a non-loopback bind has neither credentials nor
-/// `allow_insecure_no_auth`.
+/// `allow_insecure_no_auth`. Returns [`VaelwayError::Validation`] for invalid account,
+/// session, or trusted-proxy settings.
 pub fn validate_admin_auth(config: &AdminConfig) -> Result<AuthMaterial, VaelwayError> {
+    config
+        .validate_auth_settings()
+        .map_err(VaelwayError::Validation)?;
+    if config
+        .users
+        .iter()
+        .any(|user| !crate::password::is_valid_argon2id_phc(user.password_hash.expose()))
+    {
+        return Err(VaelwayError::Auth(
+            "admin.users requires supported Argon2id v19 PHC hashes".to_owned(),
+        ));
+    }
     let (verifier, required_scopes) = match &config.jwt {
         Some(jwt) => (Some(build_verifier(jwt)?), jwt.required_scopes.clone()),
         None => (None, Vec::new()),
     };
-    let has_credentials = !config.bearer_tokens.is_empty() || verifier.is_some();
+    let has_credentials = !config.bearer_tokens.is_empty()
+        || verifier.is_some()
+        || !config.users.is_empty()
+        || config.trusted_proxy.as_ref().is_some_and(|p| p.enabled);
     if !has_credentials && !permits_no_auth(config) {
         return Err(VaelwayError::Auth(
-            "admin API refuses unauthenticated non-loopback bind; configure bearer_tokens or jwt, or set allow_insecure_no_auth".to_owned(),
+            "admin API refuses unauthenticated non-loopback bind; configure bearer_tokens, jwt, users, or trusted_proxy, or set allow_insecure_no_auth".to_owned(),
         ));
     }
     let mode = if has_credentials {
@@ -192,7 +210,12 @@ pub(crate) async fn enforce(
 
     let peer_ip = peer_ip(&request);
     let trace = trace_from_headers(request.headers());
-    match authenticate_request(state.as_ref(), request.headers()) {
+    match authenticate_request(
+        state.as_ref(),
+        request.headers(),
+        &method,
+        peer_addr(&request),
+    ) {
         Ok(actor) => {
             let meta = RequestMeta {
                 actor: actor.clone(),
@@ -223,7 +246,10 @@ fn is_public_path(state: &AdminState, path: &str) -> bool {
     if !vaelway_core::config::normalize_http_path_strict(path).is_ok_and(|p| p == path) {
         return false;
     }
-    if path == "/healthz" || path == "/readyz" {
+    if matches!(
+        path,
+        "/healthz" | "/readyz" | "/api/v1/auth/me" | "/api/v1/auth/login" | "/api/v1/auth/logout"
+    ) {
         return true;
     }
     if crate::dashboard::mount_paths(&state.dashboard).is_some_and(|paths| {
@@ -247,6 +273,12 @@ fn is_metrics_path(state: &AdminState, path: &str) -> bool {
 fn metrics_open_on_this_bind(state: &AdminState) -> bool {
     state.config.bearer_tokens.is_empty()
         && state.config.jwt.is_none()
+        && state.config.users.is_empty()
+        && !state
+            .config
+            .trusted_proxy
+            .as_ref()
+            .is_some_and(|p| p.enabled)
         && (permits_no_auth(&state.config) || state.config.bind.ip().is_loopback())
 }
 
@@ -269,17 +301,105 @@ fn is_mutating(method: &Method) -> bool {
     )
 }
 
-fn authenticate_request(
+pub(crate) fn authenticate_request(
     state: &AdminState,
     headers: &HeaderMap,
+    method: &Method,
+    peer: Option<std::net::IpAddr>,
 ) -> Result<AdminActor, AuthFailure> {
-    if state.auth().mode() == AuthMode::None {
+    if let Some(presented) = presented_credential(headers) {
+        return authenticate_credential(&state.config, state.auth(), &presented);
+    }
+    if let Some(token) = crate::session::cookie(headers) {
+        let claims = state
+            .sessions
+            .verify(token)
+            .ok_or(AuthFailure::Unauthorized)?;
+        if is_mutating(method) {
+            check_csrf(headers)?;
+        }
+        return Ok(AdminActor {
+            id: format!("user:{}", claims.sub),
+            auth_kind: "session".to_owned(),
+        });
+    }
+    if let Some(proxy) = &state.config.trusted_proxy
+        && proxy.enabled
+        && peer.is_some_and(|ip| proxy.trusted_cidrs.iter().any(|net| net.contains(&ip)))
+    {
+        if let Some(name) = &proxy.shared_secret_header {
+            let supplied = headers
+                .get(name)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or_default();
+            let expected = proxy
+                .shared_secret
+                .as_ref()
+                .ok_or(AuthFailure::Unauthorized)?;
+            if !bool::from(
+                Sha256::digest(supplied.as_bytes())
+                    .as_slice()
+                    .ct_eq(Sha256::digest(expected.expose().as_bytes()).as_slice()),
+            ) {
+                return Err(AuthFailure::Unauthorized);
+            }
+        }
+        if let Some(user) = headers
+            .get(&proxy.user_header)
+            .and_then(|h| h.to_str().ok())
+            && !user.is_empty()
+            && user.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+        {
+            let groups = proxy
+                .groups_header
+                .as_ref()
+                .and_then(|name| headers.get(name))
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or_default();
+            if !proxy.required_groups.is_empty()
+                && !groups
+                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .any(|g| proxy.required_groups.iter().any(|required| required == g))
+            {
+                return Err(AuthFailure::Forbidden(
+                    "required proxy group is missing".to_owned(),
+                ));
+            }
+            return Ok(AdminActor {
+                id: format!("proxy:{user}"),
+                auth_kind: "trusted_proxy".to_owned(),
+            });
+        }
+    }
+    if permits_no_auth(&state.config) {
         return Ok(anonymous_actor());
     }
-    let Some(presented) = presented_credential(headers) else {
-        return Err(AuthFailure::Unauthorized);
-    };
-    authenticate_credential(&state.config, state.auth(), &presented)
+    Err(AuthFailure::Unauthorized)
+}
+
+pub(crate) fn check_csrf(headers: &HeaderMap) -> Result<(), AuthFailure> {
+    let requested = headers
+        .get("x-vaelway-requested-with")
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|h| !h.trim().is_empty());
+    let same_origin = headers
+        .get("sec-fetch-site")
+        .is_none_or(|h| h == "same-origin" || h == "none");
+    if requested && same_origin {
+        Ok(())
+    } else {
+        Err(AuthFailure::Forbidden(
+            "session requests require X-Vaelway-Requested-With and same-origin fetch context"
+                .to_owned(),
+        ))
+    }
+}
+
+pub(crate) fn peer_addr(request: &Request) -> Option<std::net::IpAddr> {
+    request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip())
 }
 
 fn anonymous_actor() -> AdminActor {

@@ -17,6 +17,8 @@
       </div>
     </div>
     <div class="top-actions">
+      <span id="identity" class="status-pill" hidden></span>
+      <button type="button" id="sign-out" hidden>Sign out</button>
       <p id="connection-status" class="status-pill" role="status">Connecting</p>
       <button type="button" id="token-button">API token</button>
     </div>
@@ -109,6 +111,22 @@
       <div class="dialog-actions">
         <button type="button" id="token-clear" value="clear">Clear</button>
         <button type="submit" value="save">Save token</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="login-dialog" aria-labelledby="login-title">
+    <form id="login-form">
+      <h2 id="login-title">Sign in</h2>
+      <label>Username
+        <input name="username" autocomplete="username" required maxlength="128">
+      </label>
+      <label>Password
+        <input name="password" type="password" autocomplete="current-password" required>
+      </label>
+      <p id="login-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" id="login-token" hidden>Use API token</button>
+        <button type="submit">Sign in</button>
       </div>
     </form>
   </dialog>

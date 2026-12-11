@@ -831,7 +831,401 @@ async fn concurrent_if_match_writers_do_not_lose_updates() {
     harness.shutdown().await;
 }
 
+fn password_admin() -> AdminConfig {
+    use vaelway_core::config::AdminUserConfig;
+    AdminConfig {
+        enabled: true,
+        users: vec![AdminUserConfig {
+            username: "admin".into(),
+            password_hash: vaelway_admin::password::hash_password("correct-password")
+                .unwrap()
+                .into(),
+            roles: vec!["admin".into()],
+        }],
+        session_secret: Some("persistent-session-signing-secret".into()),
+        ..AdminConfig::default()
+    }
+}
+
+fn proxy_admin() -> AdminConfig {
+    use vaelway_core::config::TrustedProxyAuthConfig;
+    AdminConfig {
+        enabled: true,
+        trusted_proxy: Some(TrustedProxyAuthConfig {
+            enabled: true,
+            trusted_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            groups_header: Some("X-Forwarded-Groups".into()),
+            required_groups: vec!["admins".into()],
+            shared_secret_header: Some("X-Proxy-Secret".into()),
+            shared_secret: Some("proxy-secret".into()),
+            ..TrustedProxyAuthConfig::default()
+        }),
+        ..AdminConfig::default()
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end session lifecycle with negative CSRF and credential cases"
+)]
+async fn password_login_session_cookie_csrf_and_logout() {
+    let harness = Harness::start(false, password_admin(), DashboardConfig::default()).await;
+    let me = harness.get("/api/v1/auth/me").await;
+    assert_eq!(me.json["authenticated"], false);
+    assert_eq!(me.json["methods"]["password"], true);
+    assert_eq!(harness.get("/metrics").await.status, 401);
+    for (username, password) in [("admin", "wrong"), ("unknown", "correct-password")] {
+        let result = harness
+            .send(
+                "POST",
+                "/api/v1/auth/login",
+                &json!({"username": username, "password": password}),
+            )
+            .await;
+        assert_eq!(result.status, 401);
+    }
+    let login = harness
+        .client
+        .post(format!("{}/api/v1/auth/login", harness.base))
+        .header("x-forwarded-proto", "https")
+        .json(&json!({"username": "ADMIN", "password": "correct-password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status().as_u16(), 200);
+    let set_cookie = login.headers()["set-cookie"].to_str().unwrap();
+    assert!(set_cookie.starts_with("vaelway_session="));
+    for attribute in [
+        "; HttpOnly",
+        "; SameSite=Strict",
+        "; Path=/",
+        "; Max-Age=28800",
+        "; Secure",
+    ] {
+        assert!(set_cookie.contains(attribute), "{set_cookie}");
+    }
+    let cookie = set_cookie.split(';').next().unwrap().to_owned();
+    let body: Value = login.json().await.unwrap();
+    assert_eq!(body["actor"]["id"], "user:admin");
+    assert!(body["expires_at"].as_str().unwrap().ends_with('Z'));
+    let status = harness
+        .request(
+            "GET",
+            "/api/v1/status",
+            None,
+            Some(("cookie", &cookie)),
+            None,
+        )
+        .await;
+    assert_eq!(status.status, 200);
+    let me = harness
+        .request(
+            "GET",
+            "/api/v1/auth/me",
+            None,
+            Some(("cookie", &cookie)),
+            None,
+        )
+        .await;
+    assert_eq!(me.json["authenticated"], true);
+    assert_eq!(me.json["actor"]["auth_kind"], "session");
+    assert_eq!(
+        harness
+            .request(
+                "POST",
+                "/api/v1/config/reload",
+                None,
+                Some(("cookie", &cookie)),
+                Some("{}".into())
+            )
+            .await
+            .status,
+        403
+    );
+    for site in [
+        Some("cross-site"),
+        Some("same-site"),
+        Some("same-origin"),
+        Some("none"),
+        None,
+    ] {
+        let mut request = harness
+            .client
+            .post(format!("{}/api/v1/config/reload", harness.base))
+            .header("cookie", &cookie)
+            .header("x-vaelway-requested-with", "dashboard")
+            .json(&json!({}));
+        if let Some(site) = site {
+            request = request.header("sec-fetch-site", site);
+        }
+        let result = request.send().await.unwrap();
+        assert_eq!(
+            result.status().as_u16(),
+            if matches!(site, Some("cross-site" | "same-site")) {
+                403
+            } else {
+                200
+            }
+        );
+    }
+    // Credentials take priority over cookies, even if the supplied token is wrong.
+    let priority = harness
+        .request(
+            "GET",
+            "/api/v1/status",
+            Some("wrong"),
+            Some(("cookie", &cookie)),
+            None,
+        )
+        .await;
+    assert_eq!(priority.status, 401);
+    let mut tampered = cookie.clone();
+    tampered.push('a');
+    assert_eq!(
+        harness
+            .request(
+                "GET",
+                "/api/v1/status",
+                None,
+                Some(("cookie", &tampered)),
+                None
+            )
+            .await
+            .status,
+        401
+    );
+    let no_csrf = harness
+        .request(
+            "POST",
+            "/api/v1/auth/logout",
+            None,
+            Some(("cookie", &cookie)),
+            None,
+        )
+        .await;
+    assert_eq!(no_csrf.status, 403);
+    let logout = harness
+        .client
+        .post(format!("{}/api/v1/auth/logout", harness.base))
+        .header("cookie", &cookie)
+        .header("x-vaelway-requested-with", "dashboard")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status().as_u16(), 200);
+    assert!(
+        logout.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    assert_eq!(
+        harness
+            .request(
+                "GET",
+                "/api/v1/status",
+                None,
+                Some(("cookie", &cookie)),
+                None
+            )
+            .await
+            .status,
+        401
+    );
+    let audit = harness
+        .state
+        .audit
+        .query_with(&vaelx_audit_core::AuditQuery::new())
+        .await
+        .unwrap();
+    let records = serde_json::to_string(&audit.records).unwrap();
+    assert!(records.contains("auth.login"));
+    assert!(records.contains("auth.logout"));
+    assert!(!records.contains("correct-password"));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_rate_limit_blocks_excessive_attempts() {
+    let harness = Harness::start(false, password_admin(), DashboardConfig::default()).await;
+    for _ in 0..10 {
+        assert_eq!(
+            harness
+                .send(
+                    "POST",
+                    "/api/v1/auth/login",
+                    &json!({"username": "unknown", "password": "wrong"})
+                )
+                .await
+                .status,
+            401
+        );
+    }
+    let response = harness
+        .client
+        .post(format!("{}/api/v1/auth/login", harness.base))
+        .json(&json!({"username": "admin", "password": "correct-password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 429);
+    assert_eq!(response.headers()["retry-after"], "60");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn trusted_proxy_auth_enforces_cidr_shared_secret_and_groups() {
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt as _;
+    let harness = Harness::start(false, proxy_admin(), DashboardConfig::default()).await;
+    assert_eq!(harness.get("/api/v1/status").await.status, 401);
+    assert_eq!(harness.get("/metrics").await.status, 401);
+    for (peer, secret, groups, expected) in [
+        (
+            Some("127.0.0.1:1234"),
+            Some("proxy-secret"),
+            Some("users, admins"),
+            200,
+        ),
+        (
+            Some("198.51.100.10:1234"),
+            Some("proxy-secret"),
+            Some("admins"),
+            401,
+        ),
+        (None, Some("proxy-secret"), Some("admins"), 401),
+        (Some("127.0.0.1:1234"), None, Some("admins"), 401),
+        (Some("127.0.0.1:1234"), Some("wrong"), Some("admins"), 401),
+        (Some("127.0.0.1:1234"), Some("proxy-secret"), None, 403),
+        (
+            Some("127.0.0.1:1234"),
+            Some("proxy-secret"),
+            Some("notadmins"),
+            403,
+        ),
+    ] {
+        let mut request = Request::builder()
+            .uri("/api/v1/auth/me")
+            .header("X-Forwarded-User", "alice");
+        if let Some(secret) = secret {
+            request = request.header("X-Proxy-Secret", secret);
+        }
+        if let Some(groups) = groups {
+            request = request.header("X-Forwarded-Groups", groups);
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        if let Some(peer) = peer {
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(peer.parse::<std::net::SocketAddr>().unwrap()));
+        }
+        let mut protected = Request::builder()
+            .uri("/api/v1/status")
+            .body(Body::empty())
+            .unwrap();
+        *protected.headers_mut() = request.headers().clone();
+        *protected.extensions_mut() = request.extensions().clone();
+        let router = vaelway_admin::build_router(harness.state.clone());
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(protected)
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            expected
+        );
+        let me = router.oneshot(request).await.unwrap();
+        let bytes = axum::body::to_bytes(me.into_body(), 8192).await.unwrap();
+        let me: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(me["authenticated"], expected == 200);
+        if expected == 200 {
+            assert_eq!(me["actor"]["id"], "proxy:alice");
+            assert_eq!(me["actor"]["auth_kind"], "trusted_proxy");
+        }
+    }
+    assert_eq!(
+        harness
+            .send(
+                "POST",
+                "/api/v1/auth/login",
+                &json!({"username": "admin", "password": "anything"})
+            )
+            .await
+            .status,
+        404
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn redacted_config_put_preserves_user_password_hashes_session_and_proxy_secrets() {
+    let mut admin = password_admin();
+    admin.trusted_proxy = proxy_admin().trusted_proxy;
+    let harness = Harness::start(false, admin.clone(), DashboardConfig::default()).await;
+    harness.runtime.config.lock().unwrap().admin = admin.clone();
+    let login = harness
+        .client
+        .post(format!("{}/api/v1/auth/login", harness.base))
+        .json(&json!({"username": "admin", "password": "correct-password"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let config = harness
+        .request(
+            "GET",
+            "/api/v1/config",
+            None,
+            Some(("cookie", &cookie)),
+            None,
+        )
+        .await;
+    assert_eq!(config.status, 200);
+    for path in [
+        "/admin/users/0/password_hash",
+        "/admin/session_secret",
+        "/admin/trusted_proxy/shared_secret",
+    ] {
+        assert_eq!(config.json.pointer(path).unwrap(), "[REDACTED]");
+    }
+    let response = harness
+        .client
+        .put(format!("{}/api/v1/config", harness.base))
+        .header("cookie", cookie)
+        .header("x-vaelway-requested-with", "dashboard")
+        .json(&config.json)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "{}",
+        response.text().await.unwrap()
+    );
+    {
+        let live = harness.runtime.config.lock().unwrap();
+        assert_eq!(
+            live.admin.users[0].password_hash.expose(),
+            admin.users[0].password_hash.expose()
+        );
+        assert_eq!(live.admin.session_secret, admin.session_secret);
+        assert_eq!(live.admin.trusted_proxy, admin.trusted_proxy);
+    }
+    harness.shutdown().await;
+}
+
 struct Harness {
+    state: Arc<AdminState>,
     base: String,
     client: reqwest::Client,
     ready: Arc<AtomicBool>,
@@ -929,10 +1323,10 @@ impl Harness {
         )
         .expect("admin state");
         let (tx, rx) = watch::channel(false);
-        let (addr, handle) = AdminServer::start(Arc::new(state), rx)
-            .await
-            .expect("start");
+        let state = Arc::new(state);
+        let (addr, handle) = AdminServer::start(state.clone(), rx).await.expect("start");
         Self {
+            state,
             runtime,
             listening,
             base: format!("http://{addr}"),

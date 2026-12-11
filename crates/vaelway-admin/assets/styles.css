@@ -51,6 +51,9 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
+#login-error { color: var(--crit); min-height: 1.45em; }
+#identity { max-width: 24ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 body {
   margin: 0;
