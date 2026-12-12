@@ -1,21 +1,35 @@
 const TOKEN_KEY = "vaelway.admin.token";
 const DEFAULT_THEME = "graphite-copper";
+const LIGHT_THEMES = [
+  "porcelain-copper",
+  "alabaster-amethyst",
+  "high-contrast-light",
+  "spring-blossom",
+  "summer-solstice",
+  "storybook-chronicle",
+];
 const THEMES = [
+  ...LIGHT_THEMES,
   DEFAULT_THEME,
-  "porcelain-light",
   "obsidian-forge",
   "shades-of-jade",
   "obsidian-silver",
   "system",
   "obsidian-amethyst",
-  "alabaster-amethyst",
   "high-contrast-dark",
-  "high-contrast-light",
+  "winter-yuletide",
+  "autumn-harvest",
+  "hd2d-chronicle",
+  "starforge-hud",
 ];
 const colorPreference = matchMedia("(prefers-color-scheme: dark)");
 let theme = DEFAULT_THEME;
 try {
   theme = localStorage.getItem("vael-theme") || DEFAULT_THEME;
+  if (theme === "porcelain-light") {
+    theme = "porcelain-copper";
+    localStorage.setItem("vael-theme", theme);
+  }
 } catch {
   /* Storage may be disabled. */
 }
@@ -25,14 +39,12 @@ function applyTheme() {
     theme === "system"
       ? colorPreference.matches
         ? DEFAULT_THEME
-        : "porcelain-light"
+        : "porcelain-copper"
       : theme;
   document.documentElement.setAttribute("data-vael-theme", selected);
   document.documentElement.setAttribute(
     "data-theme",
-    selected.endsWith("light") || selected === "alabaster-amethyst"
-      ? "light"
-      : "dark",
+    LIGHT_THEMES.includes(selected) ? "light" : "dark",
   );
   const select = document.querySelector("#theme-select");
   if (select) select.value = theme;
