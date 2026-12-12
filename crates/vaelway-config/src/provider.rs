@@ -341,8 +341,24 @@ impl ConfigProvider for FileConfigProvider {
 mod tests {
     use super::*;
     use crate::loader::{ConfigFormat, render_starter_config};
-    use std::fs;
-    use tempfile::tempdir;
+    use std::io::Write;
+    use std::path::Path;
+    use std::time::SystemTime;
+    use tempfile::{NamedTempFile, tempdir};
+
+    fn atomic_write(path: &Path, contents: impl AsRef<[u8]>) {
+        let mut temp = NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+        temp.write_all(contents.as_ref()).unwrap();
+        // Ensure even filesystems with coarse timestamp resolution detect each edit.
+        let modified = path
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .map_or(SystemTime::now(), |previous| {
+                SystemTime::now().max(previous + Duration::from_secs(1))
+            });
+        temp.as_file().set_modified(modified).unwrap();
+        temp.persist(path).unwrap();
+    }
 
     async fn wait_until_unhealthy(provider: &FileConfigProvider, needle: Option<&str>) {
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -366,7 +382,7 @@ mod tests {
     async fn hot_reload_emits_patch_on_valid_edit_and_preserves_last_good_on_invalid_edit() {
         let dir = tempdir().unwrap();
         let cfg_path = dir.path().join("vaelway.ucl");
-        fs::write(&cfg_path, render_starter_config(ConfigFormat::Ucl)).unwrap();
+        atomic_write(&cfg_path, render_starter_config(ConfigFormat::Ucl));
 
         let opts = LoadOptions::for_file(&cfg_path).with_env_prefix(None);
         let provider =
@@ -386,7 +402,7 @@ mod tests {
 
         let updated_ucl =
             render_starter_config(ConfigFormat::Ucl).replace("127.0.0.1:3000", "127.0.0.1:4000");
-        fs::write(&cfg_path, &updated_ucl).unwrap();
+        atomic_write(&cfg_path, &updated_ucl);
 
         let patch = tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await
@@ -396,7 +412,7 @@ mod tests {
         assert!(provider.health().await.healthy);
 
         // Invalid syntax edit -> unhealthy/degraded, preserves last good config
-        fs::write(&cfg_path, "version = \"unterminated").unwrap();
+        atomic_write(&cfg_path, "version = \"unterminated");
         wait_until_unhealthy(&provider, None).await;
         assert_eq!(
             provider.current_config().await.unwrap().services["app"].upstreams[0].address,
@@ -405,20 +421,18 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         // Invalid semantic validation edit -> preserves last good and stays unhealthy
-        fs::write(
+        atomic_write(
             &cfg_path,
             "version = 99\nservices \"app\" { upstreams = [{ address = \"127.0.0.1:4000\" }] }\n",
-        )
-        .unwrap();
+        );
         wait_until_unhealthy(&provider, Some("validation")).await;
         assert_eq!(provider.current_config().await.unwrap().version, 1);
 
         // Valid edit recovers health and emits new patch
-        fs::write(
+        atomic_write(
             &cfg_path,
             updated_ucl.replace("127.0.0.1:4000", "127.0.0.1:5000"),
-        )
-        .unwrap();
+        );
         let patch2 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await
             .expect("recovery patch timeout")
