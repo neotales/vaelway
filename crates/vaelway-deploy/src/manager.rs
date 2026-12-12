@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -166,6 +166,11 @@ pub struct DeploymentManager {
     recorder: SlotOutcomeRecorder,
     state: RwLock<ManagerState>,
     mutation_lock: AsyncMutex<()>,
+    // Lock order: async mutation_lock (when needed), commit_lock, state, ledger.
+    // Synchronous config writers must share this boundary with deployment commits:
+    // a snapshot must never be appended between another commit and its publication.
+    // Never hold this lock across an await (health checks use mutation_lock only).
+    commit_lock: Mutex<()>,
     events_tx: Option<broadcast::Sender<DeploymentEvent>>,
     watch_notify: Notify,
 }
@@ -260,6 +265,7 @@ impl DeploymentManager {
             recorder,
             state: RwLock::new(state),
             mutation_lock: AsyncMutex::new(()),
+            commit_lock: Mutex::new(()),
             events_tx: Some(tx),
             watch_notify: Notify::new(),
         }
@@ -297,6 +303,10 @@ impl DeploymentManager {
     /// Synchronizes service and slot membership from `config` while **preserving** authoritative
     /// operator weights, staged upstreams, and active watch windows for already-managed services.
     pub fn sync_from_config(&self, config: &VaelwayConfig) {
+        let _commit = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let now = OffsetDateTime::now_utc();
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
 
@@ -439,6 +449,10 @@ impl DeploymentManager {
         actor: &str,
     ) -> Result<RevisionRecord, VaelwayError> {
         let _mutation = self.mutation_lock.lock().await;
+        let _commit = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
 
         let slot_name = req.slot.trim().to_owned();
         if slot_name.is_empty() {
@@ -739,6 +753,10 @@ impl DeploymentManager {
         actor: &str,
     ) -> Result<RevisionRecord, VaelwayError> {
         let _mutation = self.mutation_lock.lock().await;
+        let _commit = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
 
         let resolved_actor = resolve_actor(req.actor.as_deref(), actor);
         let reason = resolve_reason(req.reason.as_deref(), || match &req.revision_id {
@@ -862,6 +880,10 @@ impl DeploymentManager {
         reason: &str,
         config: &VaelwayConfig,
     ) -> Result<RevisionRecord, VaelwayError> {
+        let _commit = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.ledger.append_revision(
             NewRevision {
                 deployment_snapshot: Some(
@@ -902,6 +924,10 @@ impl DeploymentManager {
         let _mutation = self.mutation_lock.try_lock().map_err(|_| {
             VaelwayError::Conflict("deployment mutation in progress; retry restoration".to_owned())
         })?;
+        let _commit = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let historical = self
             .ledger
             .get_revision(revision_id)
@@ -1043,6 +1069,10 @@ impl DeploymentManager {
     /// once `watch_until` elapses.
     pub async fn evaluate_watches(&self) {
         let _mutation = self.mutation_lock.lock().await;
+        let _commit = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let now = OffsetDateTime::now_utc();
 
         let candidates: Vec<(String, ActiveWatch)> = {
@@ -1134,6 +1164,10 @@ impl DeploymentManager {
         &self,
         params: TransitionParams<'_>,
     ) -> Result<RevisionRecord, VaelwayError> {
+        let _commit = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let TransitionParams {
             service,
             kind,
@@ -1601,6 +1635,102 @@ fn record_weight_metrics(service: &str, weights: &BTreeMap<String, u8>) {
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+
+    #[test]
+    fn config_revision_waits_for_durable_transition_to_be_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(DeploymentManager::open(dir.path()).unwrap());
+        let mut config = VaelwayConfig::default();
+        config.services.insert(
+            "api".into(),
+            vaelway_core::config::ServiceConfig {
+                slots: [("blue", 50), ("green", 50)]
+                    .into_iter()
+                    .map(|(slot, weight)| {
+                        (
+                            slot.to_owned(),
+                            SlotConfig {
+                                weight,
+                                upstreams: Vec::new(),
+                            },
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        manager.sync_from_config(&config);
+        let expected = BTreeMap::from([("blue".into(), 100), ("green".into(), 0)]);
+
+        // Pause a transition at the exact former race window: its restored snapshot
+        // is durable, but readers still see the old canary until publication.
+        let commit = manager.commit_lock.lock().unwrap();
+        let mut candidate = manager.entry_clone("api").unwrap();
+        candidate.weights = expected.clone();
+        candidate.state = DeploymentState::RolledBack;
+        manager
+            .ledger
+            .append_revision(
+                NewRevision {
+                    deployment_snapshot: Some(
+                        manager.snapshot_with_entry("api", &candidate).unwrap(),
+                    ),
+                    kind: RevisionKind::AutoRollback,
+                    actor: "test".into(),
+                    reason: "paused rollback".into(),
+                    service: Some("api".into()),
+                    previous_weights: Some(manager.authoritative_weights()["api"].clone()),
+                    new_weights: Some(expected.clone()),
+                    config: None,
+                },
+                Some((candidate.state, candidate.generations.clone())),
+            )
+            .unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = {
+            let manager = manager.clone();
+            std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let revision = manager
+                    .record_config_revision(RevisionKind::ConfigReload, "test", "reload", &config)
+                    .unwrap();
+                done_tx.send(revision).unwrap();
+            })
+        };
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        manager
+            .state
+            .write()
+            .unwrap()
+            .services
+            .insert("api".into(), candidate);
+        drop(commit);
+        let revision = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.join().unwrap();
+        assert_eq!(
+            revision.deployment_snapshot.unwrap()["services"]["api"]["weights"],
+            serde_json::to_value(&expected).unwrap()
+        );
+        assert_eq!(
+            DeploymentManager::open(dir.path())
+                .unwrap()
+                .authoritative_weights()["api"],
+            expected
+        );
+        // A missing checkpoint must replay the same authoritative JSONL snapshots.
+        std::fs::remove_file(dir.path().join("ledger/state.json")).unwrap();
+        assert_eq!(
+            DeploymentManager::open(dir.path())
+                .unwrap()
+                .authoritative_weights()["api"],
+            expected
+        );
+    }
 
     struct UnusedHealth;
     #[async_trait::async_trait]
