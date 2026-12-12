@@ -50,159 +50,243 @@
   src: url("styles.css?font=mono-600") format("woff2");
 }
 
-/* app.js resolves System to the matching copper palette before first paint. */
+/* Atlas cc76f24: copper defaults, then mode-relative overrides. */
 :root {
   color-scheme: dark;
-  --mono: "JetBrains Mono", monospace;
-  --vael-bg-scrim: rgb(0 0 0 / 65%);
-  --vael-border-subtle: var(--vael-border-default);
-  --vael-border-strong: var(--vael-text-muted);
-  --vael-text-secondary: var(--vael-text-muted);
+  --vael-bg-canvas: #161415;
+  --vael-bg-surface: #211D1D;
+  --vael-bg-elevated: #282332;
+  --vael-bg-sunken: #08070B;
+  --vael-bg-scrim: #00000099;
+  --vael-border-default: #484452;
+  --vael-border-subtle: #322F39;
+  --vael-border-strong: #BDB8C8;
+  --vael-text-primary: #FAF8FF;
+  --vael-text-secondary: #FAF8FF;
+  --vael-text-muted: #BDB8C8;
   --vael-text-on-accent: var(--vael-bg-canvas);
-  --vael-focus-ring: var(--vael-accent-text);
-  --vael-accent-hover: var(--vael-accent-text);
-  --vael-house-purple: #c084fc;
-  --vael-status-success: #85dea2;
-  --vael-status-warn: #fcd34d;
-  --vael-status-danger: #fda4af;
-  --vael-status-info: #a5b4fc;
+  --vael-accent-solid: #F3AD81;
+  --vael-accent-hover: var(--vael-accent-solid);
+  --vael-accent-text: var(--vael-accent-solid);
+  --vael-accent-tint: #282332;
+  --vael-focus-ring: var(--vael-accent-solid);
+  --vael-house-purple: #C084FC;
+  --vael-status-success: #79EBA3;
+  --vael-status-warn: #FFD171;
+  --vael-status-danger: #FF9AA9;
+  --vael-status-info: #95B5FF;
+  --vael-font-sans: "IBM Plex Sans",system-ui,sans-serif;
+  --vael-font-mono: "JetBrains Mono",ui-monospace,monospace;
+  --vael-font-display: "IBM Plex Sans",system-ui,sans-serif;
+  --vael-radius-sm: 2px;
+  --vael-radius-md: 4px;
+  --vael-radius-lg: 8px;
+  --vael-clip-panel: none;
+  --vael-clip-button: none;
+  --vael-border-style: solid;
+  --vael-rule-style: solid;
+  --vael-elevation: none;
+  --vael-nav-marker: underline;
+  --vael-skin-tier: minimal;
+  --vael-status-success-tint: var(--vael-accent-tint);
+  --vael-status-warn-tint: var(--vael-accent-tint);
+  --vael-status-danger-tint: var(--vael-accent-tint);
+  --vael-status-info-tint: var(--vael-accent-tint);
+  --mono: var(--vael-font-mono);
   --rule: 1px solid var(--vael-border-default);
 }
 :root[data-theme="light"] {
   color-scheme: light;
-  --vael-text-on-accent: #ffffff;
-  --vael-house-purple: #6d28d9;
-  --vael-status-success: #146c36;
-  --vael-status-warn: #92400e;
-  --vael-status-danger: #be123c;
-  --vael-status-info: #3730a3;
-}
-:root:not([data-vael-theme]),
-:root[data-vael-theme="graphite-copper"] {
-  --vael-bg-canvas: #141517;
-  --vael-bg-surface: #1c1d20;
-  --vael-bg-elevated: #27282c;
-  --vael-bg-sunken: #101113;
-  --vael-border-default: #38393d;
-  --vael-text-primary: #f5f3ef;
-  --vael-text-muted: #afb0b6;
-  --vael-accent-solid: #ffa774;
-  --vael-accent-text: #ffb98e;
-}
-:root[data-vael-theme="porcelain-light"] {
-  --vael-bg-canvas: #faf9f7;
-  --vael-bg-surface: #ffffff;
-  --vael-bg-elevated: #efedea;
-  --vael-bg-sunken: #f4f2ef;
-  --vael-border-default: #d9d5cf;
-  --vael-text-primary: #232225;
-  --vael-text-muted: #625e5c;
-  --vael-accent-solid: #9b4118;
-  --vael-accent-text: #893711;
+  --vael-bg-canvas: #FBF7F3;
+  --vael-bg-surface: #FFFFFF;
+  --vael-bg-elevated: #F0EBF6;
+  --vael-bg-sunken: #EEEAF2;
+  --vael-border-default: #CDC9D6;
+  --vael-border-subtle: #DFDCE6;
+  --vael-border-strong: #595363;
+  --vael-text-primary: #191722;
+  --vael-text-secondary: #191722;
+  --vael-text-muted: #595363;
+  --vael-text-on-accent: #FFFFFF;
+  --vael-accent-solid: #883D19;
+  --vael-accent-tint: #F0EBF6;
+  --vael-house-purple: #6D28D9;
+  --vael-status-success: #126236;
+  --vael-status-warn: #80450C;
+  --vael-status-danger: #A01237;
+  --vael-status-info: #2849AC;
 }
 :root[data-vael-theme="obsidian-forge"] {
-  --vael-bg-canvas: #0c0a09;
+  --vael-bg-canvas: #0C0A09;
   --vael-bg-surface: #141110;
-  --vael-bg-elevated: #1c1917;
+  --vael-bg-elevated: #1C1917;
   --vael-bg-sunken: #080706;
   --vael-border-default: #292524;
-  --vael-text-primary: #fafaf9;
-  --vael-text-muted: #a8a29e;
-  --vael-accent-solid: #f59e0b;
-  --vael-accent-text: #fde68a;
-  --vael-focus-ring: #fbbf24;
-  --vael-status-success: #34d399;
-  --vael-status-warn: #ea580c;
-  --vael-status-danger: #fca5a5;
+  --vael-text-primary: #FAFAF9;
+  --vael-text-muted: #A8A29E;
+  --vael-accent-solid: #F59E0B;
+  --vael-accent-text: #FDE68A;
+  --vael-focus-ring: #FBBF24;
+  --vael-status-success: #34D399;
+  --vael-status-warn: #EA580C;
+  --vael-status-danger: #FCA5A5;
 }
 :root[data-vael-theme="shades-of-jade"] {
-  --vael-bg-canvas: #040c08;
-  --vael-bg-surface: #0a1912;
-  --vael-bg-elevated: #122a1e;
+  --vael-bg-canvas: #040C08;
+  --vael-bg-surface: #0A1912;
+  --vael-bg-elevated: #122A1E;
   --vael-bg-sunken: #030906;
-  --vael-border-default: #1e4230;
-  --vael-text-primary: #e7f4ec;
-  --vael-text-muted: #92b49f;
-  --vael-accent-solid: #6ce8a5;
-  --vael-accent-text: #6ce8a5;
-  --vael-accent-hover: #9ef4c4;
-  --vael-focus-ring: #d4a843;
-  --vael-status-success: #9ef4c4;
-  --vael-status-warn: #d4a843;
-  --vael-status-danger: #fca5a5;
+  --vael-border-default: #1E4230;
+  --vael-text-primary: #E7F4EC;
+  --vael-text-muted: #92B49F;
+  --vael-accent-solid: #6CE8A5;
+  --vael-focus-ring: #D4A843;
+  --vael-status-success: #9EF4C4;
+  --vael-status-warn: #D4A843;
+  --vael-status-danger: #FCA5A5;
 }
 :root[data-vael-theme="obsidian-silver"] {
-  --vael-bg-canvas: #09090b;
+  --vael-bg-canvas: #09090B;
   --vael-bg-surface: #111215;
-  --vael-bg-elevated: #1d1f24;
+  --vael-bg-elevated: #1D1F24;
   --vael-bg-sunken: #060608;
-  --vael-border-default: #2a2d36;
-  --vael-text-primary: #f4f6fa;
-  --vael-text-muted: #9da3b0;
-  --vael-accent-solid: #a87ffb;
-  --vael-accent-text: #cbb2ff;
-  --vael-focus-ring: #c4cad6;
-  --vael-status-success: #58d68d;
-  --vael-status-warn: #c4cad6;
+  --vael-border-default: #2A2D36;
+  --vael-text-primary: #F4F6FA;
+  --vael-text-muted: #9DA3B0;
+  --vael-accent-solid: #A87FFB;
+  --vael-accent-text: #CBB2FF;
+  --vael-focus-ring: #C4CAD6;
+  --vael-status-success: #58D68D;
+  --vael-status-warn: #C4CAD6;
+  --vael-status-danger: #FDA4AF;
 }
 :root[data-vael-theme="obsidian-amethyst"] {
-  --vael-bg-canvas: #0b0a10;
-  --vael-bg-surface: #13111c;
-  --vael-bg-elevated: #1c1829;
-  --vael-bg-sunken: #07060b;
+  --vael-bg-canvas: #0B0A10;
+  --vael-bg-surface: #13111C;
+  --vael-bg-elevated: #1C1829;
+  --vael-bg-sunken: #07060B;
   --vael-border-default: #393152;
-  --vael-text-primary: #f5f3ff;
-  --vael-text-muted: #a499c2;
-  --vael-accent-solid: #6d28d9;
-  --vael-accent-text: #c084fc;
-  --vael-accent-hover: #7c3aed;
-  --vael-text-on-accent: #ffffff;
-  --vael-focus-ring: #a5b4fc;
-  --vael-status-success: #4ade80;
+  --vael-text-primary: #F5F3FF;
+  --vael-text-muted: #A499C2;
+  --vael-text-on-accent: #FFFFFF;
+  --vael-accent-solid: #6D28D9;
+  --vael-accent-text: #C084FC;
+  --vael-focus-ring: #A5B4FC;
+  --vael-status-success: #4ADE80;
+  --vael-status-warn: #FCD34D;
+  --vael-status-danger: #FDA4AF;
 }
 :root[data-vael-theme="alabaster-amethyst"] {
-  --vael-bg-canvas: #faf9fd;
-  --vael-bg-surface: #ffffff;
-  --vael-bg-elevated: #f3f0fa;
-  --vael-bg-sunken: #ede8f7;
-  --vael-border-default: #cfc6e6;
+  --vael-bg-canvas: #FAF9FD;
+  --vael-bg-elevated: #F3F0FA;
+  --vael-bg-sunken: #EDE8F7;
+  --vael-border-default: #CFC6E6;
   --vael-text-primary: #181326;
-  --vael-text-muted: #5e537a;
-  --vael-accent-solid: #6d28d9;
-  --vael-accent-text: #6d28d9;
-  --vael-accent-hover: #5b21b6;
-  --vael-focus-ring: #4338ca;
-  /* Darken the canonical green slightly for AA on hovered rows. */
-  --vael-status-success: #157d3d;
+  --vael-text-muted: #5E537A;
+  --vael-accent-solid: #6D28D9;
+  --vael-focus-ring: #4338CA;
+  --vael-status-success: #15803D;
+  --vael-status-warn: #92400E;
+  --vael-status-danger: #BE123C;
 }
 :root[data-vael-theme="high-contrast-dark"] {
   --vael-bg-canvas: #000000;
-  --vael-bg-surface: #0d0d0d;
-  --vael-bg-elevated: #262626;
-  --vael-bg-sunken: #000000;
-  --vael-border-default: #ffffff;
-  --vael-text-primary: #ffffff;
-  --vael-text-muted: #e5e5e5;
-  --vael-accent-solid: #facc15;
-  --vael-accent-text: #fde047;
-  --vael-focus-ring: #facc15;
-  --vael-house-purple: #d8b4fe;
+  --vael-bg-surface: #0D0D0D;
+  --vael-bg-elevated: #000000;
+  --vael-border-default: #FFFFFF;
+  --vael-border-subtle: #FFFFFF;
+  --vael-border-strong: #E5E5E5;
+  --vael-text-primary: #FFFFFF;
+  --vael-text-secondary: #FFFFFF;
+  --vael-text-muted: #E5E5E5;
+  --vael-accent-solid: #FACC15;
+  --vael-accent-text: #FDE047;
+  --vael-accent-tint: #000000;
+  --vael-house-purple: #D8B4FE;
 }
 :root[data-vael-theme="high-contrast-light"] {
-  --vael-bg-canvas: #ffffff;
-  --vael-bg-surface: #f4f4f5;
-  --vael-bg-elevated: #e5e5e5;
-  --vael-bg-sunken: #ffffff;
+  --vael-bg-canvas: #FFFFFF;
+  --vael-bg-surface: #F4F4F5;
+  --vael-bg-elevated: #FFFFFF;
   --vael-border-default: #000000;
+  --vael-border-subtle: #000000;
+  --vael-border-strong: #262626;
   --vael-text-primary: #000000;
+  --vael-text-secondary: #000000;
   --vael-text-muted: #262626;
-  --vael-accent-solid: #3730a3;
-  --vael-accent-hover: #312e81;
-  --vael-accent-text: #3730a3;
-  --vael-house-purple: #5b21b6;
-  --vael-status-success: #064624;
-  --vael-status-warn: #642b08;
-  --vael-status-danger: #880d2b;
+  --vael-text-on-accent: var(--vael-bg-canvas);
+  --vael-accent-solid: #3730A3;
+  --vael-accent-tint: #FFFFFF;
+  --vael-house-purple: #5B21B6;
+}
+:root[data-vael-theme="winter-yuletide"] {
+  --vael-bg-canvas: #081B10;
+  --vael-bg-surface: #10291C;
+  --vael-accent-solid: #FBD374;
+  --vael-skin-tier: seasonal;
+  --vael-ornament: #B91C35;
+}
+:root[data-vael-theme="autumn-harvest"] {
+  --vael-bg-canvas: #21130F;
+  --vael-bg-surface: #301C15;
+  --vael-accent-solid: #FFBC41;
+  --vael-skin-tier: seasonal;
+  --vael-ornament: #B64B25;
+}
+:root[data-vael-theme="spring-blossom"] {
+  --vael-bg-canvas: #FFF8ED;
+  --vael-bg-surface: #FFFFFB;
+  --vael-accent-solid: #982D60;
+  --vael-skin-tier: seasonal;
+  --vael-ornament: #608358;
+}
+:root[data-vael-theme="summer-solstice"] {
+  --vael-bg-canvas: #FDF7DF;
+  --vael-bg-surface: #FFFDF4;
+  --vael-accent-solid: #39378A;
+  --vael-skin-tier: seasonal;
+  --vael-ornament: #C88D0B;
+}
+:root[data-vael-theme="storybook-chronicle"] {
+  --vael-bg-canvas: #F6EFE0;
+  --vael-bg-surface: #FFF9EE;
+  --vael-text-primary: #1F1812;
+  --vael-text-secondary: #1F1812;
+  --vael-accent-solid: #9E1F28;
+  --vael-font-display: "Iowan Old Style",Georgia,Palatino,serif;
+  --vael-rule-style: double;
+  --vael-nav-marker: ribbon;
+  --vael-skin-tier: expressive;
+  --vael-ornament: #A66E12;
+}
+:root[data-vael-theme="hd2d-chronicle"] {
+  --vael-bg-canvas: #14100E;
+  --vael-bg-surface: #241C17;
+  --vael-accent-solid: #E6B34B;
+  --vael-font-display: "Iowan Old Style",Georgia,Palatino,serif;
+  --vael-radius-sm: 0;
+  --vael-radius-md: 0;
+  --vael-radius-lg: 0;
+  --vael-rule-style: double;
+  --vael-nav-marker: diamond;
+  --vael-skin-tier: expressive;
+  --vael-ornament: #C83232;
+}
+:root[data-vael-theme="starforge-hud"] {
+  --vael-bg-canvas: #07090F;
+  --vael-bg-surface: #101629;
+  --vael-accent-solid: #F59E0B;
+  --vael-focus-ring: #4F7CFF;
+  --vael-font-display: "JetBrains Mono",ui-monospace,monospace;
+  --vael-radius-sm: 0;
+  --vael-radius-md: 0;
+  --vael-radius-lg: 0;
+  --vael-clip-panel: polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px);
+  --vael-clip-button: polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px);
+  --vael-nav-marker: brackets;
+  --vael-skin-tier: expressive;
+  --vael-ornament: #4F7CFF;
+  --vael-alert: #F43F5E;
 }
 
 * {
@@ -219,9 +303,7 @@ body {
   padding: 0 clamp(1rem, 5vw, 4rem) 5rem;
   background: var(--vael-bg-canvas);
   color: var(--vael-text-primary);
-  font:
-    0.9375rem/1.5 "IBM Plex Sans",
-    sans-serif;
+  font: 0.9375rem/1.5 var(--vael-font-sans);
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
@@ -244,6 +326,7 @@ strong {
 h1,
 h2,
 h3 {
+  font-family: var(--vael-font-display);
   line-height: 1.2;
   letter-spacing: -0.025em;
 }
@@ -310,7 +393,7 @@ textarea {
   padding: 0.45rem 0.65rem;
   background: var(--vael-bg-surface);
   border: 1px solid var(--vael-border-strong);
-  border-radius: 0.2rem;
+  border-radius: var(--vael-radius-md);
 }
 textarea {
   font: 0.875rem/1.5 var(--mono);
@@ -351,7 +434,8 @@ button:disabled {
 }
 button.primary {
   padding: 0.5rem 1rem;
-  border-radius: 0.2rem;
+  border-radius: var(--vael-radius-md);
+  clip-path: var(--vael-clip-button);
   background: var(--vael-accent-solid);
   color: var(--vael-text-on-accent);
   font-weight: 600;
@@ -523,7 +607,9 @@ td .row-actions {
   justify-content: flex-end;
 }
 tbody tr:hover {
-  background: var(--vael-bg-elevated);
+  /* Keep canonical status text on a contrasting background. */
+  background: var(--vael-bg-surface);
+  box-shadow: inset 0 -1px var(--vael-border-strong);
 }
 
 /* Operational lists share one horizontal rhythm, including expanded rows. */
@@ -594,7 +680,8 @@ dialog {
   background: var(--vael-bg-surface);
   color: var(--vael-text-primary);
   border: var(--rule);
-  border-radius: 0.4rem;
+  border-radius: var(--vael-radius-lg);
+  clip-path: var(--vael-clip-panel);
 }
 dialog::backdrop {
   background: var(--vael-bg-scrim);
@@ -620,6 +707,149 @@ dialog h2 {
   grid-template-columns: 1fr 2fr;
   gap: 0.5rem;
   white-space: pre-line;
+}
+
+/* Only the expressive skins replace the product mark. */
+.brand svg:not(:first-child) {
+  display: none;
+  width: 48px;
+  height: 48px;
+}
+[data-vael-theme="storybook-chronicle"] .brand .compass,
+[data-vael-theme="hd2d-chronicle"] .brand .envoy,
+[data-vael-theme="starforge-hud"] .brand .wire {
+  display: block;
+}
+:is([data-vael-theme$="-chronicle"], [data-vael-theme="starforge-hud"]) .brand svg:first-child {
+  display: none;
+}
+.ornament { fill: var(--vael-ornament); }
+.paper { fill: var(--vael-bg-canvas); }
+.ink { fill: var(--vael-text-primary); }
+.orbit { stroke: var(--vael-ornament); }
+
+[data-vael-theme="storybook-chronicle"] {
+  & h1, & h2, & h3, & #metrics dd {
+    font-family: var(--vael-font-display);
+    color: var(--vael-accent-text);
+    letter-spacing: 0.01em;
+  }
+  & .section-head h2 {
+    display: flex;
+    align-items: center;
+    flex: 1 1 auto;
+    gap: 0.65rem;
+  }
+  & .section-head h2::after {
+    content: "❧" / "";
+    flex: 1;
+    color: var(--vael-ornament);
+    background: linear-gradient(currentColor,currentColor) 100% 50% / calc(100% - 1.35em) 1px no-repeat;
+  }
+  & #metrics {
+    border-block: 3px var(--vael-rule-style) var(--vael-ornament);
+  }
+  & .tab[aria-selected="true"] {
+    padding-inline: 0.85rem;
+    background: var(--vael-accent-solid);
+    color: var(--vael-text-on-accent);
+    border: none;
+    clip-path: polygon(0 0,100% 0,100% 100%,50% 86%,0 100%);
+    outline-color: currentColor;
+    outline-offset: -7px;
+  }
+  & :is(.flash, .empty, #updated-at, #confirm-message) {
+    border-left: 3px double var(--vael-ornament);
+    padding-left: 0.8rem;
+    font: italic 1rem/1.5 var(--vael-font-display);
+  }
+}
+
+[data-vael-theme="hd2d-chronicle"] {
+  & :is(dialog, .panel, #metrics, [role="tablist"]) {
+    background: var(--vael-bg-surface);
+    border: 2px solid;
+    border-color: var(--vael-status-warn) var(--vael-accent-text) var(--vael-accent-text) var(--vael-status-warn);
+    box-shadow: inset 0 0 0 3px var(--vael-bg-sunken), inset 0 0 0 4px var(--vael-border-default);
+    clip-path: polygon(8px 0,calc(100% - 8px) 0,calc(100% - 8px) 4px,calc(100% - 4px) 4px,calc(100% - 4px) 8px,100% 8px,100% calc(100% - 8px),calc(100% - 4px) calc(100% - 8px),calc(100% - 4px) calc(100% - 4px),calc(100% - 8px) calc(100% - 4px),calc(100% - 8px) 100%,8px 100%,8px calc(100% - 4px),4px calc(100% - 4px),4px calc(100% - 8px),0 calc(100% - 8px),0 8px,4px 8px,4px 4px,8px 4px);
+  }
+  & .panel, & #metrics, & [role="tablist"] {
+    padding-inline: 1rem;
+    margin-bottom: 0.75rem;
+  }
+  & [role="tablist"] { padding-block: 0.375rem; }
+  & h3 {
+    color: var(--vael-accent-text);
+    border-bottom: 3px var(--vael-rule-style) var(--vael-border-default);
+    padding-bottom: 0.4rem;
+  }
+  & button { position: relative; padding-left: 1.1rem; }
+  & .tab[aria-selected="true"] { border-color: transparent; }
+  & button:is([aria-selected="true"], :focus-visible, :active)::after {
+    content: "◆" / "";
+    position: absolute;
+    left: 0;
+    color: var(--vael-accent-text);
+  }
+  & button.primary { padding-left: 1.85rem; }
+  & button.primary::after {
+    left: 0.45rem;
+    text-shadow: 1px 0 var(--vael-bg-sunken), -1px 0 var(--vael-bg-sunken), 0 1px var(--vael-bg-sunken), 0 -1px var(--vael-bg-sunken);
+  }
+  & .weight-bar {
+    height: 1rem;
+    border: 2px solid var(--vael-bg-sunken);
+    outline: 1px solid var(--vael-accent-text);
+    mask: repeating-linear-gradient(90deg, var(--vael-bg-sunken) 0 15px, transparent 15px 16px);
+  }
+}
+
+[data-vael-theme="starforge-hud"] {
+  & body {
+    --grid: linear-gradient(var(--vael-bg-surface) 1px, transparent 1px);
+    background-image: var(--grid), linear-gradient(90deg,var(--vael-bg-surface) 1px,transparent 1px);
+    background-size: 32px 32px;
+  }
+  & :is(h1, h2, h3, #metrics, th, .tab, .primary) {
+    font-family: var(--mono);
+    text-transform: uppercase;
+    letter-spacing: 0.055em;
+  }
+  & :is(th, #metrics dt, .tab, .primary) { font-size: 0.8125rem; }
+  & h3, & #metrics dd { color: var(--vael-accent-text); }
+  & .panel, & dialog {
+    border-top: 2px solid var(--vael-ornament);
+    background: var(--vael-bg-surface);
+  }
+  & .panel { padding-inline: 1rem; clip-path: var(--vael-clip-panel); }
+  & #metrics, & .tab[aria-selected="true"] {
+    --edge: linear-gradient(var(--vael-accent-text),var(--vael-accent-text));
+    background:
+      var(--edge) left top, var(--edge) left top,
+      var(--edge) right top, var(--edge) right top,
+      var(--edge) left bottom, var(--edge) left bottom,
+      var(--edge) right bottom, var(--edge) right bottom,
+      var(--vael-bg-surface);
+    background-size: 10px 2px,2px 10px;
+    background-repeat: no-repeat;
+    border: none;
+    padding-inline: 0.8rem;
+  }
+  & .primary:focus-visible {
+    outline: 2px solid var(--vael-bg-canvas);
+    outline-offset: -5px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-vael-theme="hd2d-chronicle"] body {
+    background-image: radial-gradient(ellipse at 50% 30%,var(--vael-bg-surface),transparent 68%,var(--vael-bg-sunken));
+  }
+  [data-vael-theme="starforge-hud"] button:focus-visible {
+    animation: lock-on 150ms steps(3);
+  }
+  @keyframes lock-on {
+    from { transform: translateY(3px); }
+  }
 }
 
 @media (max-width: 56rem) {
@@ -681,6 +911,9 @@ dialog h2 {
   }
 }
 @media (max-width: 42rem) {
+  [data-vael-theme="starforge-hud"] #metrics dt {
+    min-height: 3em;
+  }
   .topbar {
     padding: 0.75rem 0;
     gap: 0 0.75rem;

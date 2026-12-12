@@ -7,7 +7,7 @@
     <title>Vaelway · Control plane</title>
     <link
       rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M0 4h7l10 21-2 4h-3zm12 0h6l3 6-3 7zm13 0h7L20 29h-4L25 4' fill='%23ffa774'/%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M0 4h7l10 21-2 4h-3zm12 0h6l3 6-3 7zm13 0h7L20 29h-4L25 4' fill='%23F3AD81'/%3E%3C/svg%3E"
     />
     <link rel="stylesheet" href="{{BASE}}/styles.css" />
     <script src="{{BASE}}/app.js"></script>
@@ -22,6 +22,25 @@
             d="M0 4h7l10 21-2 4h-3zm12 0h6l3 6-3 7zm13 0h7L20 29h-4L25 4"
           />
         </svg>
+        <svg class="compass" viewBox="0 0 48 48" aria-hidden="true" fill="none" stroke="currentColor">
+          <circle cx="24" cy="24" r="18" stroke-width="2"/>
+          <circle cx="24" cy="24" r="15" stroke-dasharray="1 3"/>
+          <path d="M24 0l3 21 21 3-21 3-3 21-3-21-21-3 21-3Z" class="ornament" stroke="none"/>
+          <path d="M9 39l10-20L39 9 29 29Z" fill="currentColor"/>
+          <path d="M9 39l15-15-5-5Zm30-30L24 24l5 5Z" class="paper"/>
+          <circle cx="24" cy="24" r="3" class="ornament"/>
+        </svg>
+        <svg class="envoy" viewBox="0 0 24 24" aria-hidden="true" shape-rendering="crispEdges" fill="currentColor">
+          <path class="ornament" d="M4 11h12v4h-2v4H2v-3h2v-2h2v-2H1V9h3z"/>
+          <path d="M6 5h2V3h3V1h5v2h2v2h2v5h-2V8h-8v3H8V9H6zm1 9h2v3H7zm4 0h6v5h-6zm-2 7h4v2H8v-1h1zm6 0h4v1h1v1h-5z"/>
+          <path class="ink" d="M10 8h9v4h-2v1h-6v-2h-1zM9 14h2v3h6v3H9zm11-4h1v12h-1z"/>
+          <path class="paper" d="M13 9h1v2h-1zm4 0h1v2h-1zm-6 9h4v1h-4z"/>
+          <path d="M19 8h3v3h-3zm0 6h2v2h-2z"/>
+        </svg>
+        <svg class="wire" viewBox="0 0 48 48" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6">
+          <path class="orbit" d="M24 2 44 13v22L24 46 4 35V13Zm0 0v44M4 13l40 22M4 35l40-22"/>
+          <path d="m4 13 12 2 8 14 8-14 12-2-20 29Zm12 2 8 27 8-27M20 11l4-5 4 5-4 7Z"/>
+        </svg>
         <h1>Vaelway</h1>
         <span id="version"></span>
       </div>
@@ -31,16 +50,33 @@
         <button type="button" id="token-button" hidden>Sign in</button>
         <label class="theme-control">
           <select id="theme-select" aria-label="Theme">
-            <option value="graphite-copper">Graphite Copper</option>
-            <option value="porcelain-light">Porcelain Copper</option>
-            <option value="system">System</option>
-            <option value="obsidian-forge">Obsidian Forge</option>
-            <option value="shades-of-jade">Shades of Jade</option>
-            <option value="obsidian-silver">Obsidian Silver</option>
-            <option value="obsidian-amethyst">Obsidian Amethyst</option>
-            <option value="alabaster-amethyst">Alabaster Amethyst</option>
-            <option value="high-contrast-dark">High contrast dark</option>
-            <option value="high-contrast-light">High contrast light</option>
+            <optgroup label="Signature">
+              <option value="graphite-copper">Graphite Copper</option>
+              <option value="porcelain-copper">Porcelain Copper</option>
+              <option value="system">System</option>
+            </optgroup>
+            <optgroup label="House &amp; Accessibility">
+              <option value="obsidian-amethyst">Obsidian Amethyst</option>
+              <option value="alabaster-amethyst">Alabaster Amethyst</option>
+              <option value="high-contrast-dark">High Contrast Dark</option>
+              <option value="high-contrast-light">High Contrast Light</option>
+            </optgroup>
+            <optgroup label="Seasonal">
+              <option value="winter-yuletide">Winter Yuletide</option>
+              <option value="autumn-harvest">Autumn Harvest</option>
+              <option value="spring-blossom">Spring Blossom</option>
+              <option value="summer-solstice">Summer Solstice</option>
+            </optgroup>
+            <optgroup label="Expressive Skins">
+              <option value="storybook-chronicle">Storybook Chronicle</option>
+              <option value="hd2d-chronicle">HD-2D Chronicle</option>
+              <option value="starforge-hud">Starforge HUD</option>
+            </optgroup>
+            <optgroup label="Sibling products">
+              <option value="obsidian-forge">Obsidian Forge</option>
+              <option value="shades-of-jade">Shades of Jade</option>
+              <option value="obsidian-silver">Obsidian Silver</option>
+            </optgroup>
           </select>
         </label>
       </div>
