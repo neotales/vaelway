@@ -8,10 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.0.0-alpha.0] - 2026-12-12
 
 First alpha. Not a stability commitment. Default branch is `dev`.
-Feature history below covers changes through `f63d267`.
+Includes the feature history and installer/CI preparation for this alpha.
 
 ### Added
 
+- Cross-platform `install.sh`, `install.ps1`, and `latest.txt` for https://vaelway.com,
+  with environment/CLI configuration, namespaced installation, HTTPS/TLS 1.2+,
+  pre-extraction SHA256SUMS checks and archive safety limits. See [installation](README.md#install).
 - Workspace of ten product crates (`vaelway-core`, `vaelway-config`, `vaelway-observability`, `vaelway-tls`, `vaelway-deploy`, `vaelway-docker`, `vaelway-proxy`, `vaelway-admin`, `vaelway-runtime`, `vaelway-cli`), the `vaelway` binary, and the opt-in `vaelway-bench` crate.
 - Multi-format config: UCL with `.include`, TOML, YAML, JSON, INI fragments, `conf.d/`, `.env`, `${VAR}` interpolation, and `VAELWAY_` environment overrides. Hot reload of routes, upstreams, and ACME settings.
 - L7 reverse proxy: HTTP/1.1, HTTP/2, h2c, gRPC, WebSockets, streaming uploads and SSE, GCRA rate limiting, Ed25519 JWT verification, HTTP `forward_auth`, static `respond` routes, circuit breaker, bulkhead, idempotent retries, active and passive health checks (including explicit probe Host), path normalization, and trusted-proxy forwarding. HTTP/2 authority is forwarded as Host; HEAD preserves Content-Length, and upstream header timeouts return 504 without imposing a whole-response timeout on streams.
@@ -48,6 +51,11 @@ Feature history below covers changes through `f63d267`.
 - Certificate private keys are written atomically with mode `0600`.
 - Password buffers are zeroized. Session signatures are bound to the current account credentials so password changes invalidate old sessions; roles are session metadata, not an Admin API authorization boundary.
 - PostgreSQL re-encryption suppresses `SCRAM-SHA-256-PLUS` advertisement. RFC 5802 prevents forging channel binding across terminated TLS: use `channel_binding=disable` with a TLS upstream using SCRAM, or PG17 direct TLS with SNI passthrough for end-to-end channel binding. TLS termination to a plaintext backend works with default `psql`.
+
+### Release engineering
+
+- CI and release jobs use the runner's temporary directory instead of a
+  nonexistent checkout `target/` during toolchain setup. Workflows pin Rust 1.100.1.
 
 ### Known limitations
 
