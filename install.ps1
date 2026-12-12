@@ -297,6 +297,7 @@ VAELWAY_ALLOW_INSECURE_LOCALHOST=1 permits HTTP loopback mock tests only.
             $arch = (Invoke-Tool uname @('-m')).Trim()
             if ($arch -in @('arm64', 'aarch64')) { $arch = 'arm64' }
             elseif ($arch -in @('x86_64', 'amd64')) { $arch = 'amd64' }
+            elseif ($os -eq 'Linux' -and ($arch -like 'armv7*' -or $arch -in @('Arm', 'armv8l', 'armhf'))) { $arch = 'arm32' }
             else { throw 'unsupported architecture' }
             if ($os -eq 'Linux') {
                 if (-not $Libc) {
@@ -326,6 +327,10 @@ VAELWAY_ALLOW_INSECURE_LOCALHOST=1 permits HTTP loopback mock tests only.
         'aarch64-unknown-linux-gnu' = 'linux-arm64'
         'x86_64-unknown-linux-musl' = 'linux-amd64-musl'
         'aarch64-unknown-linux-musl' = 'linux-arm64-musl'
+        'armv7-unknown-linux-gnueabihf' = 'linux-arm32'
+        'armv7-unknown-linux-musleabihf' = 'linux-arm32-musl'
+        'linux-armv7' = 'linux-arm32'
+        'linux-armv7-musl' = 'linux-arm32-musl'
         'x86_64-apple-darwin' = 'macos-amd64'
         'aarch64-apple-darwin' = 'macos-arm64'
         'x86_64-pc-windows-msvc' = 'windows-amd64'
@@ -334,7 +339,7 @@ VAELWAY_ALLOW_INSECURE_LOCALHOST=1 permits HTTP loopback mock tests only.
     if ($aliases.ContainsKey($Target)) { $Target = $aliases[$Target] }
     switch -CaseSensitive ($Target) {
         { $_ -cin @('windows-amd64', 'windows-arm64') } { $extension = 'zip'; $exeName = 'vaelway.exe' }
-        { $_ -cin @('linux-amd64', 'linux-arm64', 'linux-amd64-musl', 'linux-arm64-musl', 'macos-amd64', 'macos-arm64') } {
+        { $_ -cin @('linux-amd64', 'linux-arm64', 'linux-amd64-musl', 'linux-arm64-musl', 'linux-arm32', 'linux-arm32-musl', 'macos-amd64', 'macos-arm64') } {
             $extension = 'tar.gz'; $exeName = 'vaelway'
         }
         default { throw 'unsupported release target' }

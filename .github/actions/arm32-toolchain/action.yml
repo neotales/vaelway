@@ -1,0 +1,49 @@
+name: ARM32 toolchain
+description: Configure GNU ARMv7 hard-float C and Rust linkers (glibc or static musl)
+inputs:
+  target:
+    description: Rust ARMv7 target triple
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Configure ARMv7 glibc
+      if: inputs.target == 'armv7-unknown-linux-gnueabihf'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf
+        {
+          echo "CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc"
+          echo "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc"
+        } >> "$GITHUB_ENV"
+    - name: Configure ARMv7 static musl
+      if: inputs.target == 'armv7-unknown-linux-musleabihf'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        # cross-rs main, pinned to its linux/amd64 manifest. Real GNU binutils
+        # assemble ring's ARM sources; Ubuntu does not package this musl compiler.
+        image=ghcr.io/cross-rs/armv7-unknown-linux-musleabihf@sha256:3333dc3a626e1e90cf243ae47150a71a5bfeacc7f216a120eb95db7e0bfb7634
+        container=$(docker create "$image")
+        trap 'docker rm "$container" >/dev/null' EXIT
+        mkdir -p "$RUNNER_TEMP/arm32-musl"
+        # Delay directory permissions: the image intentionally has read-only
+        # toolchain directories, which plain docker cp cannot populate as a user.
+        docker cp "$container:/x-tools/." - |
+          tar -x -C "$RUNNER_TEMP/arm32-musl" --no-same-owner --delay-directory-restore
+        docker cp "$container:/usr/local/bin/qemu-arm" "$RUNNER_TEMP/arm32-musl/qemu-arm"
+        toolchain="$RUNNER_TEMP/arm32-musl/arm-unknown-linux-musleabihf/bin"
+        echo "$toolchain" >> "$GITHUB_PATH"
+        chmod +x "$ACTION_PATH/musl-linker.sh"
+        # GCC supplies musl startup objects; Rust supplies its matching libunwind.
+        rustlibs="$(rustc --print sysroot)/lib/rustlib/armv7-unknown-linux-musleabihf/lib/self-contained"
+        {
+          echo "CC_armv7_unknown_linux_musleabihf=$toolchain/arm-unknown-linux-musleabihf-gcc"
+          echo "AR_armv7_unknown_linux_musleabihf=$toolchain/arm-unknown-linux-musleabihf-ar"
+          echo "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=$ACTION_PATH/musl-linker.sh"
+          echo "RUSTFLAGS=-C target-feature=+crt-static -C relocation-model=pic -C link-self-contained=no -L native=$rustlibs"
+        } >> "$GITHUB_ENV"

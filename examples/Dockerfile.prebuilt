@@ -1,0 +1,24 @@
+# Release-only runtime image. The workflow verifies and extracts the static
+# ARMv7 musl release artifact to prebuilt/vaelway; no Rust compilation in QEMU.
+# For standalone source builds, use examples/Dockerfile instead.
+FROM debian:trixie-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl libcap2-bin \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 65532 vaelway \
+    && useradd --system --uid 65532 --gid 65532 --home-dir /var/lib/vaelway --shell /usr/sbin/nologin vaelway \
+    && mkdir -p /var/lib/vaelway /etc/vaelway \
+    && chown -R vaelway:vaelway /var/lib/vaelway
+
+COPY --chmod=0755 prebuilt/vaelway /usr/local/bin/vaelway
+RUN setcap 'cap_net_bind_service=+ep' /usr/local/bin/vaelway
+
+USER 65532:65532
+WORKDIR /var/lib/vaelway
+EXPOSE 80 443 5432 3306 6379 9090
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:9090/healthz || exit 1
+
+ENTRYPOINT ["vaelway"]
+CMD ["serve", "--config", "/etc/vaelway/vaelway.ucl"]

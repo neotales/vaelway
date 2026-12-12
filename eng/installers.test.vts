@@ -19,6 +19,8 @@ const targets = [
   ['linux-arm64', 'aarch64-unknown-linux-gnu'],
   ['linux-amd64-musl', 'x86_64-unknown-linux-musl'],
   ['linux-arm64-musl', 'aarch64-unknown-linux-musl'],
+  ['linux-arm32', 'armv7-unknown-linux-gnueabihf'],
+  ['linux-arm32-musl', 'armv7-unknown-linux-musleabihf'],
   ['macos-amd64', 'x86_64-apple-darwin'],
   ['macos-arm64', 'aarch64-apple-darwin'],
   ['windows-amd64', 'x86_64-pc-windows-msvc'],
@@ -141,14 +143,15 @@ try {
     const hash = await hashFile(fixturePath);
     await fs.writeFile(path.join(scratch, 'SHA256SUMS'), `${hash}  ${fixtureAsset}\n`);
     for (const shell of ['bash', 'pwsh']) {
-      for (const alias of [false, true]) {
-        const prefix = path.join(scratch, `${shell}-${slug}-${alias}`);
+      const aliases = [slug, triple, ...(slug.startsWith('linux-arm32') ? [slug.replace('arm32', 'armv7')] : [])];
+      for (const [index, alias] of aliases.entries()) {
+        const prefix = path.join(scratch, `${shell}-${slug}-${index}`);
         const selectionEnv = { ...env, VAELWAY_TARGET: slug, VAELWAY_INSTALL_DIR: prefix };
         // Slugs through environment; triples through CLI, overriding the env.
         if (shell === 'bash') {
-          await run('bash', ['install.sh', ...(alias ? ['--target', triple] : [])], selectionEnv);
+          await run('bash', ['install.sh', ...(index ? ['--target', alias] : [])], selectionEnv);
         } else {
-          await run(pwsh, ['-NoProfile', '-File', './install.ps1', ...(alias ? ['-Target', triple] : [])], selectionEnv);
+          await run(pwsh, ['-NoProfile', '-File', './install.ps1', ...(index ? ['-Target', alias] : [])], selectionEnv);
         }
         assert.equal((await run(path.join(prefix, 'bin', fixtureExe), ['--version'])).trim(), 'vaelway 0.0.0-alpha.0');
         assert.equal(await fs.readFile(path.join(prefix, 'share/vaelway/LICENSE.md'), 'utf8'),
@@ -199,6 +202,12 @@ try {
     { os: 'Linux', arch: 'aarch64', libc: 'gnu', slug: 'linux-arm64' },
     { os: 'Linux', arch: 'amd64', libc: 'musl', slug: 'linux-amd64-musl' },
     { os: 'Linux', arch: 'arm64', libc: 'musl', slug: 'linux-arm64-musl' },
+    ...['armv7l', 'armv8l', 'armhf'].flatMap(arch => [
+      { os: 'Linux', arch, libc: 'gnu', slug: 'linux-arm32' },
+      { os: 'Linux', arch, libc: 'musl', slug: 'linux-arm32-musl' },
+    ]),
+    { os: 'Linux', arch: 'Arm', libc: 'gnu', slug: 'linux-arm32', shell: 'pwsh' },
+    { os: 'Linux', arch: 'Arm', libc: 'musl', slug: 'linux-arm32-musl', shell: 'pwsh' },
     { os: 'Darwin', arch: 'x86_64', slug: 'macos-amd64' },
     { os: 'Darwin', arch: 'arm64', slug: 'macos-arm64' },
     { os: 'Darwin', arch: 'aarch64', slug: 'macos-arm64' },
@@ -212,7 +221,7 @@ try {
     const name = `vaelway-${tag}-${probe.slug}.${windows ? 'zip' : 'tar.gz'}`;
     const hash = await hashFile(path.join(scratch, name));
     await fs.writeFile(path.join(scratch, 'SHA256SUMS'), `${hash}  ${name}\n`);
-    for (const shell of windows ? ['bash'] : ['bash', 'pwsh']) {
+    for (const shell of 'shell' in probe ? [probe.shell] : windows ? ['bash'] : ['bash', 'pwsh']) {
       const prefix = path.join(scratch, `detect-${shell}-${count}`);
       const detectionEnv = {
         ...env, VAELWAY_TARGET: '', VAELWAY_LIBC: '', VAELWAY_INSTALL_DIR: prefix,
@@ -301,7 +310,7 @@ try {
   count++;
   await run('bash', ['install.sh', '--install-dir', '/'], env, false, 'refusing root');
   count++;
-  console.log(`PASS: ${count} installer scenarios (8 slugs + triples, bash + pwsh env/CLI, libc, checksum, symlink, hardlink, size, traversal, zip, URL/root guards); real binary smoke checks passed.`);
+  console.log(`PASS: ${count} installer scenarios (10 slugs + triples, ARMv7 aliases/detection, bash + pwsh env/CLI, libc, checksum, symlink, hardlink, size, traversal, zip, URL/root guards); real binary smoke checks passed.`);
 } finally {
   await new Promise<void>(resolve => server.close(() => resolve()));
   await fs.rm(scratch, { recursive: true, force: true });

@@ -136,7 +136,7 @@ if [[ -z $TARGET ]]; then
       arch=${PROCESSOR_ARCHITEW6432:-${PROCESSOR_ARCHITECTURE:-$arch}} ;;
     *) die "unsupported operating system" ;;
   esac
-  case "$arch" in x86_64|amd64|AMD64) arch=amd64 ;; aarch64|arm64|ARM64) arch=arm64 ;; *) die "unsupported architecture" ;; esac
+  case "$arch" in x86_64|amd64|AMD64) arch=amd64 ;; aarch64|arm64|ARM64) arch=arm64 ;; armv7*|armv8l|armhf) arch=arm32 ;; *) die "unsupported architecture" ;; esac
   TARGET="$os-$arch"
   if [[ $os == linux && $LIBC == musl ]]; then TARGET="$TARGET-musl"; fi
 fi
@@ -146,13 +146,15 @@ case "$TARGET" in
   aarch64-unknown-linux-gnu) TARGET=linux-arm64 ;;
   x86_64-unknown-linux-musl) TARGET=linux-amd64-musl ;;
   aarch64-unknown-linux-musl) TARGET=linux-arm64-musl ;;
+  armv7-unknown-linux-gnueabihf|linux-armv7) TARGET=linux-arm32 ;;
+  armv7-unknown-linux-musleabihf|linux-armv7-musl) TARGET=linux-arm32-musl ;;
   x86_64-apple-darwin) TARGET=macos-amd64 ;;
   aarch64-apple-darwin) TARGET=macos-arm64 ;;
   x86_64-pc-windows-msvc) TARGET=windows-amd64 ;;
   aarch64-pc-windows-msvc) TARGET=windows-arm64 ;;
 esac
 case "$TARGET" in
-  linux-amd64|linux-arm64|linux-amd64-musl|linux-arm64-musl|macos-amd64|macos-arm64) ext=tar.gz; exe=vaelway ;;
+  linux-amd64|linux-arm64|linux-amd64-musl|linux-arm64-musl|linux-arm32|linux-arm32-musl|macos-amd64|macos-arm64) ext=tar.gz; exe=vaelway ;;
   windows-amd64|windows-arm64) ext=zip; exe=vaelway.exe ;;
   *) die "unsupported release target" ;;
 esac

@@ -80,12 +80,12 @@ Checksums detect corruption; they are not independent release signatures.
 For local mock tests only, `VAELWAY_ALLOW_INSECURE_LOCALHOST=1` permits HTTP
 with the exact `127.0.0.1` or `localhost` authority.
 
-Release targets (amd64 and arm64 on each platform):
+Ten release targets (amd64/arm64 on each platform, plus Linux ARMv7 hard-float):
 
 | Platform | Normalized slugs |
 | --- | --- |
-| Linux glibc | `linux-amd64`, `linux-arm64` |
-| Linux static musl | `linux-amd64-musl`, `linux-arm64-musl` |
+| Linux glibc | `linux-amd64`, `linux-arm64`, `linux-arm32` |
+| Linux static musl | `linux-amd64-musl`, `linux-arm64-musl`, `linux-arm32-musl` |
 | macOS | `macos-amd64`, `macos-arm64` |
 | Windows | `windows-amd64`, `windows-arm64` |
 
@@ -96,6 +96,18 @@ Linux defaults to glibc unless Alpine or musl is detected. Set `VAELWAY_LIBC=mus
 pass `--libc musl` (Bash), or `-Libc musl` (PowerShell) to select static musl;
 `gnu` forces glibc detection off. An explicit target takes precedence over libc
 selection; CLI options override their environment counterparts.
+
+32-bit Raspberry Pi OS (`armv7*`, `armv8l`, `armhf`) selects `linux-arm32`;
+musl detection or overrides select `linux-arm32-musl`. Both installers also accept
+`linux-armv7` / `linux-armv7-musl` and the corresponding
+`armv7-unknown-linux-gnueabihf` / `armv7-unknown-linux-musleabihf` triples.
+ARM32 builds use Ubuntu 24.04 with GNU cross-compilers; static-PIE musl uses
+a digest-pinned cross-rs toolchain shared by CI link verification and releases.
+
+The release Docker image supports `linux/amd64`, `linux/arm64`, and `linux/arm/v7`.
+The first two compile natively; ARMv7 reuses the verified static musl release
+binary in `examples/Dockerfile.prebuilt`, with QEMU only for runtime image setup.
+`docker build -f examples/Dockerfile .` remains a standalone source build.
 
 The Bash installer requires curl, tar, standard Unix utilities, and sha256sum
 or shasum; Windows shells also require unzip with zipinfo support.
