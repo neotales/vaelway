@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
@@ -20,6 +21,7 @@ async fn audit_anchor_detects_tail_deletion_empty_truncation_and_missing_anchor(
     }
     audit.flush().await.unwrap();
     assert!(audit.verify_chain().unwrap());
+    #[cfg(unix)]
     for file in [&path, &dir.path().join("audit.head")] {
         assert_eq!(
             fs::metadata(file).unwrap().permissions().mode() & 0o777,

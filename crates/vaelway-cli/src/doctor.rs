@@ -146,12 +146,20 @@ async fn inspect(config: &VaelwayConfig, upstreams: bool, checks: &mut Vec<Value
     if config.docker.enabled {
         let endpoint = &config.docker.endpoint;
         let reachable = if let Some(path) = endpoint.strip_prefix("unix://") {
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                tokio::net::UnixStream::connect(path),
-            )
-            .await
-            .is_ok_and(|result| result.is_ok())
+            #[cfg(unix)]
+            {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::net::UnixStream::connect(path),
+                )
+                .await
+                .is_ok_and(|result| result.is_ok())
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                false
+            }
         } else {
             let url = endpoint.replacen("tcp://", "http://", 1);
             match reqwest::Url::parse(&url) {

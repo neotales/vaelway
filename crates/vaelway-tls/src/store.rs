@@ -5,6 +5,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{BufReader, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -283,6 +284,7 @@ impl FileCertificateStore {
     ) -> Result<Self, VaelwayError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
 
         if let Some(ref cfg) = age
@@ -565,9 +567,11 @@ impl CertificateStore for FileCertificateStore {
         let name = format!("{sanitized_id}-{generation:032x}");
         let bundles = self.dir.join("bundles");
         fs::create_dir_all(&bundles)?;
+        #[cfg(unix)]
         fs::set_permissions(&bundles, fs::Permissions::from_mode(0o700))?;
         let bundle = bundles.join(&name);
         fs::create_dir(&bundle)?;
+        #[cfg(unix)]
         fs::set_permissions(&bundle, fs::Permissions::from_mode(0o700))?;
         let cert_path = bundle.join("cert.pem");
         let key_pem_path = bundle.join("key.pem");
@@ -799,14 +803,18 @@ pub(crate) fn write_atomic_file(
     let suffix = u64::from_be_bytes(rand_bytes);
     let tmp_path = parent.join(format!(".{file_name}.tmp-{suffix:016x}"));
 
+    #[cfg(unix)]
     let mode = if secret_mode { 0o600 } else { 0o644 };
+    #[cfg(not(unix))]
+    let _ = secret_mode;
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp_path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(mode);
+        let mut file = options.open(&tmp_path)?;
         file.write_all(contents)?;
+        #[cfg(unix)]
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.sync_all()?;
         fs::rename(&tmp_path, dest)?;
@@ -926,6 +934,7 @@ impl VaelguardStore for VaelguardStoreStub {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use neotales_age::AgeKey;
@@ -984,8 +993,11 @@ mod tests {
         let generation =
             fs::read_to_string(dir.path().join(format!("{sanitized}.current"))).unwrap();
         let key_path = dir.path().join("bundles").join(generation).join("key.pem");
-        let perms = fs::metadata(&key_path).expect("key metadata").permissions();
-        assert_eq!(perms.mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let perms = fs::metadata(&key_path).expect("key metadata").permissions();
+            assert_eq!(perms.mode() & 0o777, 0o600);
+        }
 
         // Reopen store from disk to verify startup load and wildcard lookup
         let reopened = FileCertificateStore::open(dir.path()).expect("reopen");
@@ -1035,6 +1047,7 @@ mod tests {
         let key_pem_path = bundle.join("key.pem");
         assert!(key_age_path.exists());
         assert!(!key_pem_path.exists());
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&key_age_path)
                 .expect("age metadata")

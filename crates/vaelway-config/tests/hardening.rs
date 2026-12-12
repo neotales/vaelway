@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 
 use neotales_config::Source;
@@ -43,6 +44,7 @@ fn ucl_requires_bounded_regular_files_including_optional_roots() {
 }
 
 #[test]
+#[cfg(unix)]
 fn includes_are_jailed_after_canonicalization_and_opt_out_is_explicit() {
     let dir = tempdir().unwrap();
     let base = dir.path().join("base");

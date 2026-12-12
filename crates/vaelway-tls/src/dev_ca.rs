@@ -266,6 +266,7 @@ pub(crate) fn build_sans(domains: &[String]) -> Result<Vec<SubjectAltName>, Vael
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use tempfile::TempDir;
@@ -278,10 +279,13 @@ mod tests {
         let cfg = DevCaConfig::default();
 
         let ca1 = DevCa::load_or_create(dir.path(), &cfg).expect("create dev ca");
-        let key_perms = fs::metadata(dir.path().join("dev-ca.key.pem"))
-            .expect("ca key meta")
-            .permissions();
-        assert_eq!(key_perms.mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let key_perms = fs::metadata(dir.path().join("dev-ca.key.pem"))
+                .expect("ca key meta")
+                .permissions();
+            assert_eq!(key_perms.mode() & 0o777, 0o600);
+        }
 
         let ca2 = DevCa::load_or_create(dir.path(), &cfg).expect("reload dev ca");
         assert_eq!(ca1.ca_cert_pem(), ca2.ca_cert_pem());

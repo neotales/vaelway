@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -245,6 +246,7 @@ async fn restart_and_jsonl_only_replay_restore_exact_staged_endpoints() {
             expected["api"]["api-only"]
         );
     }
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(dir.path().join("ledger/deployments.jsonl"))
             .unwrap()
@@ -344,6 +346,7 @@ async fn synced_append_commits_even_when_checkpoint_rename_fails() {
         .stage_slot("api", stage_request("new", "127.0.0.1:9998"), "test")
         .await
         .unwrap();
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(dir.path().join("ledger/state.json"))
             .unwrap()

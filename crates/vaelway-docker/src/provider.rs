@@ -385,8 +385,18 @@ async fn connect_docker(endpoint: &str, api_version: Option<&str>) -> Result<Doc
     };
     let trimmed = endpoint.trim();
     let client = if trimmed.starts_with("unix://") || trimmed.starts_with('/') {
-        Docker::connect_with_unix(trimmed, CLIENT_TIMEOUT_SECS, &version)
-            .map_err(|err| VaelwayError::Docker(format!("unix socket connect failed: {err}")))
+        #[cfg(unix)]
+        {
+            Docker::connect_with_unix(trimmed, CLIENT_TIMEOUT_SECS, &version)
+                .map_err(|err| VaelwayError::Docker(format!("unix socket connect failed: {err}")))
+        }
+        #[cfg(not(unix))]
+        {
+            Err(VaelwayError::Docker(
+                "Unix socket Docker endpoints are unsupported on this platform; use http:// or tcp://"
+                    .into(),
+            ))
+        }
     } else if trimmed.starts_with("http://") || trimmed.starts_with("tcp://") {
         Docker::connect_with_http(trimmed, CLIENT_TIMEOUT_SECS, &version)
             .map_err(|err| VaelwayError::Docker(format!("http connect failed: {err}")))
