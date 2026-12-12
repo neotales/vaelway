@@ -31,6 +31,61 @@ Fast, zero-`unsafe` Rust reverse proxy and edge server. `0.0.0-alpha.0` is built
 
 Default branch is **`dev`**. License: MIT.
 
+Documentation: **https://vaelway.com**.
+
+## Install
+
+Linux, macOS, or Windows Git Bash/MSYS2/Cygwin (Bash 3.2+):
+
+```sh
+curl -fsSL https://vaelway.com/install.sh | bash
+curl -fsSL https://vaelway.com/install.sh | VAELWAY_VERSION=v0.0.0-alpha.0 bash
+curl -fsSL https://vaelway.com/install.sh | bash -s -- --version v0.0.0-alpha.0 --install-dir "$HOME/.vael"
+```
+
+Set environment variables on **Bash**, not only on curl: the left side of a
+pipeline does not configure the installer on the right.
+
+Windows PowerShell 5.1+, or PowerShell 7+ on Windows/Linux/macOS:
+
+```powershell
+irm https://vaelway.com/install.ps1 | iex
+$env:VAELWAY_VERSION="v0.0.0-alpha.0"; irm https://vaelway.com/install.ps1 | iex
+& ([scriptblock]::Create((irm https://vaelway.com/install.ps1))) -Version v0.0.0-alpha.0 -InstallDir "$HOME/.vael"
+# A downloaded local copy also accepts parameters:
+./install.ps1 -Version v0.0.0-alpha.0 -InstallDir "$HOME/.vael"
+```
+
+Options override environment variables; environment overrides defaults:
+
+| Environment | Bash | PowerShell | Default |
+| --- | --- | --- | --- |
+| `VAELWAY_VERSION` | `-v`, `--version` | `-Version` | `latest.txt` at vaelway.com, then GitHub `dev` |
+| `VAELWAY_INSTALL_DIR` (fallback `VAEL_INSTALL_DIR`) | `-d`, `--install-dir` | `-InstallDir` | `~/.vael` |
+| `VAELWAY_NO_MODIFY_PATH` | `--no-modify-path` | `-NoModifyPath` | false |
+| `VAELWAY_RELEASE_BASE` | `--release-base` | `-ReleaseBase` | `https://github.com/neotales/vaelway/releases/download` |
+| `VAELWAY_LATEST_URL` | `--latest-url` | `-LatestUrl` | overrides the default pointer URLs |
+| `VAELWAY_TARGET` | `--target` | `-Target` | detected release triple |
+| `VAELWAY_QUIET` | `-q`, `--quiet` | `-Quiet` | false |
+| — | `-h`, `--help` | `-Help` | show usage |
+
+Boolean environment values accept `1`, `true`, or `yes`. Installs only
+`bin/vaelway` (`vaelway.exe` on Windows) and `share/vaelway/LICENSE.md` under
+the prefix, preserving sibling tools. Unix profiles are never edited; a PATH
+hint is printed unless suppressed. PowerShell updates Windows user Path unless
+`-NoModifyPath` is set. Downloads require HTTPS/TLS 1.2+, verify `SHA256SUMS`
+before extraction, and reject unsafe archive entries and expansion over 256 MiB.
+Checksums detect corruption; they are not independent release signatures.
+For local mock tests only, `VAELWAY_ALLOW_INSECURE_LOCALHOST=1` permits HTTP
+with the exact `127.0.0.1` or `localhost` authority.
+
+Release targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+`aarch64-apple-darwin`, and `x86_64-pc-windows-msvc`.
+The Bash installer requires curl, tar, standard Unix utilities, and sha256sum
+or shasum; Windows shells also require unzip with zipinfo support.
+The installer URLs become available when the website publishes these root files;
+release assets require the separately authorized release tag.
+
 ## Benchmarks & Load Testing
 
 See [benchmarks/README.md](benchmarks/README.md) for opt-in micro-benchmarks,

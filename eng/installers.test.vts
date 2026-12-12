@@ -1,0 +1,185 @@
+import { createServer } from 'node:http';
+import { promises as fs } from 'node:fs';
+import { spawn } from 'node:child_process';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import process from 'node:process';
+
+const root = process.cwd();
+const scratch = await fs.mkdtemp(path.join(root, 'target/installers-test-'));
+const tag = 'v0.0.0-alpha.0';
+const target = 'x86_64-unknown-linux-gnu';
+const bundle = `vaelway-${tag}-${target}`;
+const asset = `${bundle}.tar.gz`;
+const zipBundle = `vaelway-${tag}-x86_64-pc-windows-msvc`;
+const zipAsset = `${zipBundle}.zip`;
+const pwsh = process.env.PWSh || 'pwsh';
+let count = 0;
+async function run(command: string, args: string[], env = {}, success = true, error = '') {
+  const result = await new Promise<{ code: number; output: string }>((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd: root, env: { ...process.env, TMPDIR: scratch, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let output = '';
+    child.stdout.on('data', data => { output += data; });
+    child.stderr.on('data', data => { output += data; });
+    child.on('error', reject);
+    child.on('close', code => resolve({ code: code ?? -1, output }));
+  });
+  assert.equal(result.code === 0, success, result.output);
+  if (error) assert.ok(result.output.includes(error), result.output);
+  return result.output;
+}
+async function hashFile(file: string) {
+  // Native streaming hashing avoids VaelJS alpha's per-update hash size cap.
+  return (await run('sha256sum', [file])).split(' ')[0];
+}
+const server = createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url || '/', 'http://localhost');
+    const files = new Map([
+      ['/latest.txt', path.join(root, 'latest.txt')],
+      [`/${tag}/${asset}`, path.join(scratch, asset)],
+      [`/${tag}/SHA256SUMS`, path.join(scratch, 'SHA256SUMS')],
+      [`/${tag}/${zipAsset}`, path.join(scratch, zipAsset)],
+    ]);
+    const file = files.get(url.pathname);
+    if (!file) { res.writeHead(404); res.end(); return; }
+    const bytes = await fs.readFile(file);
+    res.writeHead(200, { 'Content-Length': bytes.length });
+    // Keep writes below VaelJS alpha's per-socket-write cap.
+    for (let offset = 0; offset < bytes.length; offset += 65536) {
+      if (!res.write(bytes.subarray(offset, offset + 65536))) {
+        await new Promise<void>(resolve => res.once('drain', resolve));
+      }
+    }
+    res.end();
+  } catch { res.writeHead(500); res.end(); }
+});
+try {
+  await fs.mkdir(path.join(scratch, bundle));
+  await fs.copyFile(path.join(root, 'target/debug/vaelway'), path.join(scratch, bundle, 'vaelway'));
+  await run('strip', [path.join(scratch, bundle, 'vaelway')]);
+  await fs.copyFile(path.join(root, 'LICENSE.md'), path.join(scratch, bundle, 'LICENSE.md'));
+  await fs.copyFile(path.join(root, 'README.md'), path.join(scratch, bundle, 'README.md'));
+  await fs.copyFile(path.join(root, 'CHANGELOG.md'), path.join(scratch, bundle, 'CHANGELOG.md'));
+  await fs.mkdir(path.join(scratch, bundle, 'examples'));
+  for (const name of ['vaelway.ucl', 'vaelway.toml']) {
+    await fs.copyFile(path.join(root, 'examples', name), path.join(scratch, bundle, 'examples', name));
+  }
+  async function pack() {
+    await run('tar', ['-czf', path.join(scratch, asset), '-C', scratch, bundle]);
+    const hash = await hashFile(path.join(scratch, asset));
+    await fs.writeFile(path.join(scratch, 'SHA256SUMS'), `${hash}  ${asset}\n`);
+  }
+  await pack();
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const base = `http://127.0.0.1:${address.port}`;
+  const env = {
+    VAELWAY_ALLOW_INSECURE_LOCALHOST: '1',
+    VAELWAY_VERSION: '',
+    VAELWAY_INSTALL_DIR: path.join(scratch, 'bash-env'),
+    VAELWAY_LATEST_URL: `${base}/latest.txt`,
+    VAELWAY_RELEASE_BASE: base,
+    VAELWAY_NO_MODIFY_PATH: '1',
+    VAELWAY_TARGET: target,
+  };
+  async function installed(prefix: string) {
+    assert.equal((await run(path.join(prefix, 'bin/vaelway'), ['--version'])).trim(), 'vaelway 0.0.0-alpha.0');
+    assert.equal(await fs.readFile(path.join(prefix, 'share/vaelway/LICENSE.md'), 'utf8'),
+      await fs.readFile(path.join(root, 'LICENSE.md'), 'utf8'));
+    count++;
+  }
+  await run('bash', ['install.sh'], env);
+  await installed(env.VAELWAY_INSTALL_DIR);
+  await run('bash', ['install.sh', '--version', tag, '--install-dir', path.join(scratch, 'bash-cli')],
+    { ...env, VAELWAY_VERSION: 'invalid' });
+  await installed(path.join(scratch, 'bash-cli'));
+  const psEnv = { ...env, VAELWAY_INSTALL_DIR: path.join(scratch, 'ps-env') };
+  await run(pwsh, ['-NoProfile', '-Command', "Get-Content install.ps1 -Raw | Invoke-Expression"], psEnv);
+  await installed(psEnv.VAELWAY_INSTALL_DIR);
+  await run(pwsh, ['-NoProfile', '-File', './install.ps1', '-Version', tag,
+    '-InstallDir', path.join(scratch, 'ps-cli')], { ...env, VAELWAY_VERSION: 'invalid' });
+  await installed(path.join(scratch, 'ps-cli'));
+  await fs.writeFile(path.join(scratch, 'SHA256SUMS'), `${'0'.repeat(64)}  ${asset}\n`);
+  for (const shell of ['bash', 'pwsh']) {
+    const prefix = path.join(scratch, `bad-${shell}`);
+    if (shell === 'bash') await run('bash', ['install.sh'], { ...env, VAELWAY_INSTALL_DIR: prefix }, false, 'SHA-256 mismatch');
+    else await run(pwsh, ['-NoProfile', '-File', './install.ps1'], { ...env, VAELWAY_INSTALL_DIR: prefix }, false, 'SHA-256 mismatch');
+    await assert.rejects(fs.access(path.join(prefix, 'bin/vaelway')));
+    count++;
+  }
+  // A matching checksum must not bypass the pre-extraction type gate.
+  await fs.rename(path.join(scratch, bundle, 'vaelway'), path.join(scratch, 'real-binary'));
+  await fs.symlink('../real-binary', path.join(scratch, bundle, 'vaelway'));
+  await pack();
+  await run('bash', ['install.sh'], env, false, 'unsafe archive');
+  await run(pwsh, ['-NoProfile', '-File', './install.ps1'], env, false, 'unsafe tar member type');
+  count += 2;
+  await fs.unlink(path.join(scratch, bundle, 'vaelway'));
+  await run('ln', [path.join(scratch, 'real-binary'), path.join(scratch, bundle, 'vaelway')]);
+  await fs.unlink(path.join(scratch, bundle, 'README.md'));
+  await run('ln', [path.join(scratch, bundle, 'vaelway'), path.join(scratch, bundle, 'README.md')]);
+  await pack();
+  await run('bash', ['install.sh'], env, false, 'unsafe archive');
+  await run(pwsh, ['-NoProfile', '-File', './install.ps1'], env, false, 'unsafe tar member type');
+  count += 2;
+  await fs.unlink(path.join(scratch, bundle, 'README.md'));
+  // Sparse over-limit file keeps the compressed fixture small.
+  await run('truncate', ['-s', '268435457', path.join(scratch, bundle, 'README.md')]);
+  await pack();
+  await run('bash', ['install.sh'], env, false, 'unsafe archive');
+  await run(pwsh, ['-NoProfile', '-File', './install.ps1'], env, false, 'tar size limit exceeded');
+  count += 2;
+  await fs.unlink(path.join(scratch, bundle, 'README.md'));
+  await run('tar', ['-czf', path.join(scratch, asset), '--transform', `s|${bundle}/vaelway|${bundle}/../vaelway|`,
+    '-C', scratch, bundle]);
+  const traversalHash = await hashFile(path.join(scratch, asset));
+  await fs.writeFile(path.join(scratch, 'SHA256SUMS'), `${traversalHash}  ${asset}\n`);
+  await run('bash', ['install.sh'], env, false, 'unsafe archive paths');
+  await run(pwsh, ['-NoProfile', '-File', './install.ps1'], env, false, 'unexpected archive file');
+  count += 2;
+  // Exercise the Windows zip payload path on Linux with the real ELF binary
+  // named .exe. This tests archive handling, not Windows native execution.
+  await fs.mkdir(path.join(scratch, zipBundle));
+  await fs.copyFile(path.join(scratch, 'real-binary'), path.join(scratch, zipBundle, 'vaelway.exe'));
+  await fs.copyFile(path.join(root, 'LICENSE.md'), path.join(scratch, zipBundle, 'LICENSE.md'));
+  await run(pwsh, ['-NoProfile', '-Command',
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::CreateFromDirectory($env:ZIP_SOURCE, $env:ZIP_DEST, [IO.Compression.CompressionLevel]::Fastest, $true)'],
+    { ZIP_SOURCE: path.join(scratch, zipBundle), ZIP_DEST: path.join(scratch, zipAsset) });
+  const zipHash = await hashFile(path.join(scratch, zipAsset));
+  await fs.writeFile(path.join(scratch, 'SHA256SUMS'), `${zipHash}  ${zipAsset}\n`);
+  for (const shell of ['bash', 'pwsh']) {
+    const prefix = path.join(scratch, `zip-${shell}`);
+    const zipEnv = { ...env, VAELWAY_TARGET: 'x86_64-pc-windows-msvc', VAELWAY_INSTALL_DIR: prefix };
+    if (shell === 'bash') await run('bash', ['install.sh'], zipEnv);
+    else await run(pwsh, ['-NoProfile', '-File', './install.ps1'], zipEnv);
+    assert.equal((await run(path.join(prefix, 'bin/vaelway.exe'), ['--version'])).trim(), 'vaelway 0.0.0-alpha.0');
+    count++;
+  }
+  await run(pwsh, ['-NoProfile', '-Command',
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::Open($env:ZIP_DEST, [IO.Compression.ZipArchiveMode]::Update); try { $z.GetEntry($env:ZIP_ENTRY).ExternalAttributes = -1610612736 } finally { $z.Dispose() }'],
+    { ZIP_DEST: path.join(scratch, zipAsset), ZIP_ENTRY: `${zipBundle}/vaelway.exe` });
+  const unsafeZipHash = await hashFile(path.join(scratch, zipAsset));
+  await fs.writeFile(path.join(scratch, 'SHA256SUMS'), `${unsafeZipHash}  ${zipAsset}\n`);
+  await run('bash', ['install.sh', '--target', 'x86_64-pc-windows-msvc'], env, false, 'unsafe archive types');
+  await run(pwsh, ['-NoProfile', '-File', './install.ps1', '-Target', 'x86_64-pc-windows-msvc'], env, false, 'unsafe zip member type');
+  count += 2;
+  // Validate URL exception boundaries and root rejection, before any install.
+  for (const url of ['http://localhost.attacker.invalid/files', 'http://127.0.0.1@attacker.invalid/files']) {
+    await run('bash', ['install.sh', '--release-base', url], env, false, 'unsafe release base');
+    await run(pwsh, ['-NoProfile', '-File', './install.ps1', '-ReleaseBase', url], env, false, 'URL');
+    count += 2;
+  }
+  await run(pwsh, ['-NoProfile', '-File', './install.ps1', '-InstallDir', '/'], env, false, 'refusing root');
+  count++;
+  await run('bash', ['install.sh', '--install-dir', '/'], env, false, 'refusing root');
+  count++;
+  console.log(`PASS: ${count} installer scenarios (bash + pwsh env/CLI, checksum, symlink, hardlink, size, traversal, zip, URL/root guards); real binary smoke checks passed.`);
+} finally {
+  await new Promise<void>(resolve => server.close(() => resolve()));
+  await fs.rm(scratch, { recursive: true, force: true });
+}
