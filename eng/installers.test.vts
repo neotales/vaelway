@@ -8,12 +8,26 @@ import process from 'node:process';
 const root = process.cwd();
 const scratch = await fs.mkdtemp(path.join(root, 'target/installers-test-'));
 const tag = 'v0.0.0-alpha.0';
-const target = 'x86_64-unknown-linux-gnu';
+const target = 'linux-amd64';
 const bundle = `vaelway-${tag}-${target}`;
 const asset = `${bundle}.tar.gz`;
-const zipBundle = `vaelway-${tag}-x86_64-pc-windows-msvc`;
+const zipBundle = `vaelway-${tag}-windows-arm64`;
 const zipAsset = `${zipBundle}.zip`;
-const pwsh = process.env.PWSh || 'pwsh';
+const pwsh = process.env.PWSH || process.env.PWSh || 'pwsh';
+const targets = [
+  ['linux-amd64', 'x86_64-unknown-linux-gnu'],
+  ['linux-arm64', 'aarch64-unknown-linux-gnu'],
+  ['linux-amd64-musl', 'x86_64-unknown-linux-musl'],
+  ['linux-arm64-musl', 'aarch64-unknown-linux-musl'],
+  ['macos-amd64', 'x86_64-apple-darwin'],
+  ['macos-arm64', 'aarch64-apple-darwin'],
+  ['windows-amd64', 'x86_64-pc-windows-msvc'],
+  ['windows-arm64', 'aarch64-pc-windows-msvc'],
+];
+const files = new Map([
+  ['/latest.txt', path.join(root, 'latest.txt')],
+  [`/${tag}/SHA256SUMS`, path.join(scratch, 'SHA256SUMS')],
+]);
 let count = 0;
 async function run(command: string, args: string[], env = {}, success = true, error = '') {
   const result = await new Promise<{ code: number; output: string }>((resolve, reject) => {
@@ -38,12 +52,6 @@ async function hashFile(file: string) {
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url || '/', 'http://localhost');
-    const files = new Map([
-      ['/latest.txt', path.join(root, 'latest.txt')],
-      [`/${tag}/${asset}`, path.join(scratch, asset)],
-      [`/${tag}/SHA256SUMS`, path.join(scratch, 'SHA256SUMS')],
-      [`/${tag}/${zipAsset}`, path.join(scratch, zipAsset)],
-    ]);
     const file = files.get(url.pathname);
     if (!file) { res.writeHead(404); res.end(); return; }
     const bytes = await fs.readFile(file);
@@ -73,6 +81,8 @@ try {
     const hash = await hashFile(path.join(scratch, asset));
     await fs.writeFile(path.join(scratch, 'SHA256SUMS'), `${hash}  ${asset}\n`);
   }
+  files.set(`/${tag}/${asset}`, path.join(scratch, asset));
+  files.set(`/${tag}/${zipAsset}`, path.join(scratch, zipAsset));
   await pack();
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -86,6 +96,7 @@ try {
     VAELWAY_RELEASE_BASE: base,
     VAELWAY_NO_MODIFY_PATH: '1',
     VAELWAY_TARGET: target,
+    VAELWAY_LIBC: '',
   };
   async function installed(prefix: string) {
     assert.equal((await run(path.join(prefix, 'bin/vaelway'), ['--version'])).trim(), 'vaelway 0.0.0-alpha.0');
@@ -104,6 +115,118 @@ try {
   await run(pwsh, ['-NoProfile', '-File', './install.ps1', '-Version', tag,
     '-InstallDir', path.join(scratch, 'ps-cli')], { ...env, VAELWAY_VERSION: 'invalid' });
   await installed(path.join(scratch, 'ps-cli'));
+  // Every normalized slug and legacy triple must request the normalized asset
+  // and directory. Foreign-platform fixtures carry the host ELF binary: this
+  // verifies installer selection/layout, not cross-platform native execution.
+  for (const [slug, triple] of targets) {
+    const fixtureBundle = `vaelway-${tag}-${slug}`;
+    const windows = slug.startsWith('windows-');
+    const fixtureExe = windows ? 'vaelway.exe' : 'vaelway';
+    const fixtureAsset = `${fixtureBundle}.${windows ? 'zip' : 'tar.gz'}`;
+    const fixtureDir = path.join(scratch, fixtureBundle);
+    const fixturePath = path.join(scratch, fixtureAsset);
+    if (slug !== target) {
+      await fs.mkdir(fixtureDir);
+      await fs.copyFile(path.join(scratch, bundle, 'vaelway'), path.join(fixtureDir, fixtureExe));
+      await fs.copyFile(path.join(root, 'LICENSE.md'), path.join(fixtureDir, 'LICENSE.md'));
+      if (windows) {
+        await run(pwsh, ['-NoProfile', '-Command',
+          'Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::CreateFromDirectory($env:ZIP_SOURCE, $env:ZIP_DEST, [IO.Compression.CompressionLevel]::Fastest, $true)'],
+          { ZIP_SOURCE: fixtureDir, ZIP_DEST: fixturePath });
+      } else {
+        await run('tar', ['-czf', fixturePath, '-C', scratch, fixtureBundle]);
+      }
+    }
+    files.set(`/${tag}/${fixtureAsset}`, fixturePath);
+    const hash = await hashFile(fixturePath);
+    await fs.writeFile(path.join(scratch, 'SHA256SUMS'), `${hash}  ${fixtureAsset}\n`);
+    for (const shell of ['bash', 'pwsh']) {
+      for (const alias of [false, true]) {
+        const prefix = path.join(scratch, `${shell}-${slug}-${alias}`);
+        const selectionEnv = { ...env, VAELWAY_TARGET: slug, VAELWAY_INSTALL_DIR: prefix };
+        // Slugs through environment; triples through CLI, overriding the env.
+        if (shell === 'bash') {
+          await run('bash', ['install.sh', ...(alias ? ['--target', triple] : [])], selectionEnv);
+        } else {
+          await run(pwsh, ['-NoProfile', '-File', './install.ps1', ...(alias ? ['-Target', triple] : [])], selectionEnv);
+        }
+        assert.equal((await run(path.join(prefix, 'bin', fixtureExe), ['--version'])).trim(), 'vaelway 0.0.0-alpha.0');
+        assert.equal(await fs.readFile(path.join(prefix, 'share/vaelway/LICENSE.md'), 'utf8'),
+          await fs.readFile(path.join(root, 'LICENSE.md'), 'utf8'));
+        count++;
+      }
+    }
+  }
+  // No explicit target: exercise native Linux selection and libc precedence.
+  const nativeArch = (await run('uname', ['-m'])).trim() === 'aarch64' ? 'arm64' : 'amd64';
+  for (const libc of ['gnu', 'musl']) {
+    const slug = `linux-${nativeArch}${libc === 'musl' ? '-musl' : ''}`;
+    const name = `vaelway-${tag}-${slug}.tar.gz`;
+    const hash = await hashFile(path.join(scratch, name));
+    await fs.writeFile(path.join(scratch, 'SHA256SUMS'), `${hash}  ${name}\n`);
+    for (const shell of ['bash', 'pwsh']) {
+      for (const cli of [false, true]) {
+        const prefix = path.join(scratch, `libc-${libc}-${shell}-${cli}`);
+        const libcEnv = { ...env, VAELWAY_TARGET: '', VAELWAY_LIBC: cli ? (libc === 'musl' ? 'gnu' : 'musl') : libc,
+          VAELWAY_INSTALL_DIR: prefix };
+        if (shell === 'bash') await run('bash', ['install.sh', ...(cli ? ['--libc', libc] : [])], libcEnv);
+        else await run(pwsh, ['-NoProfile', '-File', './install.ps1', ...(cli ? ['-Libc', libc] : [])], libcEnv);
+        await installed(prefix);
+      }
+    }
+  }
+  for (const shell of ['bash', 'pwsh']) {
+    const args = shell === 'bash' ? ['install.sh'] : ['-NoProfile', '-File', './install.ps1'];
+    const command = shell === 'bash' ? 'bash' : pwsh;
+    await run(command, args, { ...env, VAELWAY_LIBC: 'invalid' }, false, 'unsupported libc');
+    await run(command, args, { ...env, VAELWAY_TARGET: 'linux-riscv64' }, false, 'unsupported release target');
+    count += 2;
+  }
+  // Mock only OS probes; downloads, checksums, extraction, and execution remain
+  // real. In particular, musl ldd emits stderr and exits nonzero.
+  const probes = path.join(scratch, 'probes');
+  await fs.mkdir(probes);
+  for (const [name, source] of [
+    ['uname', '#!/bin/sh\ncase "$1" in -s) echo "$MOCK_OS";; -m) echo "$MOCK_ARCH";; *) exit 1;; esac\n'],
+    ['ldd', '#!/bin/sh\nif [ "$MOCK_LIBC" = musl ]; then echo "musl libc" >&2; exit 1; fi\necho "GNU libc"\n'],
+    ['sysctl', '#!/bin/sh\necho "${MOCK_TRANSLATED:-0}"\n'],
+  ]) {
+    await fs.writeFile(path.join(probes, name), source);
+    await run('chmod', ['0755', path.join(probes, name)]);
+  }
+  const detectionCases = [
+    { os: 'Linux', arch: 'x86_64', libc: 'gnu', slug: 'linux-amd64' },
+    { os: 'Linux', arch: 'aarch64', libc: 'gnu', slug: 'linux-arm64' },
+    { os: 'Linux', arch: 'amd64', libc: 'musl', slug: 'linux-amd64-musl' },
+    { os: 'Linux', arch: 'arm64', libc: 'musl', slug: 'linux-arm64-musl' },
+    { os: 'Darwin', arch: 'x86_64', slug: 'macos-amd64' },
+    { os: 'Darwin', arch: 'arm64', slug: 'macos-arm64' },
+    { os: 'Darwin', arch: 'aarch64', slug: 'macos-arm64' },
+    { os: 'Darwin', arch: 'x86_64', translated: '1', slug: 'macos-arm64' },
+    { os: 'MINGW64_NT-10.0', arch: 'x86_64', processor: 'AMD64', slug: 'windows-amd64' },
+    { os: 'MSYS_NT-10.0', arch: 'aarch64', processor: 'ARM64', slug: 'windows-arm64' },
+    { os: 'CYGWIN_NT-10.0', arch: 'x86_64', processor: 'ARM64', slug: 'windows-arm64' },
+  ];
+  for (const probe of detectionCases) {
+    const windows = probe.slug.startsWith('windows-');
+    const name = `vaelway-${tag}-${probe.slug}.${windows ? 'zip' : 'tar.gz'}`;
+    const hash = await hashFile(path.join(scratch, name));
+    await fs.writeFile(path.join(scratch, 'SHA256SUMS'), `${hash}  ${name}\n`);
+    for (const shell of windows ? ['bash'] : ['bash', 'pwsh']) {
+      const prefix = path.join(scratch, `detect-${shell}-${count}`);
+      const detectionEnv = {
+        ...env, VAELWAY_TARGET: '', VAELWAY_LIBC: '', VAELWAY_INSTALL_DIR: prefix,
+        PATH: `${probes}:${process.env.PATH}`, MOCK_OS: probe.os, MOCK_ARCH: probe.arch,
+        MOCK_LIBC: probe.libc || '', MOCK_TRANSLATED: probe.translated || '0',
+        PROCESSOR_ARCHITEW6432: '', PROCESSOR_ARCHITECTURE: probe.processor || '',
+      };
+      if (shell === 'bash') await run('bash', ['install.sh'], detectionEnv);
+      else await run(pwsh, ['-NoProfile', '-File', './install.ps1'], detectionEnv);
+      assert.equal((await run(path.join(prefix, 'bin', windows ? 'vaelway.exe' : 'vaelway'), ['--version'])).trim(),
+        'vaelway 0.0.0-alpha.0');
+      count++;
+    }
+  }
   await fs.writeFile(path.join(scratch, 'SHA256SUMS'), `${'0'.repeat(64)}  ${asset}\n`);
   for (const shell of ['bash', 'pwsh']) {
     const prefix = path.join(scratch, `bad-${shell}`);
@@ -144,7 +267,7 @@ try {
   count += 2;
   // Exercise the Windows zip payload path on Linux with the real ELF binary
   // named .exe. This tests archive handling, not Windows native execution.
-  await fs.mkdir(path.join(scratch, zipBundle));
+  await fs.unlink(path.join(scratch, zipAsset));
   await fs.copyFile(path.join(scratch, 'real-binary'), path.join(scratch, zipBundle, 'vaelway.exe'));
   await fs.copyFile(path.join(root, 'LICENSE.md'), path.join(scratch, zipBundle, 'LICENSE.md'));
   await run(pwsh, ['-NoProfile', '-Command',
@@ -154,7 +277,7 @@ try {
   await fs.writeFile(path.join(scratch, 'SHA256SUMS'), `${zipHash}  ${zipAsset}\n`);
   for (const shell of ['bash', 'pwsh']) {
     const prefix = path.join(scratch, `zip-${shell}`);
-    const zipEnv = { ...env, VAELWAY_TARGET: 'x86_64-pc-windows-msvc', VAELWAY_INSTALL_DIR: prefix };
+    const zipEnv = { ...env, VAELWAY_TARGET: 'windows-arm64', VAELWAY_INSTALL_DIR: prefix };
     if (shell === 'bash') await run('bash', ['install.sh'], zipEnv);
     else await run(pwsh, ['-NoProfile', '-File', './install.ps1'], zipEnv);
     assert.equal((await run(path.join(prefix, 'bin/vaelway.exe'), ['--version'])).trim(), 'vaelway 0.0.0-alpha.0');
@@ -165,8 +288,8 @@ try {
     { ZIP_DEST: path.join(scratch, zipAsset), ZIP_ENTRY: `${zipBundle}/vaelway.exe` });
   const unsafeZipHash = await hashFile(path.join(scratch, zipAsset));
   await fs.writeFile(path.join(scratch, 'SHA256SUMS'), `${unsafeZipHash}  ${zipAsset}\n`);
-  await run('bash', ['install.sh', '--target', 'x86_64-pc-windows-msvc'], env, false, 'unsafe archive types');
-  await run(pwsh, ['-NoProfile', '-File', './install.ps1', '-Target', 'x86_64-pc-windows-msvc'], env, false, 'unsafe zip member type');
+  await run('bash', ['install.sh', '--target', 'aarch64-pc-windows-msvc'], env, false, 'unsafe archive types');
+  await run(pwsh, ['-NoProfile', '-File', './install.ps1', '-Target', 'aarch64-pc-windows-msvc'], env, false, 'unsafe zip member type');
   count += 2;
   // Validate URL exception boundaries and root rejection, before any install.
   for (const url of ['http://localhost.attacker.invalid/files', 'http://127.0.0.1@attacker.invalid/files']) {
@@ -178,7 +301,7 @@ try {
   count++;
   await run('bash', ['install.sh', '--install-dir', '/'], env, false, 'refusing root');
   count++;
-  console.log(`PASS: ${count} installer scenarios (bash + pwsh env/CLI, checksum, symlink, hardlink, size, traversal, zip, URL/root guards); real binary smoke checks passed.`);
+  console.log(`PASS: ${count} installer scenarios (8 slugs + triples, bash + pwsh env/CLI, libc, checksum, symlink, hardlink, size, traversal, zip, URL/root guards); real binary smoke checks passed.`);
 } finally {
   await new Promise<void>(resolve => server.close(() => resolve()));
   await fs.rm(scratch, { recursive: true, force: true });
