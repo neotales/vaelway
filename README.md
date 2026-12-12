@@ -27,7 +27,7 @@ Expansion is single-pass, so dollar signs in substituted values stay literal.
 | ACME `eab_hmac_key` | `${ACME_EAB_HMAC_KEY}` |
 | Admin `bearer_tokens` entry | `${VAELWAY_ADMIN_TOKEN:?export the admin token}` |
 
-Fast, zero-`unsafe` Rust reverse proxy and edge server. `0.0.0-alpha.0` is built on `neotales-*` and `vaelx-*` for Docker, bare servers, and Kubernetes.
+Fast, zero-`unsafe` Rust reverse proxy and edge server. `0.0.0-alpha.1` is built on `neotales-*` and `vaelx-*` for Docker, bare servers, and Kubernetes.
 
 Default branch is **`dev`**. License: MIT.
 
@@ -39,8 +39,8 @@ Linux, macOS, or Windows Git Bash/MSYS2/Cygwin (Bash 3.2+):
 
 ```sh
 curl -fsSL https://vaelway.com/install.sh | bash
-curl -fsSL https://vaelway.com/install.sh | VAELWAY_VERSION=v0.0.0-alpha.0 bash
-curl -fsSL https://vaelway.com/install.sh | bash -s -- --version v0.0.0-alpha.0 --install-dir "$HOME/.vael"
+curl -fsSL https://vaelway.com/install.sh | VAELWAY_VERSION=v0.0.0-alpha.1 bash
+curl -fsSL https://vaelway.com/install.sh | bash -s -- --version v0.0.0-alpha.1 --install-dir "$HOME/.vael"
 ```
 
 Set environment variables on **Bash**, not only on curl: the left side of a
@@ -50,10 +50,10 @@ Windows PowerShell 5.1+, or PowerShell 7+ on Windows/Linux/macOS:
 
 ```powershell
 irm https://vaelway.com/install.ps1 | iex
-$env:VAELWAY_VERSION="v0.0.0-alpha.0"; irm https://vaelway.com/install.ps1 | iex
-& ([scriptblock]::Create((irm https://vaelway.com/install.ps1))) -Version v0.0.0-alpha.0 -InstallDir "$HOME/.vael"
+$env:VAELWAY_VERSION="v0.0.0-alpha.1"; irm https://vaelway.com/install.ps1 | iex
+& ([scriptblock]::Create((irm https://vaelway.com/install.ps1))) -Version v0.0.0-alpha.1 -InstallDir "$HOME/.vael"
 # A downloaded local copy also accepts parameters:
-./install.ps1 -Version v0.0.0-alpha.0 -InstallDir "$HOME/.vael"
+./install.ps1 -Version v0.0.0-alpha.1 -InstallDir "$HOME/.vael"
 ```
 
 Options override environment variables; environment overrides defaults:
@@ -131,7 +131,7 @@ runtime startup also attempts installation. Shut down the returned runtime expli
 The certificate store may be in memory, but runtime state, deployment ledger and audit
 log currently require filesystem storage.
 
-## Key features (`0.0.0-alpha.0`)
+## Key features (`0.0.0-alpha.1`)
 
 - **Config.** UCL (nginx-style, pure Rust, `.include`), TOML, YAML, JSON, `conf.d/`, `.env`, and `${VAR}` / `${VAR:-default}` interpolation. Hot reload. `VAELWAY_` environment overrides use `__` as the nesting separator (`VAELWAY_ADMIN__BIND`).
 - **L7.** HTTP/1.1, HTTP/2, h2c/gRPC, WebSockets, GCRA rate limiting, Ed25519 JWT forward-auth, circuit breaker, bulkhead, idempotent retries, active and passive health checks.

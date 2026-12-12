@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -24,15 +24,15 @@ must_use_candidate = "allow"
 
 [workspace.dependencies]
 # Internal workspace crates
-vaelway-core = { version = "0.0.0-alpha.0", path = "crates/vaelway-core" }
-vaelway-config = { version = "0.0.0-alpha.0", path = "crates/vaelway-config" }
-vaelway-observability = { version = "0.0.0-alpha.0", path = "crates/vaelway-observability" }
-vaelway-tls = { version = "0.0.0-alpha.0", path = "crates/vaelway-tls" }
-vaelway-deploy = { version = "0.0.0-alpha.0", path = "crates/vaelway-deploy" }
-vaelway-docker = { version = "0.0.0-alpha.0", path = "crates/vaelway-docker" }
-vaelway-proxy = { version = "0.0.0-alpha.0", path = "crates/vaelway-proxy" }
-vaelway-admin = { version = "0.0.0-alpha.0", path = "crates/vaelway-admin" }
-vaelway-runtime = { version = "0.0.0-alpha.0", path = "crates/vaelway-runtime" }
+vaelway-core = { version = "0.0.0-alpha.1", path = "crates/vaelway-core" }
+vaelway-config = { version = "0.0.0-alpha.1", path = "crates/vaelway-config" }
+vaelway-observability = { version = "0.0.0-alpha.1", path = "crates/vaelway-observability" }
+vaelway-tls = { version = "0.0.0-alpha.1", path = "crates/vaelway-tls" }
+vaelway-deploy = { version = "0.0.0-alpha.1", path = "crates/vaelway-deploy" }
+vaelway-docker = { version = "0.0.0-alpha.1", path = "crates/vaelway-docker" }
+vaelway-proxy = { version = "0.0.0-alpha.1", path = "crates/vaelway-proxy" }
+vaelway-admin = { version = "0.0.0-alpha.1", path = "crates/vaelway-admin" }
+vaelway-runtime = { version = "0.0.0-alpha.1", path = "crates/vaelway-runtime" }
 
 # Async & HTTP/Proxy runtime
 tokio = { version = "1.54.1", default-features = false, features = ["sync", "time"] }

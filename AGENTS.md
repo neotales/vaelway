@@ -1,6 +1,6 @@
 # Agents and contributors
 
-Work only in this repo unless the user explicitly names another. Default branch is **`dev`**, not `main`. Version `0.0.0-alpha.0`. Do not change Rust to satisfy a docs task.
+Work only in this repo unless the user explicitly names another. Default branch is **`dev`**, not `main`. Version `0.0.0-alpha.1`. Do not change Rust to satisfy a docs task.
 
 ## Crate map
 

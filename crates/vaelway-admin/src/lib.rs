@@ -17,7 +17,7 @@ pub use server::{AdminServer, build_router};
 pub use state::{AdminDependencies, AdminState};
 
 /// Crate version reported by `GET /api/v1/status`.
-pub const VERSION: &str = "0.0.0-alpha.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Re-exports used by the admin integration suite.
 ///

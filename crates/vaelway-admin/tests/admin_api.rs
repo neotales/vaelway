@@ -100,7 +100,7 @@ async fn bearer_auth_accepts_only_the_configured_token() {
 
     let ok = harness.authed("/api/v1/status", "correct-token").await;
     assert_eq!(ok.status, 200);
-    assert_eq!(ok.json["version"], "0.0.0-alpha.0");
+    assert_eq!(ok.json["version"], vaelway_admin::VERSION);
 
     let api_key = harness
         .request(

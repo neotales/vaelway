@@ -838,7 +838,7 @@ fn remove_if_exists(path: &Path) -> Result<(), VaelwayError> {
 
 /// Documented adapter stub implementing [`vaelway_core::traits::VaelguardStore`].
 ///
-/// Vaelguard central KMS and automated vault rotation are deferred past `0.0.0-alpha.0`.
+/// Vaelguard central KMS and automated vault rotation are deferred past `0.0.0-alpha.1`.
 /// This stub preserves the [`VaelguardStore`] extension seam so callers can wire Vaelguard
 /// integrations cleanly without breaking trait signatures when the vault client ships.
 #[derive(Clone, Debug)]
@@ -873,28 +873,28 @@ impl VaelguardStoreStub {
 impl CertificateStore for VaelguardStoreStub {
     async fn get(&self, _domain_or_id: &str) -> Result<Option<StoredCertificate>, VaelwayError> {
         Err(VaelwayError::Tls(
-            "NotImplemented: Vaelguard central KMS store is a seam stub in 0.0.0-alpha.0"
+            "NotImplemented: Vaelguard central KMS store is a seam stub in 0.0.0-alpha.1"
                 .to_owned(),
         ))
     }
 
     async fn put(&self, _cert: StoredCertificate) -> Result<CertMetadata, VaelwayError> {
         Err(VaelwayError::Tls(
-            "NotImplemented: Vaelguard central KMS store is a seam stub in 0.0.0-alpha.0"
+            "NotImplemented: Vaelguard central KMS store is a seam stub in 0.0.0-alpha.1"
                 .to_owned(),
         ))
     }
 
     async fn delete(&self, _domain_or_id: &str) -> Result<bool, VaelwayError> {
         Err(VaelwayError::Tls(
-            "NotImplemented: Vaelguard central KMS store is a seam stub in 0.0.0-alpha.0"
+            "NotImplemented: Vaelguard central KMS store is a seam stub in 0.0.0-alpha.1"
                 .to_owned(),
         ))
     }
 
     async fn list(&self) -> Result<Vec<CertMetadata>, VaelwayError> {
         Err(VaelwayError::Tls(
-            "NotImplemented: Vaelguard central KMS store is a seam stub in 0.0.0-alpha.0"
+            "NotImplemented: Vaelguard central KMS store is a seam stub in 0.0.0-alpha.1"
                 .to_owned(),
         ))
     }
@@ -912,7 +912,7 @@ impl VaelguardStore for VaelguardStoreStub {
         _reason: &str,
     ) -> Result<CertMetadata, VaelwayError> {
         Err(VaelwayError::Tls(format!(
-            "NotImplemented: Vaelguard rotation for '{domain}' is not implemented in 0.0.0-alpha.0"
+            "NotImplemented: Vaelguard rotation for '{domain}' is not implemented in 0.0.0-alpha.1"
         )))
     }
 
@@ -923,9 +923,9 @@ impl VaelguardStore for VaelguardStoreStub {
             degraded: true,
             message: Some(match &self.endpoint {
                 Some(ep) => format!(
-                    "Vaelguard KMS store stub (endpoint {ep} configured; vault client not implemented in 0.0.0-alpha.0)"
+                    "Vaelguard KMS store stub (endpoint {ep} configured; vault client not implemented in 0.0.0-alpha.1)"
                 ),
-                None => "Vaelguard KMS store stub (not implemented in 0.0.0-alpha.0)".to_owned(),
+                None => "Vaelguard KMS store stub (not implemented in 0.0.0-alpha.1)".to_owned(),
             }),
             last_sync: None,
         })

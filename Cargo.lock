@@ -3144,7 +3144,7 @@ dependencies = [
 
 [[package]]
 name = "vaelway-admin"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "argon2",
  "axum",
@@ -3180,7 +3180,7 @@ dependencies = [
 
 [[package]]
 name = "vaelway-bench"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3211,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "vaelway-cli"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3245,7 +3245,7 @@ dependencies = [
 
 [[package]]
 name = "vaelway-config"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -3265,7 +3265,7 @@ dependencies = [
 
 [[package]]
 name = "vaelway-core"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3281,7 +3281,7 @@ dependencies = [
 
 [[package]]
 name = "vaelway-deploy"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3299,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "vaelway-docker"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3317,7 +3317,7 @@ dependencies = [
 
 [[package]]
 name = "vaelway-observability"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3342,7 +3342,7 @@ dependencies = [
 
 [[package]]
 name = "vaelway-proxy"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3385,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "vaelway-runtime"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3413,7 +3413,7 @@ dependencies = [
 
 [[package]]
 name = "vaelway-tls"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "arc-swap",
  "async-trait",

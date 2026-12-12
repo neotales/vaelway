@@ -1,6 +1,6 @@
-# Multi-stage non-root image for Vaelway 0.0.0-alpha.0.
+# Multi-stage non-root image for Vaelway 0.0.0-alpha.1.
 # Build from the repo root:
-#   docker build -f examples/Dockerfile -t vaelway:0.0.0-alpha.0 .
+#   docker build -f examples/Dockerfile -t vaelway:0.0.0-alpha.1 .
 #
 # Privileged ports are bound by file capability cap_net_bind_service on the
 # binary. Do not set no-new-privileges if you rely on that file capability.
