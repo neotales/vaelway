@@ -19,7 +19,7 @@ services:
     build:
       context: ..
       dockerfile: examples/Dockerfile
-    image: vaelway:0.0.0-alpha.0
+    image: vaelway:0.0.0-alpha.1
     depends_on:
       state-init:
         condition: service_completed_successfully

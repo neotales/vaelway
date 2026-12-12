@@ -71,10 +71,10 @@ Published ports: 80, 443, 5432, 3306, 6379, 9090.
 kubectl apply -f examples/k8s-deployment.yaml
 ```
 
-The pod image is `vaelway:0.0.0-alpha.0`. Build and load it before apply:
+The pod image is `vaelway:0.0.0-alpha.1`. Build and load it before apply:
 
 ```sh
-docker build -f examples/Dockerfile -t vaelway:0.0.0-alpha.0 .
+docker build -f examples/Dockerfile -t vaelway:0.0.0-alpha.1 .
 ```
 
 Probes hit the admin port, not port 80:

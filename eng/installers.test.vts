@@ -4,10 +4,11 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import process from 'node:process';
+import { test } from 'vael:test';
 
 const root = process.cwd();
 const scratch = await fs.mkdtemp(path.join(root, 'target/installers-test-'));
-const tag = 'v0.0.0-alpha.0';
+const tag = 'v0.0.0-alpha.1';
 const target = 'linux-amd64';
 const bundle = `vaelway-${tag}-${target}`;
 const asset = `${bundle}.tar.gz`;
@@ -101,7 +102,7 @@ try {
     VAELWAY_LIBC: '',
   };
   async function installed(prefix: string) {
-    assert.equal((await run(path.join(prefix, 'bin/vaelway'), ['--version'])).trim(), 'vaelway 0.0.0-alpha.0');
+    assert.equal((await run(path.join(prefix, 'bin/vaelway'), ['--version'])).trim(), 'vaelway 0.0.0-alpha.1');
     assert.equal(await fs.readFile(path.join(prefix, 'share/vaelway/LICENSE.md'), 'utf8'),
       await fs.readFile(path.join(root, 'LICENSE.md'), 'utf8'));
     count++;
@@ -153,7 +154,7 @@ try {
         } else {
           await run(pwsh, ['-NoProfile', '-File', './install.ps1', ...(index ? ['-Target', alias] : [])], selectionEnv);
         }
-        assert.equal((await run(path.join(prefix, 'bin', fixtureExe), ['--version'])).trim(), 'vaelway 0.0.0-alpha.0');
+        assert.equal((await run(path.join(prefix, 'bin', fixtureExe), ['--version'])).trim(), 'vaelway 0.0.0-alpha.1');
         assert.equal(await fs.readFile(path.join(prefix, 'share/vaelway/LICENSE.md'), 'utf8'),
           await fs.readFile(path.join(root, 'LICENSE.md'), 'utf8'));
         count++;
@@ -232,7 +233,7 @@ try {
       if (shell === 'bash') await run('bash', ['install.sh'], detectionEnv);
       else await run(pwsh, ['-NoProfile', '-File', './install.ps1'], detectionEnv);
       assert.equal((await run(path.join(prefix, 'bin', windows ? 'vaelway.exe' : 'vaelway'), ['--version'])).trim(),
-        'vaelway 0.0.0-alpha.0');
+        'vaelway 0.0.0-alpha.1');
       count++;
     }
   }
@@ -289,7 +290,7 @@ try {
     const zipEnv = { ...env, VAELWAY_TARGET: 'windows-arm64', VAELWAY_INSTALL_DIR: prefix };
     if (shell === 'bash') await run('bash', ['install.sh'], zipEnv);
     else await run(pwsh, ['-NoProfile', '-File', './install.ps1'], zipEnv);
-    assert.equal((await run(path.join(prefix, 'bin/vaelway.exe'), ['--version'])).trim(), 'vaelway 0.0.0-alpha.0');
+    assert.equal((await run(path.join(prefix, 'bin/vaelway.exe'), ['--version'])).trim(), 'vaelway 0.0.0-alpha.1');
     count++;
   }
   await run(pwsh, ['-NoProfile', '-Command',
@@ -315,3 +316,7 @@ try {
   await new Promise<void>(resolve => server.close(() => resolve()));
   await fs.rm(scratch, { recursive: true, force: true });
 }
+
+test('all installer scenarios completed', () => {
+  assert.equal(count, 113);
+});

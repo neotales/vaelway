@@ -5,6 +5,31 @@ All notable changes to Vaelway are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.0-alpha.1] - 2026-12-12
+
+### Added
+
+- Linux ARMv7 hard-float release targets: `linux-arm32` (`armv7-unknown-linux-gnueabihf`)
+  and `linux-arm32-musl` (`armv7-unknown-linux-musleabihf`), expanding normalized
+  release archives from 8 to 10 for Raspberry Pi 2/3/4/5 and 32-bit ARM containers.
+- Three-architecture GHCR container manifest (`linux/amd64`, `linux/arm64`,
+  `linux/arm/v7`) using `examples/Dockerfile.prebuilt` to package the checksum-verified
+  static-PIE `linux-arm32-musl` binary without QEMU Rust compilation.
+- Bash (`install.sh`) and PowerShell (`install.ps1`) support for `linux-arm32` /
+  `linux-arm32-musl`, Rust triple aliases (`armv7-unknown-linux-gnueabihf` /
+  `armv7-unknown-linux-musleabihf`), and `armv7l` / 32-bit Raspberry Pi OS auto-detection.
+- Reusable `.github/actions/arm32-toolchain` action (Ubuntu `gcc-arm-linux-gnueabihf`
+  + `libc6-dev-armhf-cross` for glibc; digest-pinned cross-rs GNU musl static-PIE
+  toolchain for musl) with CI ELF hard-float and `qemu-arm` smoke checks.
+
+### Fixed
+
+- Benchmark percentile indexing no longer overflows 32-bit `usize` with large
+  latency sample counts (`crates/vaelway-bench/src/stats.rs`); regression coverage
+  checks ranks up to `usize::MAX`.
+- `vaelway_admin::VERSION` now derives from `env!("CARGO_PKG_VERSION")` instead of
+  a hardcoded version string.
+
 ## [0.0.0-alpha.0] - 2026-12-12
 
 First alpha. Not a stability commitment. Default branch is `dev`.
@@ -54,28 +79,19 @@ Includes the feature history and installer/CI preparation for this alpha.
 
 ### Release engineering
 
-- Ten normalized release slugs: `linux-amd64`, `linux-arm64`, `linux-arm32`,
-  `linux-amd64-musl`, `linux-arm64-musl`, `linux-arm32-musl`, `macos-amd64`, `macos-arm64`,
+- Eight normalized release slugs: `linux-amd64`, `linux-arm64`,
+  `linux-amd64-musl`, `linux-arm64-musl`, `macos-amd64`, `macos-arm64`,
   `windows-amd64`, and `windows-arm64`. Archives and their internal directories
   use these slugs, with a sorted, verified `SHA256SUMS` manifest.
 - Bash and PowerShell installers accept normalized slugs and Rust triple aliases,
-  detect Linux musl, ARMv7/32-bit Raspberry Pi OS, and Windows ARM64, and support `VAELWAY_LIBC=gnu|musl`
+  detect Linux musl and Windows ARM64, and support `VAELWAY_LIBC=gnu|musl`
   (`--libc` / `-Libc`). Explicit targets take precedence over libc selection.
 - Release builds use native Linux amd64/arm64 runners and target-specific static
-  musl compiler/linker settings. Ubuntu 24.04 cross-compiles ARMv7 glibc with
-  `gcc-arm-linux-gnueabihf` and static-PIE musl with a digest-pinned cross-rs GNU
-  toolchain, including ring C/assembly. CI checks both macOS architectures and Windows
-  amd64/arm64 and verifies Linux amd64 musl and both ARMv7 binary links/ELF formats.
-- Three-architecture Docker manifest: `linux/amd64`, `linux/arm64`, `linux/arm/v7`.
-  ARMv7 reuses the checksum-verified static musl release artifact in the non-root
-  Debian runtime image; QEMU runs only runtime setup, never Rust compilation.
+  musl compiler/linker settings. CI checks both macOS architectures and Windows
+  amd64/arm64 and verifies Linux amd64 musl binary links/ELF format.
+- Two-architecture Docker manifest: `linux/amd64` and `linux/arm64`.
 - CI and release jobs use the runner's temporary directory instead of a
   nonexistent checkout `target/` during toolchain setup. Workflows pin Rust 1.100.1.
-
-### Fixed
-
-- Benchmark percentile indexing no longer overflows 32-bit `usize` with millions
-  of latency samples; regression coverage checks ranks up to `usize::MAX`.
 
 ### Known limitations
 

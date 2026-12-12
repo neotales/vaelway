@@ -1,6 +1,6 @@
 # Kubernetes packaging for examples/vaelway.ucl.
 # The ConfigMap key vaelway.ucl is that file. Probes and Prometheus use admin port 9090.
-# Build: docker build -f examples/Dockerfile -t vaelway:0.0.0-alpha.0 .
+# Build: docker build -f examples/Dockerfile -t vaelway:0.0.0-alpha.1 .
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -309,7 +309,7 @@ spec:
         fsGroup: 65532
       containers:
         - name: vaelway
-          image: vaelway:0.0.0-alpha.0
+          image: vaelway:0.0.0-alpha.1
           imagePullPolicy: IfNotPresent
           args: ["serve", "--config", "/etc/vaelway/vaelway.ucl"]
           ports:
