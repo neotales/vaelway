@@ -20,6 +20,10 @@ jobs:
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04
+            target: armv7-unknown-linux-gnueabihf
+          - runner: ubuntu-24.04
+            target: armv7-unknown-linux-musleabihf
           - runner: macos-15
             target: aarch64-apple-darwin
           - runner: macos-15
@@ -55,10 +59,32 @@ jobs:
             echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc"
             echo "RUSTFLAGS=-C target-feature=+crt-static"
           } >> "$GITHUB_ENV"
+      - uses: ./.github/actions/arm32-toolchain
+        if: startsWith(matrix.target, 'armv7-')
+        with:
+          target: ${{ matrix.target }}
       - run: cargo check --locked --workspace --all-targets --target ${{ matrix.target }}
-      - name: Prove musl binary links
-        if: endsWith(matrix.target, '-musl')
+      - name: Prove Linux binary links
+        if: runner.os == 'Linux'
         run: cargo build --locked --bin vaelway --target ${{ matrix.target }}
+      - name: Verify ARMv7 ELF
+        if: startsWith(matrix.target, 'armv7-')
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          binary="target/$TARGET/debug/vaelway"
+          file "$binary" | tee "$RUNNER_TEMP/arm32-file.txt"
+          grep -Eq 'ELF 32-bit LSB.*ARM.*EABI5' "$RUNNER_TEMP/arm32-file.txt"
+          readelf -h "$binary" | grep -q 'hard-float ABI'
+          if [[ "$TARGET" == *musleabihf ]]; then
+            grep -q 'static-pie linked' "$RUNNER_TEMP/arm32-file.txt"
+            ! readelf -l "$binary" | grep -q INTERP
+            ! readelf -d "$binary" | grep -q NEEDED
+            "$RUNNER_TEMP/arm32-musl/qemu-arm" "$binary" --version
+            "$RUNNER_TEMP/arm32-musl/qemu-arm" "$binary" validate --config examples/vaelway.ucl --json
+          fi
 
   check:
     runs-on: ubuntu-latest

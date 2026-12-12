@@ -28,11 +28,11 @@ impl SampleStats {
     pub fn new(mut latencies: Vec<Duration>, elapsed: Duration, bytes: u64, errors: u64) -> Self {
         latencies.sort_unstable();
         let n = latencies.len();
-        let percentile = |numerator: usize, denominator: usize| {
+        let percentile = |thousandths: usize| {
             if n == 0 {
                 0.0
             } else {
-                latencies[(n * numerator).div_ceil(denominator) - 1].as_secs_f64() * 1e6
+                latencies[percentile_index(n, thousandths)].as_secs_f64() * 1e6
             }
         };
         let seconds = elapsed.as_secs_f64().max(f64::MIN_POSITIVE);
@@ -45,16 +45,23 @@ impl SampleStats {
                 latencies.iter().map(Duration::as_secs_f64).sum::<f64>() * 1e6 / n as f64
             },
             min_us: latencies.first().map_or(0.0, |d| d.as_secs_f64() * 1e6),
-            p50_us: percentile(50, 100),
-            p95_us: percentile(95, 100),
-            p99_us: percentile(99, 100),
-            p999_us: percentile(999, 1000),
+            p50_us: percentile(500),
+            p95_us: percentile(950),
+            p99_us: percentile(990),
+            p999_us: percentile(999),
             max_us: latencies.last().map_or(0.0, |d| d.as_secs_f64() * 1e6),
             throughput_mib_s: bytes as f64 / 1_048_576.0 / seconds,
             errors,
             peak_rss_kib: peak_rss(),
         }
     }
+}
+
+fn percentile_index(samples: usize, thousandths: usize) -> usize {
+    debug_assert!(samples > 0 && (1..=1000).contains(&thousandths));
+    // Split before multiplying: samples * 999 can overflow on 32-bit hosts
+    // with only ~4.3 million samples. The resulting rank never exceeds samples.
+    (samples / 1000) * thousandths + ((samples % 1000) * thousandths).div_ceil(1000) - 1
 }
 
 fn peak_rss() -> Option<u64> {
@@ -303,6 +310,19 @@ mod tests {
         assert!((s.ops_per_sec - 1000.0).abs() < f64::EPSILON);
         assert!((s.throughput_mib_s - 1.0).abs() < f64::EPSILON);
         assert_eq!(SampleStats::new(vec![], Duration::ZERO, 0, 0).samples, 0);
+    }
+
+    #[test]
+    fn percentile_index_does_not_overflow_pointer_width() {
+        for samples in [1, 2, 1000, 1001, 4_300_000, usize::MAX] {
+            for thousandths in [1, 500, 950, 990, 999, 1000] {
+                let expected = ((samples as u128) * (thousandths as u128)).div_ceil(1000) - 1;
+                assert_eq!(
+                    percentile_index(samples, thousandths),
+                    usize::try_from(expected).unwrap()
+                );
+            }
+        }
     }
 
     fn report() -> BenchmarkReport {

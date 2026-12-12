@@ -54,18 +54,28 @@ Includes the feature history and installer/CI preparation for this alpha.
 
 ### Release engineering
 
-- Eight normalized release slugs: `linux-amd64`, `linux-arm64`,
-  `linux-amd64-musl`, `linux-arm64-musl`, `macos-amd64`, `macos-arm64`,
+- Ten normalized release slugs: `linux-amd64`, `linux-arm64`, `linux-arm32`,
+  `linux-amd64-musl`, `linux-arm64-musl`, `linux-arm32-musl`, `macos-amd64`, `macos-arm64`,
   `windows-amd64`, and `windows-arm64`. Archives and their internal directories
   use these slugs, with a sorted, verified `SHA256SUMS` manifest.
 - Bash and PowerShell installers accept normalized slugs and Rust triple aliases,
-  detect Linux musl and Windows ARM64, and support `VAELWAY_LIBC=gnu|musl`
+  detect Linux musl, ARMv7/32-bit Raspberry Pi OS, and Windows ARM64, and support `VAELWAY_LIBC=gnu|musl`
   (`--libc` / `-Libc`). Explicit targets take precedence over libc selection.
 - Release builds use native Linux amd64/arm64 runners and target-specific static
-  musl compiler/linker settings. CI checks both macOS architectures and Windows
-  amd64/arm64 and links the Linux amd64 musl binary before release.
+  musl compiler/linker settings. Ubuntu 24.04 cross-compiles ARMv7 glibc with
+  `gcc-arm-linux-gnueabihf` and static-PIE musl with a digest-pinned cross-rs GNU
+  toolchain, including ring C/assembly. CI checks both macOS architectures and Windows
+  amd64/arm64 and verifies Linux amd64 musl and both ARMv7 binary links/ELF formats.
+- Three-architecture Docker manifest: `linux/amd64`, `linux/arm64`, `linux/arm/v7`.
+  ARMv7 reuses the checksum-verified static musl release artifact in the non-root
+  Debian runtime image; QEMU runs only runtime setup, never Rust compilation.
 - CI and release jobs use the runner's temporary directory instead of a
   nonexistent checkout `target/` during toolchain setup. Workflows pin Rust 1.100.1.
+
+### Fixed
+
+- Benchmark percentile indexing no longer overflows 32-bit `usize` with millions
+  of latency samples; regression coverage checks ranks up to `usize::MAX`.
 
 ### Known limitations
 
