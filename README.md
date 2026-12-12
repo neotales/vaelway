@@ -65,7 +65,8 @@ Options override environment variables; environment overrides defaults:
 | `VAELWAY_NO_MODIFY_PATH` | `--no-modify-path` | `-NoModifyPath` | false |
 | `VAELWAY_RELEASE_BASE` | `--release-base` | `-ReleaseBase` | `https://github.com/neotales/vaelway/releases/download` |
 | `VAELWAY_LATEST_URL` | `--latest-url` | `-LatestUrl` | overrides the default pointer URLs |
-| `VAELWAY_TARGET` | `--target` | `-Target` | detected release triple |
+| `VAELWAY_TARGET` | `--target` | `-Target` | detected normalized slug; Rust triples also accepted |
+| `VAELWAY_LIBC` | `--libc gnu\|musl` | `-Libc gnu\|musl` | detected Linux libc |
 | `VAELWAY_QUIET` | `-q`, `--quiet` | `-Quiet` | false |
 | — | `-h`, `--help` | `-Help` | show usage |
 
@@ -79,8 +80,23 @@ Checksums detect corruption; they are not independent release signatures.
 For local mock tests only, `VAELWAY_ALLOW_INSECURE_LOCALHOST=1` permits HTTP
 with the exact `127.0.0.1` or `localhost` authority.
 
-Release targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
-`aarch64-apple-darwin`, and `x86_64-pc-windows-msvc`.
+Release targets (amd64 and arm64 on each platform):
+
+| Platform | Normalized slugs |
+| --- | --- |
+| Linux glibc | `linux-amd64`, `linux-arm64` |
+| Linux static musl | `linux-amd64-musl`, `linux-arm64-musl` |
+| macOS | `macos-amd64`, `macos-arm64` |
+| Windows | `windows-amd64`, `windows-arm64` |
+
+Archives are `vaelway-<tag>-<slug>.tar.gz` (Unix) or `.zip` (Windows), with
+the matching `vaelway-<tag>-<slug>/` directory and a sorted `SHA256SUMS` manifest.
+Both installers accept the corresponding Rust target triples as aliases.
+Linux defaults to glibc unless Alpine or musl is detected. Set `VAELWAY_LIBC=musl`,
+pass `--libc musl` (Bash), or `-Libc musl` (PowerShell) to select static musl;
+`gnu` forces glibc detection off. An explicit target takes precedence over libc
+selection; CLI options override their environment counterparts.
+
 The Bash installer requires curl, tar, standard Unix utilities, and sha256sum
 or shasum; Windows shells also require unzip with zipinfo support.
 The installer URLs become available when the website publishes these root files;

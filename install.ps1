@@ -13,6 +13,7 @@ param(
     [string]$ReleaseBase,
     [string]$LatestUrl,
     [string]$Target,
+    [string]$Libc,
     [switch]$NoModifyPath,
     [switch]$Quiet,
     [switch]$Help
@@ -28,13 +29,15 @@ try {
     if ($Help) {
         Write-Output @'
 Usage: ./install.ps1 [-Version TAG] [-InstallDir DIR] [-ReleaseBase URL]
-                     [-LatestUrl URL] [-Target TRIPLE] [-NoModifyPath] [-Quiet] [-Help]
+                     [-LatestUrl URL] [-Target SLUG] [-Libc gnu|musl]
+                     [-NoModifyPath] [-Quiet] [-Help]
 Environment: VAELWAY_VERSION, VAELWAY_INSTALL_DIR (fallback VAEL_INSTALL_DIR),
-VAELWAY_RELEASE_BASE, VAELWAY_LATEST_URL, VAELWAY_TARGET,
+VAELWAY_RELEASE_BASE, VAELWAY_LATEST_URL, VAELWAY_TARGET, VAELWAY_LIBC,
 VAELWAY_NO_MODIFY_PATH and VAELWAY_QUIET (1/true/yes).
 Defaults: latest.txt at https://vaelway.com then GitHub dev; ~/.vael;
 https://github.com/neotales/vaelway/releases/download; detected native target.
 Parameters override environment. Unix profiles are never edited.
+Targets accept normalized slugs or Rust triples; libc defaults to detection on Linux.
 VAELWAY_ALLOW_INSECURE_LOCALHOST=1 permits HTTP loopback mock tests only.
 '@
         return
@@ -43,7 +46,7 @@ VAELWAY_ALLOW_INSECURE_LOCALHOST=1 permits HTTP loopback mock tests only.
     $onWindows = $env:OS -eq 'Windows_NT' -or $PSVersionTable.PSEdition -eq 'Desktop'
     if (-not $onWindows -and $PSVersionTable.PSVersion.Major -lt 7) { throw 'Unix requires PowerShell 7+' }
     # Capture binding at script scope, not inside a helper ($PSBoundParameters is local).
-    foreach ($name in @('Version', 'InstallDir', 'ReleaseBase', 'LatestUrl', 'Target', 'NoModifyPath', 'Quiet')) {
+    foreach ($name in @('Version', 'InstallDir', 'ReleaseBase', 'LatestUrl', 'Target', 'Libc', 'NoModifyPath', 'Quiet')) {
         if (-not $PSBoundParameters.ContainsKey($name)) {
             $envName = 'VAELWAY_' + ([regex]::Replace($name, '([a-z])([A-Z])', '$1_$2')).ToUpperInvariant()
             $value = [Environment]::GetEnvironmentVariable($envName)
@@ -277,31 +280,61 @@ VAELWAY_ALLOW_INSECURE_LOCALHOST=1 permits HTTP loopback mock tests only.
     $InstallDir = [IO.Path]::GetFullPath($InstallDir)
     if ($InstallDir.TrimEnd([char[]]'\/') -eq [IO.Path]::GetPathRoot($InstallDir).TrimEnd([char[]]'\/')) { throw 'refusing root install directory' }
     Assert-Ancestors $InstallDir
+    if ($Libc -cnotin @('', 'gnu', 'musl')) { throw 'unsupported libc (expected gnu or musl)' }
     if (-not $Target) {
         if ($onWindows) {
-            $arch = $env:PROCESSOR_ARCHITEW6432
-            if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
-            if ($arch -notin @('AMD64', 'x86_64')) { throw 'no Windows release for this architecture' }
-            $Target = 'x86_64-pc-windows-msvc'
+            # OSArchitecture reports the native OS even under x64 emulation.
+            try { $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() }
+            catch {
+                $arch = $env:PROCESSOR_ARCHITEW6432
+                if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+            }
+            if ($arch -in @('Arm64', 'aarch64')) { $Target = 'windows-arm64' }
+            elseif ($arch -in @('X64', 'AMD64', 'x86_64')) { $Target = 'windows-amd64' }
+            else { throw 'no Windows release for this architecture' }
         } else {
             $os = (Invoke-Tool uname @('-s')).Trim()
             $arch = (Invoke-Tool uname @('-m')).Trim()
-            if ($arch -in @('arm64', 'aarch64')) { $arch = 'aarch64' }
-            elseif ($arch -in @('x86_64', 'amd64')) { $arch = 'x86_64' }
+            if ($arch -in @('arm64', 'aarch64')) { $arch = 'arm64' }
+            elseif ($arch -in @('x86_64', 'amd64')) { $arch = 'amd64' }
             else { throw 'unsupported architecture' }
-            if ($os -eq 'Linux') { $Target = "$arch-unknown-linux-gnu" }
-            elseif ($os -eq 'Darwin') {
-                if ($arch -eq 'x86_64') {
-                    $translated = & sysctl -n sysctl.proc_translated 2>$null
-                    if ($translated -eq '1') { $arch = 'aarch64' }
+            if ($os -eq 'Linux') {
+                if (-not $Libc) {
+                    $Libc = 'gnu'
+                    if (Test-Path -LiteralPath '/etc/alpine-release') { $Libc = 'musl' }
+                    elseif (Get-Command ldd -ErrorAction SilentlyContinue) {
+                        # musl ldd can print its version to stderr and exit 1.
+                        $ldd = & ldd --version 2>&1
+                        if (($ldd -join "`n") -match 'musl') { $Libc = 'musl' }
+                    }
                 }
-                $Target = "$arch-apple-darwin"
+                $Target = "linux-$arch"
+                if ($Libc -eq 'musl') { $Target += '-musl' }
+            }
+            elseif ($os -eq 'Darwin') {
+                if ($arch -eq 'amd64') {
+                    $translated = & sysctl -n sysctl.proc_translated 2>$null
+                    if ($translated -eq '1') { $arch = 'arm64' }
+                }
+                $Target = "macos-$arch"
             } else { throw 'unsupported OS' }
         }
     }
+    # Explicit targets take precedence over libc detection and overrides.
+    $aliases = @{
+        'x86_64-unknown-linux-gnu' = 'linux-amd64'
+        'aarch64-unknown-linux-gnu' = 'linux-arm64'
+        'x86_64-unknown-linux-musl' = 'linux-amd64-musl'
+        'aarch64-unknown-linux-musl' = 'linux-arm64-musl'
+        'x86_64-apple-darwin' = 'macos-amd64'
+        'aarch64-apple-darwin' = 'macos-arm64'
+        'x86_64-pc-windows-msvc' = 'windows-amd64'
+        'aarch64-pc-windows-msvc' = 'windows-arm64'
+    }
+    if ($aliases.ContainsKey($Target)) { $Target = $aliases[$Target] }
     switch -CaseSensitive ($Target) {
-        'x86_64-pc-windows-msvc' { $extension = 'zip'; $exeName = 'vaelway.exe' }
-        { $_ -cin @('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin') } {
+        { $_ -cin @('windows-amd64', 'windows-arm64') } { $extension = 'zip'; $exeName = 'vaelway.exe' }
+        { $_ -cin @('linux-amd64', 'linux-arm64', 'linux-amd64-musl', 'linux-arm64-musl', 'macos-amd64', 'macos-arm64') } {
             $extension = 'tar.gz'; $exeName = 'vaelway'
         }
         default { throw 'unsupported release target' }

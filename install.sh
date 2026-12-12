@@ -13,6 +13,7 @@ INSTALL_DIR=${VAELWAY_INSTALL_DIR-${VAEL_INSTALL_DIR-${HOME:?HOME is required}/.
 RELEASE_BASE=${VAELWAY_RELEASE_BASE-https://github.com/neotales/vaelway/releases/download}
 LATEST_URL=${VAELWAY_LATEST_URL-}
 TARGET=${VAELWAY_TARGET-}
+LIBC=${VAELWAY_LIBC-}
 QUIET=0
 NO_MODIFY_PATH=0
 truthy "${VAELWAY_QUIET-}" && QUIET=1
@@ -25,7 +26,8 @@ Usage: install.sh [options]
   -d, --install-dir DIR   VAELWAY_INSTALL_DIR, then VAEL_INSTALL_DIR (~/.vael)
       --release-base URL VAELWAY_RELEASE_BASE (GitHub releases/download)
       --latest-url URL   VAELWAY_LATEST_URL (vaelway.com, then GitHub dev)
-      --target TRIPLE    VAELWAY_TARGET (default: detected release target)
+      --target SLUG      VAELWAY_TARGET (normalized slug or Rust target triple)
+      --libc gnu|musl    VAELWAY_LIBC (Linux only; default: detected libc)
       --no-modify-path   VAELWAY_NO_MODIFY_PATH=1/true/yes (suppress PATH hint)
   -q, --quiet            VAELWAY_QUIET=1/true/yes
   -h, --help
@@ -38,7 +40,7 @@ while [[ $# -gt 0 ]]; do
     -h|--help) usage; exit 0 ;;
     -q|--quiet) QUIET=1; shift ;;
     --no-modify-path) NO_MODIFY_PATH=1; shift ;;
-    -v|--version|-d|--install-dir|--release-base|--latest-url|--target)
+    -v|--version|-d|--install-dir|--release-base|--latest-url|--target|--libc)
       [[ $# -ge 2 && -n $2 ]] || die "$1 requires a value"
       case "$1" in
         -v|--version) VERSION=$2 ;;
@@ -46,6 +48,7 @@ while [[ $# -gt 0 ]]; do
         --release-base) RELEASE_BASE=$2 ;;
         --latest-url) LATEST_URL=$2 ;;
         --target) TARGET=$2 ;;
+        --libc) LIBC=$2 ;;
       esac
       shift 2 ;;
     *) die "unknown argument: $1" ;;
@@ -115,24 +118,42 @@ if [[ -z $VERSION ]]; then
   done
 fi
 valid_version "$VERSION" || die "invalid or unavailable release tag"
+case "$LIBC" in ''|gnu|musl) ;; *) die "unsupported libc (expected gnu or musl)" ;; esac
 if [[ -z $TARGET ]]; then
   arch=$(uname -m)
   case "$(uname -s)" in
-    Linux) os=unknown-linux-gnu ;;
+    Linux)
+      os=linux
+      if [[ -z $LIBC ]]; then
+        LIBC=gnu
+        if [[ -f /etc/alpine-release ]] || { ldd --version 2>&1 || true; } | grep -qi musl; then LIBC=musl; fi
+      fi ;;
     Darwin)
-      os=apple-darwin
+      os=macos
       if [[ $(sysctl -n sysctl.proc_translated 2>/dev/null || true) == 1 ]]; then arch=arm64; fi ;;
     MINGW*|MSYS*|CYGWIN*)
-      os=pc-windows-msvc
+      os=windows
       arch=${PROCESSOR_ARCHITEW6432:-${PROCESSOR_ARCHITECTURE:-$arch}} ;;
     *) die "unsupported operating system" ;;
   esac
-  case "$arch" in x86_64|amd64|AMD64) arch=x86_64 ;; aarch64|arm64|ARM64) arch=aarch64 ;; *) die "unsupported architecture" ;; esac
-  TARGET="$arch-$os"
+  case "$arch" in x86_64|amd64|AMD64) arch=amd64 ;; aarch64|arm64|ARM64) arch=arm64 ;; *) die "unsupported architecture" ;; esac
+  TARGET="$os-$arch"
+  if [[ $os == linux && $LIBC == musl ]]; then TARGET="$TARGET-musl"; fi
 fi
+# Explicit targets (including libc suffixes) take precedence over libc detection.
 case "$TARGET" in
-  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ext=tar.gz; exe=vaelway ;;
-  x86_64-pc-windows-msvc) ext=zip; exe=vaelway.exe ;;
+  x86_64-unknown-linux-gnu) TARGET=linux-amd64 ;;
+  aarch64-unknown-linux-gnu) TARGET=linux-arm64 ;;
+  x86_64-unknown-linux-musl) TARGET=linux-amd64-musl ;;
+  aarch64-unknown-linux-musl) TARGET=linux-arm64-musl ;;
+  x86_64-apple-darwin) TARGET=macos-amd64 ;;
+  aarch64-apple-darwin) TARGET=macos-arm64 ;;
+  x86_64-pc-windows-msvc) TARGET=windows-amd64 ;;
+  aarch64-pc-windows-msvc) TARGET=windows-arm64 ;;
+esac
+case "$TARGET" in
+  linux-amd64|linux-arm64|linux-amd64-musl|linux-arm64-musl|macos-amd64|macos-arm64) ext=tar.gz; exe=vaelway ;;
+  windows-amd64|windows-arm64) ext=zip; exe=vaelway.exe ;;
   *) die "unsupported release target" ;;
 esac
 bundle="vaelway-$VERSION-$TARGET"
