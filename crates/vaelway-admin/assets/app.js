@@ -1,5 +1,11 @@
 const TOKEN_KEY = "vaelway.admin.token";
+const DEFAULT_THEME = "graphite-copper";
 const THEMES = [
+  DEFAULT_THEME,
+  "porcelain-light",
+  "obsidian-forge",
+  "shades-of-jade",
+  "obsidian-silver",
   "system",
   "obsidian-amethyst",
   "alabaster-amethyst",
@@ -7,19 +13,19 @@ const THEMES = [
   "high-contrast-light",
 ];
 const colorPreference = matchMedia("(prefers-color-scheme: dark)");
-let theme = "system";
+let theme = DEFAULT_THEME;
 try {
-  theme = localStorage.getItem("vael-theme") || "system";
+  theme = localStorage.getItem("vael-theme") || DEFAULT_THEME;
 } catch {
   /* Storage may be disabled. */
 }
 function applyTheme() {
-  if (!THEMES.includes(theme)) theme = "system";
+  if (!THEMES.includes(theme)) theme = DEFAULT_THEME;
   const selected =
     theme === "system"
       ? colorPreference.matches
-        ? "obsidian-amethyst"
-        : "alabaster-amethyst"
+        ? DEFAULT_THEME
+        : "porcelain-light"
       : theme;
   document.documentElement.setAttribute("data-vael-theme", selected);
   document.documentElement.setAttribute(
@@ -231,15 +237,10 @@ document.addEventListener("DOMContentLoaded", () => {
     panels.audit.hidden = id !== "tab-audit";
   }
 
-  function card(label, value) {
-    const el = document.createElement("article");
-    el.className = "card";
-    const name = document.createElement("span");
-    name.textContent = label;
-    const strong = document.createElement("strong");
-    strong.textContent = value;
-    el.append(name, strong);
-    return el;
+  function metric(label, value) {
+    const pair = node("div");
+    pair.append(node("dt", label), node("dd", fmt(value)));
+    return pair;
   }
 
   function pill(text, kind) {
@@ -262,6 +263,7 @@ document.addEventListener("DOMContentLoaded", () => {
   function weightBar(weights) {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("viewBox", "0 0 100 8");
+    svg.setAttribute("preserveAspectRatio", "none");
     svg.setAttribute("class", "weight-bar");
     svg.setAttribute("role", "img");
     const entries = Object.entries(weights || {});
@@ -287,18 +289,6 @@ document.addEventListener("DOMContentLoaded", () => {
       x += width;
     }
     return svg;
-  }
-
-  function expiryMeter(days) {
-    const wrap = document.createElement("div");
-    const clamped = Math.max(0, Math.min(100, Number(days)));
-    const bucket = Math.round(clamped / 5) * 5;
-    const kind = days < 7 ? "crit" : days < 30 ? "warn" : "";
-    wrap.className = `meter ${kind}`.trim();
-    const span = document.createElement("span");
-    span.className = `pct-${bucket}`;
-    wrap.append(span);
-    return wrap;
   }
 
   async function confirmAction(title, message, confirmLabel) {
@@ -395,22 +385,38 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function renderOverview(status, summary, rps) {
-    const cards = document.querySelector("#overview-cards");
-    clear(cards);
-    cards.append(
-      card("Listeners", fmt((status.listeners || []).length)),
-      card("Requests / second", rps === null ? "—" : rps.toFixed(2)),
-      card("2xx", fmt(summary.status_2xx)),
-      card("4xx", fmt(summary.status_4xx)),
-      card("5xx", fmt(summary.status_5xx)),
-      card("p50 ms", fmt(summary.latency_p50_ms)),
-      card("p95 ms", fmt(summary.latency_p95_ms)),
-      card("p99 ms", fmt(summary.latency_p99_ms)),
-      card("Connections", fmt(summary.active_connections)),
-      card("Version", fmt(status.version)),
-      card("Uptime", `${fmt(status.uptime_secs)}s`),
-      card("Revision", fmt(status.revision_id)),
-    );
+    document.querySelector("#version").textContent = status.version;
+    const seconds = status.uptime_secs;
+    const uptime =
+      seconds < 60
+        ? `${seconds}s`
+        : seconds < 3600
+          ? `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+          : seconds < 86400
+            ? `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m`
+            : `${Math.floor(seconds / 86400)}d ${Math.floor(seconds / 3600) % 24}h`;
+    document
+      .querySelector("#metrics")
+      .replaceChildren(
+        metric("Requests / second", rps === null ? "—" : rps.toFixed(2)),
+        metric("Active connections", summary.active_connections),
+        metric("Listeners", status.listeners?.length || 0),
+        metric("Uptime", uptime),
+      );
+    document
+      .querySelector("#responses")
+      .replaceChildren(
+        metric("2xx · Success", summary.status_2xx),
+        metric("4xx · Client error", summary.status_4xx),
+        metric("5xx · Server error", summary.status_5xx),
+      );
+    document
+      .querySelector("#latency")
+      .replaceChildren(
+        ...[50, 95, 99].map((p) =>
+          metric(`p${p}`, `${fmt(summary[`latency_p${p}_ms`])} ms`),
+        ),
+      );
     const listeners = document.querySelector("#overview-listeners");
     clear(listeners);
     for (const listener of status.listeners || []) {
@@ -439,12 +445,19 @@ document.addEventListener("DOMContentLoaded", () => {
         : provider.degraded
           ? "warn"
           : "crit";
-      providers.append(
+      const row = node("div");
+      row.append(
+        node("strong", provider.name),
         pill(
-          `${provider.name}: ${provider.healthy ? "healthy" : "unhealthy"}`,
+          provider.healthy
+            ? "Healthy"
+            : provider.degraded
+              ? "Degraded"
+              : "Unhealthy",
           kind,
         ),
       );
+      providers.append(row);
     }
   }
 
@@ -504,7 +517,7 @@ document.addEventListener("DOMContentLoaded", () => {
       panel.append(
         title,
         pill(service.protocol || "http"),
-        pill(service.lb || "lb"),
+        pill(humanize(service.lb || "lb")),
       );
       for (const slot of service.slots || []) {
         const line = document.createElement("div");
@@ -744,12 +757,7 @@ document.addEventListener("DOMContentLoaded", () => {
             : `${fmt(days)} days remaining`,
           kind,
         ),
-        node(
-          "p",
-          `SANs: ${(cert.domains || []).join(", ") || "None"} · Expires ${dateTime(cert.not_after)}`,
-          "cert-meta",
-        ),
-        expiryMeter(days),
+        node("p", `Expires ${dateTime(cert.not_after)}`, "cert-meta"),
       );
       list.append(panel);
     }
@@ -795,7 +803,14 @@ document.addEventListener("DOMContentLoaded", () => {
       title.textContent = record.name || "audit";
       item.append(
         title,
-        pill(record.outcome || "ok", record.outcome === "ok" ? "ok" : "warn"),
+        pill(
+          record.outcome || "ok",
+          record.outcome === "error"
+            ? "crit"
+            : record.outcome === "denied"
+              ? "warn"
+              : "ok",
+        ),
       );
       item.append(
         node(
@@ -906,7 +921,11 @@ document.addEventListener("DOMContentLoaded", () => {
       setToken("");
       authenticated = false;
       for (const id of [
-        "overview-cards",
+        "metrics",
+        "responses",
+        "latency",
+        "version",
+        "connection-status",
         "overview-listeners",
         "overview-providers",
         "routes-body",
@@ -1160,7 +1179,19 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     remove.className = "danger";
     remove.setAttribute("aria-label", `Delete ${name}`);
-    actions.append(view, remove);
+    const edit = actionButton("Edit", async () => {
+      try {
+        const path = `/api/v1/${kind}/${encodeURIComponent(name)}`;
+        const { data, etag } = await api(path, { withEtag: true });
+        if (!etag)
+          throw new Error("Missing resource version. Refresh and try again.");
+        openResourceForm({ kind, name, path, data, etag });
+      } catch (error) {
+        showFlash(error.message);
+      }
+    });
+    edit.setAttribute("aria-label", `Edit ${name}`);
+    actions.append(view, edit, remove);
     cell.append(actions);
     return cell;
   }
@@ -1247,11 +1278,6 @@ document.addEventListener("DOMContentLoaded", () => {
       document.querySelector("#updated-at").textContent =
         `Updated ${new Date(lastPollAt).toLocaleTimeString()} · ${paused ? "Auto-refresh paused" : "Every 5 seconds"}`;
     }
-    showFlash(
-      paused
-        ? "Auto-refresh paused. Manual refresh is still available."
-        : "Auto-refresh resumed.",
-    );
     if (!paused) void refresh();
   });
   document.querySelector("#route-search").addEventListener("input", () => {
@@ -1358,12 +1384,33 @@ document.addEventListener("DOMContentLoaded", () => {
     );
   }
   resourceForm.elements.kind.addEventListener("change", resourceTemplate);
-  document.querySelector("#create-resource").addEventListener("click", () => {
+  let editing = null;
+  function openResourceForm(resource = null) {
+    editing = resource;
     resourceForm.reset();
-    resourceTemplate();
+    resourceForm.elements.kind.disabled = !!resource;
+    resourceForm.elements.name.readOnly = !!resource;
+    document.querySelector("#resource-title").textContent = resource
+      ? "Edit resource"
+      : "Create resource";
+    resourceForm.querySelector("[type=submit]").textContent = resource
+      ? "Review changes"
+      : "Review creation";
+    if (resource) {
+      resourceForm.elements.kind.value = resource.kind;
+      resourceForm.elements.name.value = resource.name;
+      resourceForm.elements.config.value = JSON.stringify(
+        resource.data,
+        null,
+        2,
+      );
+    } else resourceTemplate();
     document.querySelector("#resource-error").textContent = "";
     resourceDialog.showModal();
-  });
+  }
+  document
+    .querySelector("#create-resource")
+    .addEventListener("click", () => openResourceForm());
   resourceForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const errorNode = document.querySelector("#resource-error");
@@ -1377,6 +1424,28 @@ document.addEventListener("DOMContentLoaded", () => {
       const value = JSON.parse(resourceForm.elements.config.value);
       if (!value || Array.isArray(value) || typeof value !== "object")
         throw new Error("Configuration must be a JSON object.");
+      if (editing) {
+        const { path, etag } = editing;
+        resourceDialog.close();
+        pending = true;
+        const reason = await confirmAction(
+          "Edit resource",
+          `Apply changes to “${name}”?`,
+          "Apply",
+        );
+        if (reason === null) {
+          resourceDialog.showModal();
+          return;
+        }
+        await api(`${path}?${new URLSearchParams({ reason })}`, {
+          method: "PUT",
+          headers: { "If-Match": etag },
+          body: value,
+        });
+        showFlash(`Updated ${name}.`);
+        await refresh();
+        return;
+      }
       // Per-resource PUT is an upsert, not create-only. A conditional full-config
       // apply prevents a racing creator from accidentally replacing another resource.
       const current = await api("/api/v1/config", { withEtag: true });
@@ -1417,7 +1486,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (pending && authenticated) resourceDialog.showModal();
       errorNode.textContent =
         error.status === 412
-          ? "Configuration changed. Review and submit again."
+          ? "Configuration changed. Reopen the resource to review the latest version."
           : error.message;
     }
   });
