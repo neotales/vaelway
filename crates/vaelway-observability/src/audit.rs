@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -87,11 +88,12 @@ impl JsonlFileAuditSink {
         }
 
         let newly_created = !path.exists() && !path.with_extension("head").exists();
-        let writer = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let writer = options.open(&path)?;
+        #[cfg(unix)]
         writer.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         if newly_created {
             write_head(&path.with_extension("head"), GENESIS_CHAIN_HASH)?;
@@ -261,11 +263,11 @@ impl AuditSink for JsonlFileAuditSink {
 fn write_head(path: &Path, hash: &str) -> std::io::Result<()> {
     let temporary = path.with_extension(format!("head.tmp-{}", Uuid::new_v4()));
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temporary)?;
         file.write_all(hash.as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&temporary, path)?;

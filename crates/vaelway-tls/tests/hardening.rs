@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,6 +15,7 @@ fn generation(dir: &Path) -> PathBuf {
         .flatten()
         .find(|entry| entry.path().extension().is_some_and(|ext| ext == "current"))
         .unwrap();
+    #[cfg(unix)]
     assert_eq!(
         pointer.metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -48,6 +50,7 @@ async fn invalid_pair_and_uncommitted_generation_cannot_replace_active_bundle() 
             .serial_hex,
         cert.metadata.serial_hex
     );
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
         0o700
