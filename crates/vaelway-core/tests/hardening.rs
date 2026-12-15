@@ -286,3 +286,104 @@ fn disabled_dashboard_namespace_and_database_sni_constraints_are_validated() {
             .any(|issue| issue.path == "tcp_services.pg.sni")
     );
 }
+
+#[test]
+fn proxy_protocol_inbound_validation_rules() {
+    use vaelway_core::config::{IpListConfig, ProxyProtocolInboundConfig};
+    use vaelway_core::types::ConfigDuration;
+
+    let has_issue = |c: &VaelwayConfig, prefix: &str| {
+        c.validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path.starts_with(prefix))
+    };
+
+    let mut cfg = VaelwayConfig::default();
+    cfg.listeners.insert(
+        "http".into(),
+        ListenerConfig {
+            proxy_protocol: ProxyProtocolInboundConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    assert!(has_issue(&cfg, "listeners.http.proxy_protocol"));
+
+    for bad_cidr in ["0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96"] {
+        let mut bad = cfg.clone();
+        bad.listeners
+            .get_mut("http")
+            .unwrap()
+            .proxy_protocol
+            .trusted_cidrs = vec![bad_cidr.parse().unwrap()];
+        assert!(
+            has_issue(&bad, "listeners.http.proxy_protocol.trusted_cidrs"),
+            "expected catch-all CIDR rejection for {bad_cidr}"
+        );
+    }
+
+    let mut unknown_list = cfg.clone();
+    unknown_list
+        .listeners
+        .get_mut("http")
+        .unwrap()
+        .proxy_protocol
+        .trusted_lists = vec!["missing_feed".into()];
+    assert!(has_issue(
+        &unknown_list,
+        "listeners.http.proxy_protocol.trusted_lists"
+    ));
+
+    let mut bad_bounds = cfg.clone();
+    {
+        let pp = &mut bad_bounds.listeners.get_mut("http").unwrap().proxy_protocol;
+        pp.trusted_cidrs = vec!["10.0.0.0/8".parse().unwrap()];
+        pp.allow_versions.clear();
+        pp.read_timeout = ConfigDuration::from_secs(0);
+        pp.max_header_bytes = 15;
+    }
+    for prefix in [
+        "listeners.http.proxy_protocol.allow_versions",
+        "listeners.http.proxy_protocol.read_timeout",
+        "listeners.http.proxy_protocol.max_header_bytes",
+    ] {
+        assert!(has_issue(&bad_bounds, prefix));
+    }
+    bad_bounds
+        .listeners
+        .get_mut("http")
+        .unwrap()
+        .proxy_protocol
+        .max_header_bytes = 65_537;
+    assert!(has_issue(
+        &bad_bounds,
+        "listeners.http.proxy_protocol.max_header_bytes"
+    ));
+
+    let mut valid_list = cfg.clone();
+    valid_list.ip_lists.insert(
+        "nlb".into(),
+        IpListConfig::Inline {
+            cidrs: vec!["10.10.0.0/16".parse().unwrap()],
+            allow_catch_all: false,
+        },
+    );
+    let pp = &mut valid_list.listeners.get_mut("http").unwrap().proxy_protocol;
+    pp.trusted_lists = vec!["nlb".into()];
+    pp.max_header_bytes = 16;
+    assert!(valid_list.validate().is_ok());
+    valid_list
+        .listeners
+        .get_mut("http")
+        .unwrap()
+        .proxy_protocol
+        .max_header_bytes = 65_536;
+    assert!(valid_list.validate().is_ok());
+
+    let mut inherited = cfg;
+    inherited.security.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    assert!(inherited.validate().is_ok());
+}

@@ -10,9 +10,9 @@ use time::OffsetDateTime;
 use crate::config::{
     AutoRollbackConfig, BulkheadConfig, CircuitBreakerConfig, HeaderMatch, HeaderMutationConfig,
     HealthCheckConfig, IpFilterConfig, JwtAuthConfig, LbAlgorithm, ListenerProtocol,
-    PassiveHealthConfig, PathRewriteConfig, RateLimitConfig, RetryConfig, RouteTimeoutsConfig,
-    SecurityHeadersConfig, SlotPinningConfig, TcpHealthCheckConfig, TcpTlsMode, UpstreamProtocol,
-    UpstreamTlsConfig, VaelwayConfig,
+    PassiveHealthConfig, PathRewriteConfig, ProxyProtocolInboundConfig, ProxyProtocolVersion,
+    RateLimitConfig, RetryConfig, RouteTimeoutsConfig, SecurityHeadersConfig, SlotPinningConfig,
+    TcpHealthCheckConfig, TcpTlsMode, UpstreamProtocol, UpstreamTlsConfig, VaelwayConfig,
 };
 use crate::error::{VaelwayError, ValidationIssue};
 
@@ -106,6 +106,8 @@ pub struct CompiledListener {
     pub drain_timeout: Duration,
     /// Optional concurrent connection cap.
     pub max_connections: Option<usize>,
+    /// Inbound `HAProxy` PROXY protocol v1/v2 settings.
+    pub proxy_protocol: ProxyProtocolInboundConfig,
 }
 
 /// Compiled L7 HTTP host routing buckets.
@@ -202,6 +204,8 @@ pub struct CompiledService {
     pub bulkhead: Option<BulkheadConfig>,
     /// Upstream TLS client settings.
     pub tls_upstream: UpstreamTlsConfig,
+    /// Optional outbound PROXY protocol header version.
+    pub proxy_protocol_out: Option<ProxyProtocolVersion>,
     /// Upstream TCP connect timeout.
     pub connect_timeout: Duration,
     /// Default request timeout.
@@ -249,6 +253,8 @@ pub struct CompiledTcpService {
     pub upstreams: Vec<UpstreamTarget>,
     /// Upstream TLS re-encryption settings.
     pub upstream_tls: UpstreamTlsConfig,
+    /// Optional outbound PROXY protocol header version.
+    pub proxy_protocol_out: Option<ProxyProtocolVersion>,
     /// Whether non-TLS clients are rejected.
     pub require_tls: bool,
     /// Optional TCP connect health probe settings.
@@ -278,6 +284,7 @@ fn compile_listeners(config: &VaelwayConfig) -> Vec<CompiledListener> {
             idle_timeout: l.idle_timeout.as_duration(),
             drain_timeout: l.drain_timeout.as_duration(),
             max_connections: l.max_connections,
+            proxy_protocol: l.proxy_protocol.clone(),
         })
         .collect()
 }
@@ -369,6 +376,7 @@ fn compile_services(
                 circuit_breaker: svc.circuit_breaker.clone(),
                 bulkhead: svc.bulkhead.clone(),
                 tls_upstream: svc.tls_upstream.clone(),
+                proxy_protocol_out: svc.proxy_protocol_out,
                 connect_timeout: svc.connect_timeout.as_duration(),
                 request_timeout: svc.request_timeout.as_duration(),
             },
@@ -515,6 +523,7 @@ fn compile_tcp_services(config: &VaelwayConfig) -> BTreeMap<String, CompiledTcpS
                         })
                         .collect(),
                     upstream_tls: tcp.upstream_tls.clone(),
+                    proxy_protocol_out: tcp.proxy_protocol_out,
                     require_tls: tcp.require_tls,
                     health_check: tcp.health_check.clone(),
                     ip_filter: tcp.ip_filter.clone(),

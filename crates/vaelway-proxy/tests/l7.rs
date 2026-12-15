@@ -17,11 +17,16 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use vaelway_core::config::{
-    CircuitBreakerConfig, IpFilterConfig, IpListConfig, JwtAuthConfig, PathRewriteConfig,
-    RateLimitConfig, RetryConfig, SlotConfig, SlotPinningConfig, UpstreamConfig, UpstreamProtocol,
+    CircuitBreakerConfig, IpFilterConfig, IpListConfig, JwtAuthConfig, ListenerProtocol,
+    PathRewriteConfig, ProxyProtocolInboundConfig, ProxyProtocolVersion, RateLimitConfig,
+    RetryConfig, SlotConfig, SlotPinningConfig, UpstreamConfig, UpstreamProtocol,
+    UpstreamTlsConfig,
 };
 use vaelway_core::ip_lists::IpListSourceKind;
 use vaelway_core::traits::ProxyStatusProvider;
+use vaelway_proxy::PrefixedStream;
+use vaelway_proxy::proxy_protocol::{encode_outbound_header, read_inbound_header};
+use vaelway_tls::build_upstream_tls_config;
 
 #[tokio::test]
 async fn http1_normalization_rewrite_forwarding_and_snapshot_swap() {
@@ -1053,4 +1058,246 @@ async fn route_named_allow_and_deny_lists() {
 
     proxy.shutdown().await;
     backend.abort();
+}
+
+#[tokio::test]
+async fn proxy_protocol_untrusted_peer_closed_immediately_on_l7() {
+    let (address, backend) = common::backend().await;
+    let mut config = common::config(address);
+    config.listeners.get_mut("test").unwrap().proxy_protocol = ProxyProtocolInboundConfig {
+        enabled: true,
+        // 127.0.0.1 is NOT in 198.51.100.0/24
+        trusted_cidrs: vec!["198.51.100.0/24".parse().unwrap()],
+        ..Default::default()
+    };
+
+    let proxy = common::Running::new(config).await;
+    let mut stream = TcpStream::connect(proxy.address).await.unwrap();
+    let header = encode_outbound_header(
+        ProxyProtocolVersion::V2,
+        "203.0.113.10:12345".parse().unwrap(),
+        proxy.address,
+    )
+    .unwrap();
+    let _ = stream.write_all(&header).await;
+    let _ = stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await;
+
+    let mut buf = [0_u8; 64];
+    match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+        .await
+        .unwrap()
+    {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!("expected immediate close for untrusted PROXY peer, got {other:?}"),
+    }
+
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn proxy_protocol_inbound_v1_http_propagates_effective_peer() {
+    let (address, backend) = common::backend().await;
+    let mut config = common::config(address);
+    config.listeners.get_mut("test").unwrap().proxy_protocol = ProxyProtocolInboundConfig {
+        enabled: true,
+        trusted_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+        ..Default::default()
+    };
+    let route = config.routes.get_mut("app").unwrap();
+    route.ip_filter = Some(IpFilterConfig {
+        deny: vec!["203.0.113.99/32".parse().unwrap()],
+        ..Default::default()
+    });
+    route.rate_limit = Some(RateLimitConfig {
+        per_minute: Some(1),
+        ..Default::default()
+    });
+
+    let proxy = common::Running::new(config).await;
+
+    let send_http_v1 = |client_ip: &str, port: u16| {
+        let addr = proxy.address;
+        let client_addr: std::net::SocketAddr = format!("{client_ip}:{port}").parse().unwrap();
+        async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let header =
+                encode_outbound_header(ProxyProtocolVersion::V1, client_addr, addr).unwrap();
+            stream.write_all(&header).await.unwrap();
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut out = String::new();
+            stream.read_to_string(&mut out).await.unwrap();
+            out
+        }
+    };
+
+    let denied = send_http_v1("203.0.113.99", 40001).await;
+    assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+
+    let ok_a = send_http_v1("203.0.113.10", 40002).await;
+    assert!(ok_a.starts_with("HTTP/1.1 200"), "{ok_a}");
+    assert!(
+        ok_a.contains("\"x-forwarded-for\":\"203.0.113.10\""),
+        "{ok_a}"
+    );
+
+    let limited_a = send_http_v1("203.0.113.10", 40003).await;
+    assert!(limited_a.starts_with("HTTP/1.1 429"), "{limited_a}");
+
+    let ok_b = send_http_v1("203.0.113.11", 40004).await;
+    assert!(ok_b.starts_with("HTTP/1.1 200"), "{ok_b}");
+    assert!(
+        ok_b.contains("\"x-forwarded-for\":\"203.0.113.11\""),
+        "{ok_b}"
+    );
+
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn proxy_protocol_inbound_v2_https_propagates_effective_peer() {
+    let (address, backend) = common::backend().await;
+    let mut tls_config = common::config(address);
+    {
+        let listener = tls_config.listeners.get_mut("test").unwrap();
+        listener.protocol = ListenerProtocol::Https;
+        listener.tls = true;
+        listener.h2c = false;
+        listener.proxy_protocol = ProxyProtocolInboundConfig {
+            enabled: true,
+            trusted_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            ..Default::default()
+        };
+    }
+
+    let tls_proxy = common::Running::new(tls_config).await;
+    let connector = tokio_rustls::TlsConnector::from(
+        build_upstream_tls_config(&UpstreamTlsConfig {
+            insecure_skip_verify: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let mut tcp = TcpStream::connect(tls_proxy.address).await.unwrap();
+    let v2 = encode_outbound_header(
+        ProxyProtocolVersion::V2,
+        "203.0.113.20:51234".parse().unwrap(),
+        tls_proxy.address,
+    )
+    .unwrap();
+    tcp.write_all(&v2).await.unwrap();
+    let mut tls_stream = connector
+        .connect(
+            rustls_pki_types::ServerName::try_from("localhost".to_owned()).unwrap(),
+            tcp,
+        )
+        .await
+        .unwrap();
+    tls_stream
+        .write_all(b"GET /tls HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut tls_out = String::new();
+    tls_stream.read_to_string(&mut tls_out).await.unwrap();
+    assert!(tls_out.starts_with("HTTP/1.1 200"), "{tls_out}");
+    assert!(
+        tls_out.contains("\"x-forwarded-for\":\"203.0.113.20\""),
+        "{tls_out}"
+    );
+    assert!(
+        tls_out.contains("\"x-forwarded-proto\":\"https\""),
+        "{tls_out}"
+    );
+
+    tls_proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn proxy_protocol_outbound_l7_does_not_pool_across_client_ips() {
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_count_srv = conn_count.clone();
+    let pp_cfg = ProxyProtocolInboundConfig {
+        enabled: true,
+        trusted_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+        ..Default::default()
+    };
+
+    let backend_task = tokio::spawn(async move {
+        loop {
+            let (mut stream, peer) = backend_listener.accept().await.unwrap();
+            let local = stream.local_addr().unwrap();
+            let pp_cfg = pp_cfg.clone();
+            let conn_num = conn_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            tokio::spawn(async move {
+                let parsed = read_inbound_header(&mut stream, peer, local, &pp_cfg)
+                    .await
+                    .unwrap();
+                let seen_peer = parsed.effective_peer;
+                let prefixed = PrefixedStream::new(parsed.leftover, stream);
+                let svc = service_fn(move |_req: Request<hyper::body::Incoming>| async move {
+                    let body = serde_json::json!({
+                        "conn": conn_num,
+                        "proxy_peer": seen_peer.to_string(),
+                    })
+                    .to_string();
+                    Ok::<_, Infallible>(Response::new(
+                        Full::new(Bytes::from(body))
+                            .map_err(|never| match never {})
+                            .boxed_unsync(),
+                    ))
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .http1_only()
+                    .serve_connection(TokioIo::new(prefixed), svc)
+                    .await;
+            });
+        }
+    });
+
+    let mut config = common::config(backend_addr);
+    config.listeners.get_mut("test").unwrap().proxy_protocol = ProxyProtocolInboundConfig {
+        enabled: true,
+        trusted_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+        ..Default::default()
+    };
+    config.services.get_mut("app").unwrap().proxy_protocol_out = Some(ProxyProtocolVersion::V2);
+
+    let proxy = common::Running::new(config).await;
+
+    for (expected_conn, client_ip) in [(1, "203.0.113.1:41001"), (2, "203.0.113.2:41002")] {
+        let mut stream = TcpStream::connect(proxy.address).await.unwrap();
+        let client_addr: std::net::SocketAddr = client_ip.parse().unwrap();
+        let header =
+            encode_outbound_header(ProxyProtocolVersion::V2, client_addr, proxy.address).unwrap();
+        stream.write_all(&header).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+        let body_str = raw.split("\r\n\r\n").nth(1).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap();
+        assert_eq!(parsed["conn"], expected_conn);
+        assert_eq!(parsed["proxy_peer"], client_ip);
+    }
+
+    assert_eq!(conn_count.load(Ordering::SeqCst), 2);
+    proxy.shutdown().await;
+    backend_task.abort();
 }

@@ -23,6 +23,7 @@ use neotales_resilience::{
 use neotales_resilience_http::{may_retry_method, retry_after, retry_status};
 use neotales_retry::{Delay, RetryPolicy};
 use time::OffsetDateTime;
+use tokio::io::AsyncWriteExt;
 use vaelway_core::config::{
     HeaderMatch, HeaderMutationConfig, HealthCheckConfig, JwtAuthConfig, RateLimitKeyBy,
     UpstreamProtocol, host_matches_pattern, normalize_http_path_strict,
@@ -459,13 +460,15 @@ pub(crate) async fn send(
     address: &str,
     request: Request<ProxyBody>,
 ) -> Result<Response<Incoming>, BoxError> {
-    if matches!(
-        service.protocol,
-        UpstreamProtocol::Http1 | UpstreamProtocol::Https
-    ) {
+    if service.proxy_protocol_out.is_none()
+        && matches!(
+            service.protocol,
+            UpstreamProtocol::Http1 | UpstreamProtocol::Https
+        )
+    {
         return Ok(build_client(service)?.request(request).await?);
     }
-    send_unpooled(service, address, request).await
+    send_unpooled(service, address, request, None).await
 }
 
 type PooledClient = hyper_util::client::legacy::Client<
@@ -494,7 +497,11 @@ impl ClientPool {
         service: &CompiledService,
         address: &str,
         request: Request<ProxyBody>,
+        proxy_addrs: (SocketAddr, SocketAddr),
     ) -> Result<Response<Incoming>, BoxError> {
+        if service.proxy_protocol_out.is_some() {
+            return send_unpooled(service, address, request, Some(proxy_addrs)).await;
+        }
         if matches!(
             service.protocol,
             UpstreamProtocol::Http1 | UpstreamProtocol::Https
@@ -537,8 +544,18 @@ async fn send_unpooled(
     service: &CompiledService,
     address: &str,
     mut request: Request<ProxyBody>,
+    proxy_addrs: Option<(SocketAddr, SocketAddr)>,
 ) -> Result<Response<Incoming>, BoxError> {
-    let stream = connect(address, service.connect_timeout).await?;
+    let mut stream = connect(address, service.connect_timeout).await?;
+    if let Some(version) = service.proxy_protocol_out {
+        let (client_addr, dst_addr) = match proxy_addrs {
+            Some(addrs) => addrs,
+            None => (stream.local_addr()?, stream.peer_addr()?),
+        };
+        let header = crate::proxy_protocol::encode_outbound_header(version, client_addr, dst_addr)?;
+        stream.write_all(&header).await?;
+        stream.flush().await?;
+    }
     let tls = service.protocol == UpstreamProtocol::Https || service.tls_upstream.enabled;
     let io: crate::l4::BoxIo = if tls {
         crate::l4::upstream_tls(
@@ -745,6 +762,7 @@ impl Middleware {
                     circuit_breaker: None,
                     bulkhead: None,
                     tls_upstream: vaelway_core::config::UpstreamTlsConfig::default(),
+                    proxy_protocol_out: None,
                     connect_timeout: Duration::from_secs(5),
                     request_timeout: Duration::from_secs(5),
                 };
@@ -1011,6 +1029,7 @@ pub(crate) async fn handle(
     engine: Arc<ProxyEngine>,
     request: Request<Incoming>,
     peer: SocketAddr,
+    local_dst: SocketAddr,
     listener: CompiledListener,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let generation = engine.active.load_full();
@@ -1046,6 +1065,7 @@ pub(crate) async fn handle(
         engine.clone(),
         request,
         peer,
+        local_dst,
         listener.clone(),
         generation,
         started,
@@ -1159,10 +1179,12 @@ fn build_access_completion(
     clippy::too_many_lines,
     reason = "ordered per-request pipeline kept together for security ordering review"
 )]
+#[allow(clippy::too_many_arguments)]
 async fn dispatch(
     engine: Arc<ProxyEngine>,
     mut request: Request<Incoming>,
     peer: SocketAddr,
+    local_dst: SocketAddr,
     listener: CompiledListener,
     generation: Arc<ActiveGeneration>,
     started: Instant,
@@ -1513,7 +1535,7 @@ async fn dispatch(
             }
             *req.version_mut() = if matches!(service.protocol, UpstreamProtocol::H2c | UpstreamProtocol::Grpc) { Version::HTTP_2 } else { Version::HTTP_11 };
             let timeout = route.timeouts.as_ref().and_then(|t| t.request).map_or(service.request_timeout, |t| t.0);
-            let result = tokio::time::timeout(timeout, clients.send(service, address, req)).await;
+            let result = tokio::time::timeout(timeout, clients.send(service, address, req, (peer, local_dst))).await;
             match result {
                 Ok(Ok(res)) => {
                     let success = !res.status().is_server_error();

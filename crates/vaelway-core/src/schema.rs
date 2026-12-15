@@ -158,7 +158,25 @@ fn schema_defs_scalars_and_listeners() -> Value {
                 "write_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "30s" },
                 "idle_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "60s" },
                 "drain_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "15s" },
-                "max_connections": { "type": ["integer", "null"], "minimum": 1, "default": 4096 }
+                "max_connections": { "type": ["integer", "null"], "minimum": 1, "default": 4096 },
+                "proxy_protocol": { "$ref": "#/$defs/ProxyProtocolInboundConfig" }
+            }
+        },
+        "ProxyProtocolVersion": {
+            "type": "string",
+            "enum": ["v1", "v2"],
+            "description": "HAProxy PROXY protocol version."
+        },
+        "ProxyProtocolInboundConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "trusted_cidrs": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Direct peer CIDRs trusted to send PROXY headers; /0 is forbidden." },
+                "trusted_lists": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "allow_versions": { "type": "array", "items": { "$ref": "#/$defs/ProxyProtocolVersion" }, "default": ["v1", "v2"] },
+                "read_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "2s" },
+                "max_header_bytes": { "type": "integer", "minimum": 16, "maximum": 65536, "default": 4096 }
             }
         }
     })
@@ -263,6 +281,7 @@ fn schema_defs_services() -> Value {
                 "circuit_breaker": { "oneOf": [{ "$ref": "#/$defs/CircuitBreakerConfig" }, { "type": "null" }], "default": null },
                 "bulkhead": { "oneOf": [{ "$ref": "#/$defs/BulkheadConfig" }, { "type": "null" }], "default": null },
                 "tls_upstream": { "$ref": "#/$defs/UpstreamTlsConfig" },
+                "proxy_protocol_out": { "oneOf": [{ "$ref": "#/$defs/ProxyProtocolVersion" }, { "type": "null" }], "default": null },
                 "connect_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "5s" },
                 "request_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "30s" }
             }
@@ -514,6 +533,7 @@ fn schema_defs_tcp() -> Value {
                 "lb": { "type": "string", "enum": ["round_robin", "weighted", "least_conn", "ip_hash"], "default": "round_robin" },
                 "upstreams": { "type": "array", "items": { "$ref": "#/$defs/UpstreamConfig" }, "default": [] },
                 "upstream_tls": { "$ref": "#/$defs/UpstreamTlsConfig" },
+                "proxy_protocol_out": { "oneOf": [{ "$ref": "#/$defs/ProxyProtocolVersion" }, { "type": "null" }], "default": null },
                 "require_tls": { "type": "boolean", "default": true },
                 "health_check": { "oneOf": [{ "$ref": "#/$defs/TcpHealthCheckConfig" }, { "type": "null" }], "default": null },
                 "ip_filter": { "oneOf": [{ "$ref": "#/$defs/IpFilterConfig" }, { "type": "null" }], "default": null },

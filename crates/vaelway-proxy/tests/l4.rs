@@ -9,11 +9,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use vaelway_core::config::{
-    IpFilterConfig, IpListConfig, ListenerProtocol, TcpServiceConfig, TcpTlsMode, UpstreamConfig,
-    UpstreamTlsConfig, VaelwayConfig,
+    IpFilterConfig, IpListConfig, ListenerProtocol, ProxyProtocolInboundConfig,
+    ProxyProtocolVersion, TcpServiceConfig, TcpTlsMode, UpstreamConfig, UpstreamTlsConfig,
+    VaelwayConfig,
 };
 use vaelway_core::ip_lists::IpListSourceKind;
 use vaelway_proxy::PrefixedStream;
+use vaelway_proxy::proxy_protocol::{encode_outbound_header, read_inbound_header};
 use vaelway_tls::{DevCa, DynamicCertResolver, build_upstream_tls_config};
 
 fn config(address: SocketAddr, mode: TcpTlsMode) -> VaelwayConfig {
@@ -711,4 +713,138 @@ async fn tcp_global_ip_filter_enforces_peer_ip_even_with_use_forwarded_ip_enable
     }
     proxy.shutdown().await;
     backend.abort();
+}
+
+#[tokio::test]
+async fn proxy_protocol_untrusted_peer_closed_immediately_on_l4() {
+    let (address, backend) = echo_backend(false, b"PONG").await;
+    let mut cfg = config(address, TcpTlsMode::Tcp);
+    cfg.listeners.get_mut("test").unwrap().proxy_protocol = ProxyProtocolInboundConfig {
+        enabled: true,
+        trusted_cidrs: vec!["198.51.100.0/24".parse().unwrap()],
+        ..Default::default()
+    };
+
+    let proxy = common::Running::new(cfg).await;
+    let mut raw = TcpStream::connect(proxy.address).await.unwrap();
+    let header = encode_outbound_header(
+        ProxyProtocolVersion::V2,
+        "203.0.113.55:40000".parse().unwrap(),
+        proxy.address,
+    )
+    .unwrap();
+    let _ = raw.write_all(&header).await;
+    let _ = raw.write_all(b"PING").await;
+    let mut buf = [0_u8; 64];
+    match tokio::time::timeout(Duration::from_secs(2), raw.read(&mut buf))
+        .await
+        .unwrap()
+    {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!("expected immediate close for untrusted L4 PROXY peer, got {other:?}"),
+    }
+
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn l4_inbound_and_outbound_proxy_protocol_v2_end_to_end() {
+    common::ring();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = listener.local_addr().unwrap();
+    let resolver = Arc::new(DynamicCertResolver::new_ring());
+    let cert = DevCa::generate_self_signed(&["a.db.local".into()], 1).unwrap();
+    resolver.set_fallback_from_stored(&cert).unwrap();
+    let acceptor = TlsAcceptor::from(
+        resolver
+            .build_server_config_with_alpn(&vaelway_core::config::TlsConfig::default(), vec![])
+            .unwrap(),
+    );
+    let backend_pp_cfg = ProxyProtocolInboundConfig {
+        enabled: true,
+        trusted_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+        ..Default::default()
+    };
+    let seen_effective_peer = Arc::new(tokio::sync::Mutex::new(None));
+    let seen_effective_peer_srv = seen_effective_peer.clone();
+
+    let backend_task = tokio::spawn(async move {
+        let (mut stream, peer) = listener.accept().await.unwrap();
+        let local = stream.local_addr().unwrap();
+        let parsed = read_inbound_header(&mut stream, peer, local, &backend_pp_cfg)
+            .await
+            .unwrap();
+        *seen_effective_peer_srv.lock().await = Some(parsed.effective_peer);
+        let prefixed = PrefixedStream::new(parsed.leftover, stream);
+        let mut tls_stream = acceptor.accept(prefixed).await.unwrap();
+        exchange_backend(&mut tls_stream, b"PONG_PP").await;
+    });
+
+    let mut cfg = config(backend_addr, TcpTlsMode::RawTls);
+    cfg.listeners.get_mut("test").unwrap().proxy_protocol = ProxyProtocolInboundConfig {
+        enabled: true,
+        trusted_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+        ..Default::default()
+    };
+    {
+        let svc = cfg.tcp_services.get_mut("db").unwrap();
+        svc.proxy_protocol_out = Some(ProxyProtocolVersion::V2);
+        svc.upstream_tls = UpstreamTlsConfig {
+            enabled: true,
+            insecure_skip_verify: true,
+            ..Default::default()
+        };
+        svc.ip_filter = Some(IpFilterConfig {
+            deny: vec!["203.0.113.99/32".parse().unwrap()],
+            ..Default::default()
+        });
+    }
+
+    let proxy = common::Running::new(cfg).await;
+
+    // 1. Denied effective_peer dropped pre-TLS
+    let mut denied = TcpStream::connect(proxy.address).await.unwrap();
+    let denied_v2 = encode_outbound_header(
+        ProxyProtocolVersion::V2,
+        "203.0.113.99:40001".parse().unwrap(),
+        proxy.address,
+    )
+    .unwrap();
+    let _ = denied.write_all(&denied_v2).await;
+    let _ = denied
+        .write_all(&[0x16, 0x03, 0x01, 0x00, 0x05, 1, 0, 0, 1, 0])
+        .await;
+    let mut buf = [0_u8; 64];
+    match tokio::time::timeout(Duration::from_secs(2), denied.read(&mut buf))
+        .await
+        .unwrap()
+    {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!("expected pre-TLS drop for denied effective_peer, got {other:?}"),
+    }
+
+    // 2. Allowed effective_peer: inbound v2 -> TLS termination -> outbound v2 -> upstream TLS
+    let client_addr: SocketAddr = "203.0.113.55:42000".parse().unwrap();
+    let mut raw = TcpStream::connect(proxy.address).await.unwrap();
+    let v2 = encode_outbound_header(ProxyProtocolVersion::V2, client_addr, proxy.address).unwrap();
+    raw.write_all(&v2).await.unwrap();
+    let mut tls_client = tls(raw, "a.db.local").await;
+    ping(&mut tls_client, b"PONG_PP").await;
+
+    assert_eq!(*seen_effective_peer.lock().await, Some(client_addr));
+
+    drop(tls_client);
+    proxy.shutdown().await;
+    backend_task.abort();
 }

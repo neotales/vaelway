@@ -9,8 +9,8 @@ use thiserror::Error;
 use tracing::{debug, warn};
 use vaelway_core::config::{
     DockerProviderConfig, HealthCheckConfig, HttpRouteConfig, IpFilterConfig, LbAlgorithm,
-    PathRewriteConfig, RateLimitConfig, RateLimitKeyBy, ServiceConfig, SlotConfig,
-    TcpServiceConfig, TcpTlsMode, UpstreamConfig, UpstreamProtocol, UpstreamTlsConfig,
+    PathRewriteConfig, ProxyProtocolVersion, RateLimitConfig, RateLimitKeyBy, ServiceConfig,
+    SlotConfig, TcpServiceConfig, TcpTlsMode, UpstreamConfig, UpstreamProtocol, UpstreamTlsConfig,
     is_valid_ip_list_name,
 };
 use vaelway_core::traits::ConfigPatch;
@@ -166,6 +166,7 @@ struct ParsedL7Service {
     slot_weight: Option<u8>,
     protocol: Option<UpstreamProtocol>,
     lb: Option<LbAlgorithm>,
+    proxy_protocol_out: Option<ProxyProtocolVersion>,
     health_check: Option<HealthCheckConfig>,
     upstream: UpstreamConfig,
     routes: BTreeMap<String, HttpRouteConfig>,
@@ -180,6 +181,7 @@ struct ParsedTcpService {
     lb: Option<LbAlgorithm>,
     upstream: UpstreamConfig,
     upstream_tls: UpstreamTlsConfig,
+    proxy_protocol_out: Option<ProxyProtocolVersion>,
     require_tls: Option<bool>,
     ip_filter_allow_lists: Vec<String>,
     ip_filter_deny_lists: Vec<String>,
@@ -192,6 +194,7 @@ struct ServiceAccumulator {
     protocol_explicit: bool,
     lb: LbAlgorithm,
     lb_explicit: bool,
+    proxy_protocol_out: Option<ProxyProtocolVersion>,
     health_check: Option<HealthCheckConfig>,
     slots: BTreeMap<String, SlotAccumulator>,
 }
@@ -205,6 +208,7 @@ impl ServiceAccumulator {
             protocol_explicit: protocol.is_some(),
             lb: lb.unwrap_or_default(),
             lb_explicit: lb.is_some(),
+            proxy_protocol_out: None,
             health_check: None,
             slots: BTreeMap::new(),
         }
@@ -228,6 +232,9 @@ impl ServiceAccumulator {
         {
             self.lb = lb;
             self.lb_explicit = true;
+        }
+        if self.proxy_protocol_out.is_none() {
+            self.proxy_protocol_out = parsed.proxy_protocol_out;
         }
         if self.health_check.is_none()
             && let Some(hc) = &parsed.health_check
@@ -284,6 +291,7 @@ impl ServiceAccumulator {
             upstreams: Vec::new(),
             health_check: self.health_check,
             tls_upstream,
+            proxy_protocol_out: self.proxy_protocol_out,
             ..ServiceConfig::default()
         }
     }
@@ -302,6 +310,7 @@ struct TcpServiceAccumulator {
     lb_explicit: bool,
     upstreams: BTreeMap<String, UpstreamConfig>,
     upstream_tls: UpstreamTlsConfig,
+    proxy_protocol_out: Option<ProxyProtocolVersion>,
     require_tls: bool,
     ip_filter_allow_lists: BTreeSet<String>,
     ip_filter_deny_lists: BTreeSet<String>,
@@ -317,6 +326,7 @@ impl TcpServiceAccumulator {
             lb_explicit: parsed.lb.is_some(),
             upstreams: BTreeMap::new(),
             upstream_tls: parsed.upstream_tls.clone(),
+            proxy_protocol_out: parsed.proxy_protocol_out,
             require_tls: parsed.require_tls.unwrap_or(true),
             ip_filter_allow_lists: parsed.ip_filter_allow_lists.iter().cloned().collect(),
             ip_filter_deny_lists: parsed.ip_filter_deny_lists.iter().cloned().collect(),
@@ -349,6 +359,9 @@ impl TcpServiceAccumulator {
         }
         self.upstream_tls.insecure_skip_verify |= parsed.upstream_tls.insecure_skip_verify;
         self.upstream_tls.postgres_direct |= parsed.upstream_tls.postgres_direct;
+        if self.proxy_protocol_out.is_none() {
+            self.proxy_protocol_out = parsed.proxy_protocol_out;
+        }
         if let Some(req) = parsed.require_tls {
             self.require_tls = req;
         }
@@ -379,6 +392,7 @@ impl TcpServiceAccumulator {
             lb: self.lb,
             upstreams: self.upstreams.into_values().collect(),
             upstream_tls: self.upstream_tls,
+            proxy_protocol_out: self.proxy_protocol_out,
             require_tls: self.require_tls,
             ip_filter,
             ..TcpServiceConfig::default()
@@ -439,6 +453,7 @@ struct CollectedContainerLabels {
     container_port: Option<u16>,
     protocol: Option<UpstreamProtocol>,
     lb: Option<LbAlgorithm>,
+    proxy_protocol_out: Option<ProxyProtocolVersion>,
     network_override: Option<String>,
     hc_path: Option<String>,
     hc_interval: Option<ConfigDuration>,
@@ -520,6 +535,10 @@ impl CollectedContainerLabels {
             }
             "network" => self.network_override = Some(parse_non_empty(&full_key, raw_val)?),
             "lb" => self.lb = Some(parse_lb_algorithm(&full_key, raw_val)?),
+            "service.proxy_protocol_out" => {
+                self.has_l7_markers = true;
+                self.proxy_protocol_out = Some(parse_proxy_protocol_version(&full_key, raw_val)?);
+            }
             "healthcheck.path" => {
                 self.has_l7_markers = true;
                 let path = parse_non_empty(&full_key, raw_val)?;
@@ -600,6 +619,7 @@ struct TcpLabelBuilder {
     upstream_tls_ca_pem: Option<std::path::PathBuf>,
     upstream_tls_insecure_skip_verify: Option<bool>,
     upstream_tls_postgres_direct: Option<bool>,
+    proxy_protocol_out: Option<ProxyProtocolVersion>,
     require_tls: Option<bool>,
     port: Option<u16>,
     lb: Option<LbAlgorithm>,
@@ -685,6 +705,7 @@ fn parse_single_container(
         );
         parsed.preserve_host = collected.preserve_host;
         parsed.upstream_host = collected.upstream_host;
+        parsed.proxy_protocol_out = collected.proxy_protocol_out;
         if let Some(host) = collected.hc_host {
             parsed
                 .health_check
@@ -749,6 +770,7 @@ fn build_parsed_l7_service(
         slot_weight,
         protocol,
         lb,
+        proxy_protocol_out: None,
         health_check,
         upstream: UpstreamConfig {
             address,
@@ -785,6 +807,7 @@ fn build_parsed_tcp_service(
             postgres_direct: builder.upstream_tls_postgres_direct.unwrap_or(false),
             ..Default::default()
         },
+        proxy_protocol_out: builder.proxy_protocol_out,
         require_tls: builder.require_tls,
         ip_filter_allow_lists: builder.ip_filter_allow_lists,
         ip_filter_deny_lists: builder.ip_filter_deny_lists,
@@ -1017,6 +1040,7 @@ fn is_tcp_field(field: &str) -> bool {
             | "upstream_tls.ca_pem"
             | "upstream_tls.insecure_skip_verify"
             | "upstream_tls.postgres_direct"
+            | "proxy_protocol_out"
             | "require_tls"
             | "port"
             | "lb"
@@ -1064,6 +1088,9 @@ fn apply_tcp_label(
         }
         "upstream_tls.postgres_direct" => {
             builder.upstream_tls_postgres_direct = Some(parse_bool(full_key, raw_val)?);
+        }
+        "proxy_protocol_out" => {
+            builder.proxy_protocol_out = Some(parse_proxy_protocol_version(full_key, raw_val)?);
         }
         "require_tls" => {
             builder.require_tls = Some(parse_bool(full_key, raw_val)?);
@@ -1351,6 +1378,20 @@ fn parse_upstream_protocol(label: &str, raw: &str) -> Result<UpstreamProtocol, L
         _ => Err(LabelParseError::InvalidLabelValue {
             label: label.to_owned(),
             reason: format!("unsupported protocol '{raw}' (expected http1, h2c, grpc, or https)"),
+        }),
+    }
+}
+
+fn parse_proxy_protocol_version(
+    label: &str,
+    raw: &str,
+) -> Result<ProxyProtocolVersion, LabelParseError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "v1" => Ok(ProxyProtocolVersion::V1),
+        "v2" => Ok(ProxyProtocolVersion::V2),
+        _ => Err(LabelParseError::InvalidLabelValue {
+            label: label.to_owned(),
+            reason: format!("unsupported proxy_protocol_out '{raw}' (expected v1 or v2)"),
         }),
     }
 }
@@ -2117,5 +2158,64 @@ mod tests {
             .as_ref()
             .expect("single route ip_filter");
         assert_eq!(single_filter.deny_lists, vec!["tor_exit", "bans"]);
+    }
+
+    #[test]
+    fn proxy_protocol_out_labels_parsed_and_unknown_rejected() {
+        let ctr = make_container(
+            "pp1",
+            "pp-svc",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.service", "api"),
+                ("vaelway.host", "api.example.com"),
+                ("vaelway.service.proxy_protocol_out", "v2"),
+                ("vaelway.tcp.listener", "tcp_5432"),
+                ("vaelway.tcp.mode", "tcp"),
+                ("vaelway.tcp.port", "5432"),
+                ("vaelway.tcp.proxy_protocol_out", "v1"),
+            ],
+            vec![("bridge", "172.17.0.70")],
+            vec![tcp_port(8080, None)],
+        );
+        let invalid_http = make_container(
+            "pp2",
+            "pp-bad-http",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.service", "bad_http"),
+                ("vaelway.service.proxy_protocol_out", "v3"),
+            ],
+            vec![("bridge", "172.17.0.71")],
+            vec![tcp_port(8080, None)],
+        );
+        let invalid_tcp = make_container(
+            "pp3",
+            "pp-bad-tcp",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.service", "bad_tcp"),
+                ("vaelway.tcp.listener", "tcp_5432"),
+                ("vaelway.tcp.port", "5432"),
+                ("vaelway.tcp.proxy_protocol_out", "invalid"),
+            ],
+            vec![("bridge", "172.17.0.72")],
+            vec![],
+        );
+
+        let patch = parse_containers(
+            &[ctr, invalid_http, invalid_tcp],
+            &DockerProviderConfig::default(),
+        );
+        assert_eq!(
+            patch.services["api"].proxy_protocol_out,
+            Some(ProxyProtocolVersion::V2)
+        );
+        assert_eq!(
+            patch.tcp_services["api"].proxy_protocol_out,
+            Some(ProxyProtocolVersion::V1)
+        );
+        assert!(!patch.services.contains_key("bad_http"));
+        assert!(!patch.tcp_services.contains_key("bad_tcp"));
     }
 }

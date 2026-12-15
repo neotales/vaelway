@@ -300,7 +300,7 @@ impl VaelwayConfig {
             ));
         }
 
-        validate_listeners(&self.listeners, &mut issues);
+        validate_listeners(&self.listeners, &self.security, &mut issues);
         validate_services(&self.services, &mut issues);
         validate_routes(&self.routes, &self.services, &mut issues);
         validate_tcp_services(&self.tcp_services, &self.listeners, &mut issues);
@@ -355,6 +355,8 @@ pub struct ListenerConfig {
     pub drain_timeout: ConfigDuration,
     /// Optional concurrent connection cap for this listener.
     pub max_connections: Option<usize>,
+    /// Inbound `HAProxy` PROXY protocol v1/v2 configuration (startup-only).
+    pub proxy_protocol: ProxyProtocolInboundConfig,
 }
 
 impl Default for ListenerConfig {
@@ -371,6 +373,51 @@ impl Default for ListenerConfig {
             idle_timeout: ConfigDuration::from_secs(60),
             drain_timeout: ConfigDuration::from_secs(15),
             max_connections: Some(4096),
+            proxy_protocol: ProxyProtocolInboundConfig::default(),
+        }
+    }
+}
+
+/// Supported `HAProxy` PROXY protocol versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyProtocolVersion {
+    /// PROXY protocol v1 (human-readable text header).
+    V1,
+    /// PROXY protocol v2 (binary header).
+    V2,
+}
+
+/// Inbound `HAProxy` PROXY protocol settings for a listener.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyProtocolInboundConfig {
+    /// Expect a PROXY protocol v1/v2 header on accepted TCP connections.
+    pub enabled: bool,
+    /// Direct socket-peer CIDRs trusted to supply PROXY headers (catch-all `/0` rejected).
+    ///
+    /// When both `trusted_cidrs` and `trusted_lists` are empty, inherits
+    /// `security.trusted_proxies` and `security.trusted_proxies_lists`.
+    pub trusted_cidrs: Vec<IpNet>,
+    /// Named `ip_lists` references trusted to supply PROXY headers.
+    pub trusted_lists: Vec<String>,
+    /// Allowed PROXY protocol versions (defaults to `[V1, V2]`).
+    pub allow_versions: Vec<ProxyProtocolVersion>,
+    /// Maximum duration allowed to read the PROXY header before closing the connection.
+    pub read_timeout: ConfigDuration,
+    /// Maximum allowed PROXY header size in bytes (`16..=65536`, defaults to `4096`).
+    pub max_header_bytes: usize,
+}
+
+impl Default for ProxyProtocolInboundConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trusted_cidrs: Vec::new(),
+            trusted_lists: Vec::new(),
+            allow_versions: vec![ProxyProtocolVersion::V1, ProxyProtocolVersion::V2],
+            read_timeout: ConfigDuration::from_secs(2),
+            max_header_bytes: 4096,
         }
     }
 }
@@ -636,6 +683,8 @@ pub struct ServiceConfig {
     pub bulkhead: Option<BulkheadConfig>,
     /// Upstream TLS client settings.
     pub tls_upstream: UpstreamTlsConfig,
+    /// Optional outbound PROXY protocol header version sent on fresh upstream connections.
+    pub proxy_protocol_out: Option<ProxyProtocolVersion>,
     /// TCP connect timeout to upstream.
     pub connect_timeout: ConfigDuration,
     /// Default request timeout for this service.
@@ -658,6 +707,7 @@ impl Default for ServiceConfig {
             circuit_breaker: None,
             bulkhead: None,
             tls_upstream: UpstreamTlsConfig::default(),
+            proxy_protocol_out: None,
             connect_timeout: ConfigDuration::from_secs(5),
             request_timeout: ConfigDuration::from_secs(30),
         }
@@ -1186,6 +1236,8 @@ pub struct TcpServiceConfig {
     pub upstreams: Vec<UpstreamConfig>,
     /// Upstream TLS re-encryption settings.
     pub upstream_tls: UpstreamTlsConfig,
+    /// Optional outbound PROXY protocol header version sent on fresh upstream TCP connections.
+    pub proxy_protocol_out: Option<ProxyProtocolVersion>,
     /// Reject plaintext clients in `postgres` / `mysql` / `raw_tls` modes when `true`.
     pub require_tls: bool,
     /// Optional TCP connect health check configuration.
@@ -1207,6 +1259,7 @@ impl Default for TcpServiceConfig {
             lb: LbAlgorithm::RoundRobin,
             upstreams: Vec::new(),
             upstream_tls: UpstreamTlsConfig::default(),
+            proxy_protocol_out: None,
             require_tls: true,
             health_check: None,
             ip_filter: None,
@@ -1889,6 +1942,7 @@ fn is_double_dot_segment(seg: &str) -> bool {
 
 fn validate_listeners(
     listeners: &BTreeMap<String, ListenerConfig>,
+    security: &GlobalSecurityConfig,
     issues: &mut Vec<ValidationIssue>,
 ) {
     let mut seen_binds: HashMap<SocketAddr, &str> = HashMap::new();
@@ -1941,6 +1995,48 @@ fn validate_listeners(
                         "tcp listener cannot set 'redirect_https_port'",
                     ));
                 }
+            }
+        }
+
+        if listener.proxy_protocol.enabled {
+            let pp = &listener.proxy_protocol;
+            if pp.allow_versions.is_empty() {
+                issues.push(ValidationIssue::new(
+                    format!("listeners.{name}.proxy_protocol.allow_versions"),
+                    "proxy_protocol.allow_versions must include at least one version when enabled",
+                ));
+            }
+            if pp.read_timeout.as_duration().is_zero() {
+                issues.push(ValidationIssue::new(
+                    format!("listeners.{name}.proxy_protocol.read_timeout"),
+                    "proxy_protocol.read_timeout must be greater than zero",
+                ));
+            }
+            if !(16..=65_536).contains(&pp.max_header_bytes) {
+                issues.push(ValidationIssue::new(
+                    format!("listeners.{name}.proxy_protocol.max_header_bytes"),
+                    "proxy_protocol.max_header_bytes must be between 16 and 65536",
+                ));
+            }
+            if pp.trusted_cidrs.is_empty()
+                && pp.trusted_lists.is_empty()
+                && security.trusted_proxies.is_empty()
+                && security.trusted_proxies_lists.is_empty()
+            {
+                issues.push(ValidationIssue::new(
+                    format!("listeners.{name}.proxy_protocol"),
+                    "proxy_protocol requires at least one trusted CIDR or IP list (either proxy_protocol.trusted_cidrs/trusted_lists or security.trusted_proxies/trusted_proxies_lists)",
+                ));
+            }
+            if pp
+                .trusted_cidrs
+                .iter()
+                .any(|net| normalize_ip_net(*net).prefix_len() == 0)
+            {
+                issues.push(ValidationIssue::new(
+                    format!("listeners.{name}.proxy_protocol.trusted_cidrs"),
+                    "catch-all /0 networks (including IPv4-mapped ::ffff:0.0.0.0/96) are forbidden in proxy_protocol.trusted_cidrs",
+                ));
             }
         }
     }
@@ -2775,6 +2871,16 @@ fn check_filter_list_refs(
 }
 
 fn validate_ip_list_references(cfg: &VaelwayConfig, issues: &mut Vec<ValidationIssue>) {
+    for (listener_name, listener) in &cfg.listeners {
+        if listener.proxy_protocol.enabled {
+            check_list_refs(
+                &listener.proxy_protocol.trusted_lists,
+                &cfg.ip_lists,
+                &format!("listeners.{listener_name}.proxy_protocol.trusted_lists"),
+                issues,
+            );
+        }
+    }
     check_list_refs(
         &cfg.security.trusted_proxies_lists,
         &cfg.ip_lists,

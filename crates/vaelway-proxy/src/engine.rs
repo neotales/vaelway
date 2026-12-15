@@ -258,11 +258,17 @@ impl ProxyEngine {
                         }
                     };
                     let _ = stream.set_nodelay(true);
-                    if self.pre_tls_denied(peer, state.config.protocol) {
+                    if state.config.max_connections.is_some_and(|max| state.active.load(Ordering::Relaxed) >= max as u64) { continue; }
+                    if state.config.proxy_protocol.enabled {
+                        if !self.is_trusted_proxy_protocol_peer(peer.ip(), &state.config.proxy_protocol) {
+                            tracing::debug!(listener = %state.config.name, bind = %state.bind, %peer, "closing connection from untrusted PROXY protocol peer");
+                            drop(stream);
+                            continue;
+                        }
+                    } else if self.pre_tls_denied(peer, state.config.protocol) {
                         drop(stream);
                         continue;
                     }
-                    if state.config.max_connections.is_some_and(|max| state.active.load(Ordering::Relaxed) >= max as u64) { continue; }
                     state.active.fetch_add(1, Ordering::Relaxed);
                     metrics::gauge!("vaelway_active_connections", "listener" => state.config.name.clone()).increment(1.0);
                     let state = state.clone();
@@ -280,18 +286,25 @@ impl ProxyEngine {
     async fn serve_connection(
         self: Arc<Self>,
         stream: tokio::net::TcpStream,
-        peer: std::net::SocketAddr,
+        socket_peer: std::net::SocketAddr,
         state: Arc<ListenerState>,
         mut shutdown: watch::Receiver<bool>,
     ) {
         let guard = ConnectionGuard(state.clone());
         let config = state.config.clone();
         let generation = self.active.load_full();
-        let snapshot = generation.snapshot.clone();
+        let socket_local = stream.local_addr().unwrap_or(state.bind);
+        let Some((io, peer, local_dst)) = self
+            .prepare_inbound_stream(stream, socket_peer, socket_local, &config, &state)
+            .await
+        else {
+            return;
+        };
         if config.protocol == ListenerProtocol::Tcp {
             if let Err(error) = crate::l4::serve(
-                stream,
+                io,
                 peer,
+                local_dst,
                 &config.name,
                 generation.clone(),
                 self.resolver.clone(),
@@ -303,33 +316,11 @@ impl ProxyEngine {
             }
             return;
         }
-        let io: crate::l4::BoxIo = if config.tls {
-            let cell = if config.http2 {
-                &generation.l7_h2_tls
-            } else {
-                &generation.l7_tls
-            };
-            let tls = match cell
-                .get_or_try_init(|| async {
-                    server_tls(&self.resolver, &snapshot, &config).map(TlsAcceptor::from)
-                })
-                .await
-            {
-                Ok(tls) => tls,
-                Err(error) => {
-                    tracing::error!(listener = %config.name, bind = %state.bind, %error, "listener TLS configuration failed");
-                    return;
-                }
-            };
-            match tokio::time::timeout(config.read_timeout, tls.accept(stream)).await {
-                Ok(Ok(stream)) => Box::new(stream),
-                error => {
-                    tracing::debug!(listener = %config.name, bind = %state.bind, %peer, ?error, "TLS handshake failed");
-                    return;
-                }
-            }
-        } else {
-            Box::new(stream)
+        let Some(io) = self
+            .accept_l7_tls(io, peer, &config, &state, &generation)
+            .await
+        else {
+            return;
         };
         let io = Box::new(crate::l4::IdleStream::with_timeouts(
             io,
@@ -349,7 +340,7 @@ impl ProxyEngine {
             let config = config.clone();
             let upgraded = upgraded.clone();
             async move {
-                let response = crate::l7::handle(engine, request, peer, config).await?;
+                let response = crate::l7::handle(engine, request, peer, local_dst, config).await?;
                 if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
                     upgraded.store(true, Ordering::Release);
                 }
@@ -373,6 +364,102 @@ impl ProxyEngine {
                 let _ = tokio::time::timeout(state.config.drain_timeout, &mut connection).await;
             }
         }
+    }
+
+    async fn accept_l7_tls(
+        &self,
+        io: crate::l4::BoxIo,
+        peer: std::net::SocketAddr,
+        config: &CompiledListener,
+        state: &ListenerState,
+        generation: &ActiveGeneration,
+    ) -> Option<crate::l4::BoxIo> {
+        if !config.tls {
+            return Some(io);
+        }
+        let cell = if config.http2 {
+            &generation.l7_h2_tls
+        } else {
+            &generation.l7_tls
+        };
+        let tls = match cell
+            .get_or_try_init(|| async {
+                server_tls(&self.resolver, &generation.snapshot, config).map(TlsAcceptor::from)
+            })
+            .await
+        {
+            Ok(tls) => tls,
+            Err(error) => {
+                tracing::error!(listener = %config.name, bind = %state.bind, %error, "listener TLS configuration failed");
+                return None;
+            }
+        };
+        match tokio::time::timeout(config.read_timeout, tls.accept(io)).await {
+            Ok(Ok(stream)) => Some(Box::new(stream)),
+            Ok(Err(error)) => {
+                tracing::debug!(listener = %config.name, bind = %state.bind, %peer, %error, "TLS handshake failed");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(listener = %config.name, bind = %state.bind, %peer, "TLS handshake timed out");
+                None
+            }
+        }
+    }
+
+    async fn prepare_inbound_stream(
+        &self,
+        mut stream: tokio::net::TcpStream,
+        socket_peer: std::net::SocketAddr,
+        socket_local: std::net::SocketAddr,
+        config: &CompiledListener,
+        state: &ListenerState,
+    ) -> Option<(crate::l4::BoxIo, std::net::SocketAddr, std::net::SocketAddr)> {
+        if !config.proxy_protocol.enabled {
+            return Some((Box::new(stream), socket_peer, socket_local));
+        }
+        let pp = match crate::proxy_protocol::read_inbound_header(
+            &mut stream,
+            socket_peer,
+            socket_local,
+            &config.proxy_protocol,
+        )
+        .await
+        {
+            Ok(pp) => pp,
+            Err(error) => {
+                tracing::debug!(listener = %config.name, bind = %state.bind, %socket_peer, %error, "PROXY protocol header rejected");
+                return None;
+            }
+        };
+        if self.pre_tls_denied(pp.effective_peer, config.protocol) {
+            return None;
+        }
+        Some((
+            Box::new(crate::l4::PrefixedStream::new(pp.leftover, stream)),
+            pp.effective_peer,
+            pp.local_dst,
+        ))
+    }
+
+    fn is_trusted_proxy_protocol_peer(
+        &self,
+        peer_ip: std::net::IpAddr,
+        pp: &vaelway_core::config::ProxyProtocolInboundConfig,
+    ) -> bool {
+        let active = self.active.load();
+        let (cidrs, lists) = if !pp.trusted_cidrs.is_empty() || !pp.trusted_lists.is_empty() {
+            (&pp.trusted_cidrs, &pp.trusted_lists)
+        } else {
+            (
+                &active.snapshot.trusted_proxies,
+                &active.snapshot.trusted_proxies_lists,
+            )
+        };
+        cidrs
+            .iter()
+            .any(|net| vaelway_core::ip_matcher::ip_matches_net(net, peer_ip))
+            || self.ip_lists.matches_any_list(lists, peer_ip)
     }
 
     fn pre_tls_denied(&self, peer: std::net::SocketAddr, protocol: ListenerProtocol) -> bool {

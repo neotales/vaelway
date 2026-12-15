@@ -27,6 +27,7 @@ metrics.workspace = true
 neotales-resilience.workspace = true
 neotales-resilience-http.workspace = true
 neotales-retry.workspace = true
+ppp.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true

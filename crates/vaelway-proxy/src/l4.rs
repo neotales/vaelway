@@ -661,9 +661,29 @@ async fn tls_acceptor<'a>(
     Ok(acceptor)
 }
 
-pub(crate) async fn serve(
-    stream: TcpStream,
+async fn connect_backend(
+    address: &str,
+    service: &CompiledTcpService,
     peer: SocketAddr,
+    local_dst: SocketAddr,
+) -> io::Result<IdleStream<TcpStream>> {
+    let mut backend = IdleStream::new(
+        connect(address, service.connect_timeout).await?,
+        service.idle_timeout,
+    );
+    if let Some(version) = service.proxy_protocol_out {
+        let header = crate::proxy_protocol::encode_outbound_header(version, peer, local_dst)
+            .map_err(io_error)?;
+        backend.write_all(&header).await?;
+        backend.flush().await?;
+    }
+    Ok(backend)
+}
+
+pub(crate) async fn serve(
+    stream: BoxIo,
+    peer: SocketAddr,
+    local_dst: SocketAddr,
     listener: &str,
     generation: Arc<crate::engine::ActiveGeneration>,
     resolver: Arc<DynamicCertResolver>,
@@ -705,10 +725,7 @@ pub(crate) async fn serve(
         let acceptor = tls_acceptor(&generation, &resolver, service.mode).await?;
         if service.mode == TcpTlsMode::Mysql {
             let negotiated = tokio::time::timeout_at(deadline, async {
-                let backend = IdleStream::new(
-                    connect(address, service.connect_timeout).await?,
-                    service.idle_timeout,
-                );
+                let backend = connect_backend(address, service, peer, local_dst).await?;
                 mysql_until(
                     stream,
                     backend,
@@ -734,10 +751,7 @@ pub(crate) async fn serve(
         let Some(client) = client else {
             return Ok((0, 0));
         };
-        let mut backend = IdleStream::new(
-            connect(address, service.connect_timeout).await?,
-            service.idle_timeout,
-        );
+        let mut backend = connect_backend(address, service, peer, local_dst).await?;
         let backend: BoxIo =
             if service.upstream_tls.enabled && service.mode != TcpTlsMode::SniPassthrough {
                 if service.mode == TcpTlsMode::Postgres && !service.upstream_tls.postgres_direct {
