@@ -248,11 +248,7 @@ pub(crate) fn spawn_mirror(ctx: MirrorContext, body: Bytes, permit: OwnedSemapho
             dropped(&config.service, "no_backend");
             return;
         };
-        let mut request = Request::new(
-            Full::new(body)
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        );
+        let mut request = Request::new(Full::new(body).map_err(|never| match never {}).boxed());
         *request.method_mut() = ctx.method.clone();
         *request.uri_mut() = uri;
         *request.headers_mut() = ctx.headers.clone();

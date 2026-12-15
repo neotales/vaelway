@@ -23,6 +23,7 @@ metrics.workspace = true
 neotales-age.workspace = true
 neotales-x509.workspace = true
 p256.workspace = true
+quinn.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 rustls.workspace = true

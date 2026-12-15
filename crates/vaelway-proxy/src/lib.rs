@@ -4,6 +4,7 @@ mod compress;
 mod cors;
 pub mod engine;
 mod framing;
+mod h3;
 pub mod health;
 pub mod l4;
 pub mod l7;

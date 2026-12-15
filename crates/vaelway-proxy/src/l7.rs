@@ -14,7 +14,7 @@ use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
 };
 use http_body::{Body, Frame, SizeHint};
-use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};
+use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use neotales_resilience::{
@@ -43,12 +43,12 @@ use crate::l4::{connect, io_error};
 use crate::rate_limit::BoundedRateLimitStore;
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
-pub(crate) type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
+pub(crate) type ProxyBody = BoxBody<Bytes, BoxError>;
 
 pub(crate) fn full(bytes: impl Into<Bytes>) -> ProxyBody {
     Full::new(bytes.into())
         .map_err(|never| match never {})
-        .boxed_unsync()
+        .boxed()
 }
 fn response(status: StatusCode, text: &'static str) -> Response<ProxyBody> {
     let mut response = Response::new(full(text));
@@ -432,7 +432,7 @@ async fn prepare_body(
     cap: Option<usize>,
 ) -> Result<(Option<BufferedBody>, Option<ProxyBody>), ()> {
     let Some(cap) = cap else {
-        return Ok((None, Some(body.boxed_unsync())));
+        return Ok((None, Some(body.boxed())));
     };
     let mut frames = VecDeque::new();
     let mut length = 0;
@@ -442,7 +442,7 @@ async fn prepare_body(
         frames.push_back(frame);
         if length > cap {
             // Preserve the already consumed frames and stream the remainder exactly once.
-            return Ok((None, Some(ReplayBody { frames, rest: body }.boxed_unsync())));
+            return Ok((None, Some(ReplayBody { frames, rest: body }.boxed())));
         }
     }
     let mut bytes = bytes::BytesMut::with_capacity(length);
@@ -969,17 +969,69 @@ fn response_headers(response: &mut Response<ProxyBody>, route: &CompiledRoute, t
     mutate(response.headers_mut(), &route.response_headers);
 }
 
+/// Transport-agnostic per-request context shared by Hyper (H1/H2) and HTTP/3.
+#[derive(Clone, Debug)]
+pub(crate) struct L7Context {
+    /// Direct socket peer.
+    pub peer: SocketAddr,
+    /// Local destination socket address.
+    pub local_dst: SocketAddr,
+    /// Listener serving this request.
+    pub listener: CompiledListener,
+    /// `Alt-Svc` value to advertise (HTTPS TCP responses only; `None` over HTTP/3).
+    pub alt_svc: Option<String>,
+    /// Protocol label override for access logs (`"HTTP/3"`); derived from the request when `None`.
+    pub protocol: Option<String>,
+}
+
+fn apply_alt_svc(response: &mut Response<ProxyBody>, alt_svc: Option<&str>) {
+    if let Some(value) = alt_svc
+        && !response.headers().contains_key("alt-svc")
+    {
+        insert(response.headers_mut(), "alt-svc", value);
+    }
+}
+
+/// Hyper (HTTP/1.1 + HTTP/2) entry point: maps `Incoming` to [`ProxyBody`]
+/// (preserving the upgrade future) and runs the shared pipeline.
 #[expect(
-    clippy::too_many_lines,
-    reason = "ordered per-request pipeline kept together for security ordering review"
+    clippy::large_futures,
+    reason = "drives the shared ordered per-request L7 pipeline"
 )]
 pub(crate) async fn handle(
     engine: Arc<ProxyEngine>,
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
     peer: SocketAddr,
     local_dst: SocketAddr,
     listener: CompiledListener,
 ) -> Result<Response<ProxyBody>, Infallible> {
+    let upgrade = hyper::upgrade::on(&mut request);
+    let mut request = request.map(|body| body.map_err(BoxError::from).boxed());
+    request.extensions_mut().insert(upgrade);
+    let alt_svc = engine.alt_svc_for(&listener);
+    let ctx = L7Context {
+        peer,
+        local_dst,
+        listener,
+        alt_svc,
+        protocol: None,
+    };
+    handle_proxy_body(engine, ctx, request).await
+}
+
+/// Shared L7 pipeline over [`ProxyBody`], used identically by Hyper and HTTP/3.
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered per-request pipeline kept together for security ordering review"
+)]
+pub(crate) async fn handle_proxy_body(
+    engine: Arc<ProxyEngine>,
+    ctx: L7Context,
+    request: Request<ProxyBody>,
+) -> Result<Response<ProxyBody>, Infallible> {
+    let peer = ctx.peer;
+    let local_dst = ctx.local_dst;
+    let listener = ctx.listener.clone();
     let generation = engine.active.load_full();
     let router = &generation.router;
     let started = Instant::now();
@@ -990,7 +1042,9 @@ pub(crate) async fn handle(
         ToString::to_string,
     );
     let Ok(path) = strict_request_path(request.uri().path()) else {
-        return Ok(response(StatusCode::BAD_REQUEST, "invalid path"));
+        let mut res = response(StatusCode::BAD_REQUEST, "invalid path");
+        apply_alt_svc(&mut res, ctx.alt_svc.as_deref());
+        return Ok(res);
     };
     let mut headers = request.headers().clone();
     let compress_req_headers = request.headers().clone();
@@ -1011,7 +1065,10 @@ pub(crate) async fn handle(
         .cloned();
     let snapshot_compression = generation.snapshot.compression.clone();
     let req_origin = crate::cors::extract_origin(request.headers());
-    let protocol = format!("{:?}", request.version());
+    let protocol = ctx
+        .protocol
+        .clone()
+        .unwrap_or_else(|| format!("{:?}", request.version()));
     let mut response = dispatch(
         engine.clone(),
         request,
@@ -1050,6 +1107,7 @@ pub(crate) async fn handle(
             );
         }
     }
+    apply_alt_svc(&mut response, ctx.alt_svc.as_deref());
     if already_recorded {
         return Ok(response);
     }
@@ -1081,7 +1139,7 @@ pub(crate) async fn handle(
             inner,
             completion: Some(completion),
         }
-        .boxed_unsync()
+        .boxed()
     }))
 }
 
@@ -1157,7 +1215,7 @@ fn build_access_completion(
 #[allow(clippy::too_many_arguments)]
 async fn dispatch(
     engine: Arc<ProxyEngine>,
-    mut request: Request<Incoming>,
+    mut request: Request<ProxyBody>,
     peer: SocketAddr,
     local_dst: SocketAddr,
     listener: CompiledListener,
@@ -1372,7 +1430,7 @@ async fn dispatch(
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_post_cors(
     engine: Arc<ProxyEngine>,
-    mut request: Request<Incoming>,
+    mut request: Request<ProxyBody>,
     peer: SocketAddr,
     local_dst: SocketAddr,
     listener: CompiledListener,
@@ -1454,7 +1512,13 @@ async fn dispatch_post_cors(
     else {
         return Ok(response(StatusCode::SERVICE_UNAVAILABLE, "service busy"));
     };
-    let downstream_upgrade = upgrade.then(|| hyper::upgrade::on(&mut request));
+    let downstream_upgrade = upgrade
+        .then(|| {
+            request
+                .extensions_mut()
+                .remove::<hyper::upgrade::OnUpgrade>()
+        })
+        .flatten();
     let trace = TraceContext::from_headers(
         header(request.headers(), "traceparent").as_deref(),
         header(request.headers(), "tracestate").as_deref(),
@@ -1525,13 +1589,13 @@ async fn dispatch_post_cors(
     let (parts, body) = request.into_parts();
     let body = LimitedIncoming {
         body: if route.max_body_bytes == 0 {
-            body.map_err(BoxError::from).boxed_unsync()
+            body
         } else {
             Limited::new(
                 body,
                 usize::try_from(route.max_body_bytes).unwrap_or(usize::MAX),
             )
-            .boxed_unsync()
+            .boxed()
         },
         exceeded: exceeded.clone(),
     };
@@ -1595,7 +1659,7 @@ async fn dispatch_post_cors(
                         permit,
                         usize::try_from(max).unwrap_or(usize::MAX),
                     )
-                    .boxed_unsync(),
+                    .boxed(),
                 );
             }
             // If neither buffered nor streaming exists, the permit drops here.
@@ -1621,7 +1685,7 @@ async fn dispatch_post_cors(
             |(bytes, trailers)| {
                 let frames = std::iter::once(Ok::<_, BoxError>(Frame::data(bytes.clone())))
                     .chain(trailers.clone().map(|h| Ok(Frame::trailers(h))));
-                http_body_util::StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync()
+                http_body_util::StreamBody::new(futures_util::stream::iter(frames)).boxed()
             },
         );
         let mut req = Request::new(body);
@@ -1737,12 +1801,12 @@ async fn dispatch_post_cors(
             }
             drop(completion);
         });
-        let mut res = res.map(|body| body.map_err(BoxError::from).boxed_unsync());
+        let mut res = res.map(|body| body.map_err(BoxError::from).boxed());
         response_headers(&mut res, route, tls);
         return Ok(recorded(res));
     }
     hop_headers(res.headers_mut(), false, &[]);
-    let mut res = res.map(|body| body.map_err(BoxError::from).boxed_unsync());
+    let mut res = res.map(|body| body.map_err(BoxError::from).boxed());
     // Step 4k: compress before response headers / ObservedBody so the
     // completion log counts actual compressed wire bytes.
     let compression = route.compression.as_ref().or(snapshot.compression.as_ref());
@@ -1758,7 +1822,7 @@ async fn dispatch_post_cors(
             inner,
             completion: Some(completion),
         }
-        .boxed_unsync()
+        .boxed()
     });
     Ok(recorded(res))
 }
@@ -1827,7 +1891,7 @@ fn hostname_of(authority: &str) -> String {
     }
 }
 
-fn request_hostname(request: &Request<Incoming>) -> String {
+fn request_hostname(request: &Request<ProxyBody>) -> String {
     if let Some(host) = request.uri().host() {
         return host.to_ascii_lowercase();
     }
@@ -1842,7 +1906,7 @@ fn redirect_hostname(redirect_url: &str) -> String {
     hostname_of(authority)
 }
 
-fn oidc_accepts_browser_redirect(request: &Request<Incoming>) -> bool {
+fn oidc_accepts_browser_redirect(request: &Request<ProxyBody>) -> bool {
     if !matches!(request.method(), &Method::GET | &Method::HEAD) {
         return false;
     }
@@ -1869,7 +1933,7 @@ fn oidc_accepts_browser_redirect(request: &Request<Incoming>) -> bool {
 async fn oidc_step(
     middleware: &Middleware,
     route: &CompiledRoute,
-    request: &mut Request<Incoming>,
+    request: &mut Request<ProxyBody>,
     path: &str,
     tls: bool,
 ) -> Option<Response<ProxyBody>> {
@@ -1993,7 +2057,7 @@ async fn oidc_step(
 async fn forward_auth(
     middleware: &Middleware,
     config: &vaelway_core::config::ForwardAuthConfig,
-    request: &mut Request<Incoming>,
+    request: &mut Request<ProxyBody>,
     generation: u64,
 ) -> Result<(), Response<ProxyBody>> {
     for name in &config.copy_headers {
@@ -2085,7 +2149,7 @@ async fn forward_auth(
                     headers.append(HeaderName::from_static(name), value.clone());
                 }
             }
-            let mut denied = Response::new(res.into_body().map_err(BoxError::from).boxed_unsync());
+            let mut denied = Response::new(res.into_body().map_err(BoxError::from).boxed());
             *denied.status_mut() = status;
             *denied.headers_mut() = headers;
             Err(denied)

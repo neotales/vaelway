@@ -735,7 +735,7 @@ mod tests {
         }
 
         let defs = schema["$defs"].as_object().unwrap();
-        let struct_checks: [(&str, serde_json::Value); 20] = [
+        let struct_checks: [(&str, serde_json::Value); 21] = [
             (
                 "ListenerConfig",
                 serde_json::to_value(ListenerConfig::default()).unwrap(),
@@ -816,6 +816,10 @@ mod tests {
                 "OnDemandTlsConfig",
                 serde_json::to_value(OnDemandTlsConfig::default()).unwrap(),
             ),
+            (
+                "Http3Config",
+                serde_json::to_value(crate::config::Http3Config::default()).unwrap(),
+            ),
         ];
 
         for (def_name, sample) in struct_checks {
@@ -829,6 +833,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn http3_validation_rejects_non_https_proxy_and_bad_limits() {
+        fn https_listener() -> ListenerConfig {
+            ListenerConfig {
+                protocol: ListenerProtocol::Https,
+                tls: true,
+                http3: Some(crate::config::Http3Config::default()),
+                ..ListenerConfig::default()
+            }
+        }
+        fn cfg_with(listener: ListenerConfig) -> VaelwayConfig {
+            let mut cfg = VaelwayConfig::default();
+            cfg.listeners.insert("web".into(), listener);
+            cfg
+        }
+        fn paths(cfg: &VaelwayConfig) -> Vec<String> {
+            cfg.validate()
+                .err()
+                .map_or_default(|issues| issues.iter().map(|i| i.path.clone()).collect())
+        }
+        assert!(cfg_with(https_listener()).validate().is_ok());
+
+        // http3 on Http listener rejected.
+        let mut l = https_listener();
+        l.protocol = ListenerProtocol::Http;
+        assert!(
+            paths(&cfg_with(l.clone()))
+                .iter()
+                .any(|p| p.contains("http3")),
+            "{:?}",
+            cfg_with(l).validate()
+        );
+        // http3 on Tcp listener rejected.
+        let mut l = https_listener();
+        l.protocol = ListenerProtocol::Tcp;
+        assert!(paths(&cfg_with(l)).iter().any(|p| p.contains("http3")));
+        // tls = false rejected.
+        let mut l = https_listener();
+        l.tls = false;
+        assert!(paths(&cfg_with(l)).iter().any(|p| p.contains("http3")));
+        // http3 + proxy_protocol rejected.
+        let mut l = https_listener();
+        l.proxy_protocol.enabled = true;
+        l.proxy_protocol.trusted_cidrs = vec!["127.0.0.1/32".parse().unwrap()];
+        assert!(
+            paths(&cfg_with(l.clone()))
+                .iter()
+                .any(|p| p == "listeners.web.http3"),
+            "{:?}",
+            paths(&cfg_with(l))
+        );
+        // max_concurrent_bidi_streams = 0 rejected.
+        let mut l = https_listener();
+        l.http3.as_mut().unwrap().max_concurrent_bidi_streams = 0;
+        assert!(
+            paths(&cfg_with(l))
+                .iter()
+                .any(|p| p.contains("max_concurrent_bidi_streams"))
+        );
+        // Duplicate UDP bind across listeners rejected.
+        let mut cfg = VaelwayConfig::default();
+        let udp: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        for name in ["a", "b"] {
+            let mut l = https_listener();
+            l.http3.as_mut().unwrap().udp_bind = Some(udp);
+            l.bind = if name == "a" {
+                "127.0.0.1:8443".parse().unwrap()
+            } else {
+                "127.0.0.1:9443".parse().unwrap()
+            };
+            cfg.listeners.insert(name.into(), l);
+        }
+        assert!(
+            paths(&cfg).iter().any(|p| p.contains("http3.udp_bind")),
+            "{:?}",
+            paths(&cfg)
+        );
+        // Defaults: explicit http3 block defaults enabled=true.
+        let parsed: crate::config::Http3Config = serde_json::from_str("{}").unwrap();
+        assert!(parsed.enabled && parsed.advertise_alt_svc);
+        assert_eq!(parsed.alt_svc_max_age, 86_400);
+        assert_eq!(parsed.max_concurrent_bidi_streams, 100);
+        assert_eq!(parsed.max_incoming, 4096);
     }
 
     #[test]

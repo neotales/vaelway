@@ -9,8 +9,8 @@ use time::OffsetDateTime;
 
 use crate::config::{
     AutoRollbackConfig, BulkheadConfig, CircuitBreakerConfig, CompressionConfig, CorsConfig,
-    HeaderMatch, HeaderMutationConfig, HealthCheckConfig, IpFilterConfig, JwtAuthConfig,
-    LbAlgorithm, ListenerProtocol, PassiveHealthConfig, PathRewriteConfig,
+    HeaderMatch, HeaderMutationConfig, HealthCheckConfig, Http3Config, IpFilterConfig,
+    JwtAuthConfig, LbAlgorithm, ListenerProtocol, PassiveHealthConfig, PathRewriteConfig,
     ProxyProtocolInboundConfig, ProxyProtocolVersion, RateLimitConfig, RetryConfig,
     RouteTimeoutsConfig, SecurityHeadersConfig, SlotPinningConfig, TcpHealthCheckConfig,
     TcpTlsMode, TrafficMirrorConfig, UpstreamProtocol, UpstreamTlsConfig, VaelwayConfig,
@@ -112,6 +112,8 @@ pub struct CompiledListener {
     pub max_connections: Option<usize>,
     /// Inbound `HAProxy` PROXY protocol v1/v2 settings.
     pub proxy_protocol: ProxyProtocolInboundConfig,
+    /// Optional HTTP/3 over QUIC settings (startup-only).
+    pub http3: Option<Http3Config>,
 }
 
 /// Compiled L7 HTTP host routing buckets.
@@ -299,6 +301,7 @@ fn compile_listeners(config: &VaelwayConfig) -> Vec<CompiledListener> {
             drain_timeout: l.drain_timeout.as_duration(),
             max_connections: l.max_connections,
             proxy_protocol: l.proxy_protocol.clone(),
+            http3: l.http3.clone(),
         })
         .collect()
 }

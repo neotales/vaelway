@@ -22,6 +22,13 @@ use vaelway_core::traits::{CertSource, CertStoreEvent, CertificateStore, StoredC
 
 use crate::store::parse_cert_metadata;
 
+const TLS13_AND_12: &[&rustls::SupportedProtocolVersion] =
+    &[&rustls::version::TLS13, &rustls::version::TLS12];
+const TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+
+/// Non-blocking cold-SNI prewarm hook invoked on resolver misses.
+pub type PrewarmHook = Arc<dyn Fn(String) + Send + Sync>;
+
 /// ALPN protocol identifier for ACME TLS-ALPN-01 (RFC 8737).
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
@@ -45,6 +52,7 @@ pub struct DynamicCertResolver {
     table: ArcSwap<CertTable>,
     provider: Arc<CryptoProvider>,
     write_lock: Mutex<()>,
+    prewarm_hook: Mutex<Option<PrewarmHook>>,
 }
 
 impl fmt::Debug for DynamicCertResolver {
@@ -85,6 +93,7 @@ impl DynamicCertResolver {
             table: ArcSwap::from_pointee(CertTable::default()),
             provider,
             write_lock: Mutex::new(()),
+            prewarm_hook: Mutex::new(None),
         }
     }
 
@@ -96,6 +105,16 @@ impl DynamicCertResolver {
     /// Returns the `CryptoProvider` used by this resolver.
     pub fn provider(&self) -> &Arc<CryptoProvider> {
         &self.provider
+    }
+
+    /// Installs an optional non-blocking cold-SNI prewarm hook invoked when
+    /// [`ResolvesServerCert::resolve`] misses (e.g. a cold QUIC SNI while
+    /// TCP HTTPS clients fall back and warm the cache in the background).
+    pub fn set_prewarm_hook(&self, hook: Option<PrewarmHook>) {
+        *self
+            .prewarm_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
 
     /// Parses and inserts (or replaces) a [`StoredCertificate`] for all of its SAN domains.
@@ -362,17 +381,41 @@ impl DynamicCertResolver {
         self.build_server_config_with_alpn(tls_cfg, alpn)
     }
 
+    /// Builds a QUIC [`quinn::crypto::rustls::QuicServerConfig`] for HTTP/3.
+    ///
+    /// Enforces TLS 1.3 only (QUIC requirement), ALPN `h3`, the `ring`
+    /// provider, and any configured mTLS client verifier. 0-RTT early data
+    /// is disabled unless `enable_0rtt` is set (replay risk).
+    pub fn build_quic_server_config(
+        self: &Arc<Self>,
+        tls_cfg: &TlsConfig,
+        enable_0rtt: bool,
+    ) -> Result<quinn::crypto::rustls::QuicServerConfig, VaelwayError> {
+        let mut cfg = self.build_server_config_inner(tls_cfg, vec![b"h3".to_vec()], TLS13_ONLY)?;
+        Arc::make_mut(&mut cfg).max_early_data_size = if enable_0rtt { u32::MAX } else { 0 };
+        quinn::crypto::rustls::QuicServerConfig::try_from(cfg)
+            .map_err(|err| VaelwayError::Tls(format!("invalid QUIC server config: {err}")))
+    }
+
     /// Builds a [`rustls::ServerConfig`] with custom ALPN protocol lists (e.g. for L4 TLS listeners).
     pub fn build_server_config_with_alpn(
         self: &Arc<Self>,
         tls_cfg: &TlsConfig,
         alpn_protocols: Vec<Vec<u8>>,
     ) -> Result<Arc<ServerConfig>, VaelwayError> {
-        let versions: &[&rustls::SupportedProtocolVersion] = match tls_cfg.min_version {
-            TlsVersion::Tls12 => &[&rustls::version::TLS13, &rustls::version::TLS12],
-            TlsVersion::Tls13 => &[&rustls::version::TLS13],
+        let versions = match tls_cfg.min_version {
+            TlsVersion::Tls12 => TLS13_AND_12,
+            TlsVersion::Tls13 => TLS13_ONLY,
         };
+        self.build_server_config_inner(tls_cfg, alpn_protocols, versions)
+    }
 
+    fn build_server_config_inner(
+        self: &Arc<Self>,
+        tls_cfg: &TlsConfig,
+        alpn_protocols: Vec<Vec<u8>>,
+        versions: &'static [&'static rustls::SupportedProtocolVersion],
+    ) -> Result<Arc<ServerConfig>, VaelwayError> {
         let builder = ServerConfig::builder_with_provider(Arc::clone(&self.provider))
             .with_protocol_versions(versions)
             .map_err(|err| VaelwayError::Tls(format!("invalid TLS protocol versions: {err}")))?;
@@ -430,7 +473,22 @@ impl ResolvesServerCert for DynamicCertResolver {
             }
         }
 
-        table.fallback.clone()
+        if let Some(cert) = table.fallback.clone() {
+            return Some(cert);
+        }
+        // Cold-SNI miss: notify the optional non-blocking prewarm hook so a
+        // background issuance can warm the cache (QUIC clients fall back to TCP).
+        if let Some(name) = sni {
+            let hook = self
+                .prewarm_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook(name);
+            }
+        }
+        None
     }
 }
 

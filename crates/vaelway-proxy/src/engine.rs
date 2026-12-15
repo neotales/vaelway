@@ -95,6 +95,7 @@ pub struct ProxyEngine {
     started_at: OffsetDateTime,
     started: Instant,
     listeners: Mutex<Vec<Arc<ListenerState>>>,
+    udp_addrs: Mutex<std::collections::BTreeMap<String, std::net::SocketAddr>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     tunnels: Mutex<Vec<JoinHandle<()>>>,
     shutdown: Mutex<Option<watch::Receiver<bool>>>,
@@ -147,6 +148,7 @@ impl ProxyEngine {
             started_at: OffsetDateTime::now_utc(),
             started: Instant::now(),
             listeners: Mutex::new(Vec::new()),
+            udp_addrs: Mutex::new(std::collections::BTreeMap::new()),
             workers: Mutex::new(Vec::new()),
             tunnels: Mutex::new(Vec::new()),
             shutdown: Mutex::new(None),
@@ -158,8 +160,33 @@ impl ProxyEngine {
     /// cold-SNI path. [`Self::new`] remains unchanged and zero-overhead.
     #[must_use]
     pub fn with_on_demand(mut self, ctrl: Arc<OnDemandController>) -> Self {
+        let hook_ctrl = Arc::clone(&ctrl);
+        self.resolver
+            .set_prewarm_hook(Some(Arc::new(move |sni| hook_ctrl.try_prewarm(sni))));
         self.on_demand = Some(ctrl);
         self
+    }
+
+    /// Actual bound UDP addresses for HTTP/3-enabled listeners, by name.
+    #[must_use]
+    pub fn listener_udp_addrs(&self) -> std::collections::BTreeMap<String, std::net::SocketAddr> {
+        self.udp_addrs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// `Alt-Svc` advertisement for an HTTPS TCP listener with HTTP/3 enabled.
+    pub(crate) fn alt_svc_for(&self, listener: &CompiledListener) -> Option<String> {
+        let http3 = listener
+            .http3
+            .as_ref()
+            .filter(|h| h.enabled && h.advertise_alt_svc)?;
+        let udp_port = self.listener_udp_addrs().get(&listener.name).map_or_else(
+            || http3.udp_bind.unwrap_or(listener.bind).port(),
+            std::net::SocketAddr::port,
+        );
+        Some(format!("h3=\":{udp_port}\"; ma={}", http3.alt_svc_max_age))
     }
 
     /// Returns the attached on-demand TLS controller, if any.
@@ -250,11 +277,23 @@ impl ProxyEngine {
             if config.tls || config.protocol == ListenerProtocol::Https {
                 server_tls(&self.resolver, &snapshot, config)?;
             }
-            bound.push((listener, state));
+            let mut http3_endpoint = None;
+            if let Some(http3) = config.http3.as_ref().filter(|h| h.enabled) {
+                let tcp_local = listener.local_addr()?;
+                let udp_bind = http3.udp_bind.unwrap_or(tcp_local);
+                let (endpoint, udp_addr) = crate::h3::bind_endpoint(
+                    &self.resolver,
+                    &snapshot.config.tls,
+                    http3,
+                    udp_bind,
+                )?;
+                http3_endpoint = Some((endpoint, udp_addr));
+            }
+            bound.push((listener, state, http3_endpoint));
         }
         let mut statuses = Vec::new();
         *self.shutdown.lock().unwrap_or_else(PoisonError::into_inner) = Some(shutdown.clone());
-        for (listener, state) in bound {
+        for (listener, state, http3_endpoint) in bound {
             statuses.push(status(&state));
             self.listeners
                 .lock()
@@ -262,13 +301,33 @@ impl ProxyEngine {
                 .push(state.clone());
             let engine = self.clone();
             let shutdown = shutdown.clone();
+            let loop_state = state.clone();
+            let loop_shutdown = shutdown.clone();
             let worker = tokio::spawn(async move {
-                engine.accept_loop(listener, state, shutdown).await;
+                engine
+                    .accept_loop(listener, loop_state, loop_shutdown)
+                    .await;
             });
             self.workers
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(worker);
+            if let Some((endpoint, udp_addr)) = http3_endpoint {
+                self.udp_addrs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(state.config.name.clone(), udp_addr);
+                let engine = self.clone();
+                let config = state.config.clone();
+                let shutdown = shutdown.clone();
+                let worker = tokio::spawn(async move {
+                    crate::h3::serve(engine, endpoint, config, shutdown).await;
+                });
+                self.workers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(worker);
+            }
         }
         self.health.sync_probes();
         Ok(statuses)
@@ -587,7 +646,11 @@ impl ProxyEngine {
             || self.ip_lists.matches_any_list(lists, peer_ip)
     }
 
-    fn pre_tls_denied(&self, peer: std::net::SocketAddr, protocol: ListenerProtocol) -> bool {
+    pub(crate) fn pre_tls_denied(
+        &self,
+        peer: std::net::SocketAddr,
+        protocol: ListenerProtocol,
+    ) -> bool {
         let active = self.active.load();
         let evaluate_on_peer =
             protocol == ListenerProtocol::Tcp || !active.snapshot.ip_filter_use_forwarded_ip;

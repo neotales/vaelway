@@ -21,7 +21,7 @@ use crate::l7::{BoxError, ProxyBody};
 fn empty_body() -> ProxyBody {
     Full::new(Bytes::new())
         .map_err(|never| match never {})
-        .boxed_unsync()
+        .boxed()
 }
 
 fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -418,7 +418,7 @@ pub(crate) fn apply(
         pending_trailers: None,
         finalized: false,
     }
-    .boxed_unsync();
+    .boxed();
 
     response.headers_mut().insert(
         http::header::CONTENT_ENCODING,
@@ -485,8 +485,7 @@ mod tests {
                 HeaderValue::from_static("abc123"),
             )]))),
         ];
-        let inner =
-            http_body_util::StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync();
+        let inner = http_body_util::StreamBody::new(futures_util::stream::iter(frames)).boxed();
         let config = CompressionConfig {
             algorithms: vec![CompressionAlgorithm::Gzip],
             min_bytes: 1,

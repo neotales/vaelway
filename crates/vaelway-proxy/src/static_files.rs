@@ -274,7 +274,7 @@ pub(crate) async fn serve(
             if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
                 return text_response(StatusCode::INTERNAL_SERVER_ERROR, "file read error");
             }
-            let body = FileRangeBody::new(file, len).boxed_unsync();
+            let body = FileRangeBody::new(file, len).boxed();
             let mut res = Response::new(body);
             *res.status_mut() = StatusCode::PARTIAL_CONTENT;
             apply_common_headers(
@@ -311,7 +311,7 @@ pub(crate) async fn serve(
         let Ok(file) = tokio::fs::File::open(&serve_canon).await else {
             return text_response(StatusCode::NOT_FOUND, "not found");
         };
-        FileRangeBody::new(file, total_len).boxed_unsync()
+        FileRangeBody::new(file, total_len).boxed()
     };
 
     let mut res = Response::new(body);
@@ -340,7 +340,7 @@ pub(crate) async fn serve(
 fn empty_body() -> ProxyBody {
     Full::new(Bytes::new())
         .map_err(|never| match never {})
-        .boxed_unsync()
+        .boxed()
 }
 
 fn empty_response(status: StatusCode) -> Response<ProxyBody> {
@@ -353,7 +353,7 @@ fn text_response(status: StatusCode, text: &'static str) -> Response<ProxyBody> 
     let mut res = Response::new(
         Full::new(Bytes::from_static(text.as_bytes()))
             .map_err(|never| match never {})
-            .boxed_unsync(),
+            .boxed(),
     );
     *res.status_mut() = status;
     res

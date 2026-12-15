@@ -159,7 +159,23 @@ fn schema_defs_scalars_and_listeners() -> Value {
                 "idle_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "60s" },
                 "drain_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "15s" },
                 "max_connections": { "type": ["integer", "null"], "minimum": 1, "default": 4096 },
-                "proxy_protocol": { "$ref": "#/$defs/ProxyProtocolInboundConfig" }
+                "proxy_protocol": { "$ref": "#/$defs/ProxyProtocolInboundConfig" },
+                "http3": { "oneOf": [{ "$ref": "#/$defs/Http3Config" }, { "type": "null" }], "default": null }
+            }
+        },
+        "Http3Config": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "enabled": { "type": "boolean", "default": true },
+                "udp_bind": { "type": ["string", "null"], "default": null, "description": "UDP socket address; defaults to listener.bind." },
+                "advertise_alt_svc": { "type": "boolean", "default": true },
+                "alt_svc_max_age": { "type": "integer", "minimum": 0, "default": 86400 },
+                "max_concurrent_bidi_streams": { "type": "integer", "minimum": 1, "default": 100 },
+                "max_idle_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "30s" },
+                "enable_0rtt": { "type": "boolean", "default": false },
+                "require_retry_token": { "type": "boolean", "default": false },
+                "max_incoming": { "type": "integer", "minimum": 1, "default": 4096 }
             }
         },
         "ProxyProtocolVersion": {

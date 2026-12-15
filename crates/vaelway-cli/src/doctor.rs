@@ -192,6 +192,26 @@ async fn inspect(config: &VaelwayConfig, upstreams: bool, checks: &mut Vec<Value
         .iter()
         .map(|(name, listener)| (name.as_str(), listener.bind))
         .chain(config.admin.enabled.then_some(("admin", config.admin.bind)));
+    for (name, listener) in &config.listeners {
+        if let Some(http3) = &listener.http3
+            && http3.enabled
+        {
+            let udp_bind = http3.udp_bind.unwrap_or(listener.bind);
+            let ready = listener.protocol == vaelway_core::config::ListenerProtocol::Https
+                && listener.tls
+                && !listener.proxy_protocol.enabled;
+            checks.push(check(
+                &format!("http3.{name}"),
+                if ready { "pass" } else { "fail" },
+                format!("UDP bind {udp_bind} (HTTPS+TLS {})", if ready { "configured" } else { "incomplete" }),
+                if ready {
+                    ""
+                } else {
+                    "HTTP/3 requires protocol = https, tls = true, and proxy_protocol disabled; check the UDP bind syntax."
+                },
+            ));
+        }
+    }
     for (name, address) in addresses {
         checks.push(match TcpListener::bind(address) {
             Ok(_probe) => check(&format!("listener.{name}"), "pass", format!("{address} available"), ""),

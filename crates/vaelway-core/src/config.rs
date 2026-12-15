@@ -431,6 +431,9 @@ pub struct ListenerConfig {
     pub max_connections: Option<usize>,
     /// Inbound `HAProxy` PROXY protocol v1/v2 configuration (startup-only).
     pub proxy_protocol: ProxyProtocolInboundConfig,
+    /// Optional HTTP/3 over QUIC configuration (startup-only; HTTPS/TLS listeners only).
+    #[serde(default)]
+    pub http3: Option<Http3Config>,
 }
 
 impl Default for ListenerConfig {
@@ -448,6 +451,81 @@ impl Default for ListenerConfig {
             drain_timeout: ConfigDuration::from_secs(15),
             max_connections: Some(4096),
             proxy_protocol: ProxyProtocolInboundConfig::default(),
+            http3: None,
+        }
+    }
+}
+
+/// Default `alt_svc_max_age` for HTTP/3 `Alt-Svc` advertisements (86400s).
+#[must_use]
+pub const fn default_alt_svc_max_age() -> u32 {
+    86_400
+}
+
+/// Default maximum concurrent bidirectional QUIC streams per HTTP/3 connection (100).
+#[must_use]
+pub const fn default_h3_max_bidi_streams() -> u32 {
+    100
+}
+
+/// Default HTTP/3 QUIC idle timeout (30s).
+#[must_use]
+pub fn default_h3_max_idle_timeout() -> ConfigDuration {
+    ConfigDuration::from_secs(30)
+}
+
+/// Default maximum incoming QUIC connections per HTTP/3 listener (4096).
+#[must_use]
+pub const fn default_h3_max_incoming() -> usize {
+    4096
+}
+
+/// HTTP/3 over QUIC settings for an HTTPS listener (startup-only).
+///
+/// When an `http3` block is present, `enabled` defaults to `true`; the
+/// listener-level default remains `None` (HTTP/3 off).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools, reason = "declarative config flags")]
+pub struct Http3Config {
+    /// Enable HTTP/3 (QUIC/UDP) on this listener (default `true` when block present).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// UDP bind address (defaults to the listener's bound TCP address).
+    pub udp_bind: Option<SocketAddr>,
+    /// Advertise `Alt-Svc: h3=...` on HTTPS TCP responses (default `true`).
+    #[serde(default = "default_true")]
+    pub advertise_alt_svc: bool,
+    /// `Alt-Svc` `ma` (max-age seconds) value (default 86400).
+    #[serde(default = "default_alt_svc_max_age")]
+    pub alt_svc_max_age: u32,
+    /// Maximum concurrent bidirectional streams per QUIC connection (default 100).
+    #[serde(default = "default_h3_max_bidi_streams")]
+    pub max_concurrent_bidi_streams: u32,
+    /// QUIC idle timeout before connection close (default 30s).
+    #[serde(default = "default_h3_max_idle_timeout")]
+    pub max_idle_timeout: ConfigDuration,
+    /// Accept QUIC 0-RTT early data (default `false`; replayable).
+    pub enable_0rtt: bool,
+    /// Force address validation (`Retry`) before accepting handshakes (default `false`).
+    pub require_retry_token: bool,
+    /// Maximum concurrent incoming QUIC connections (default 4096).
+    #[serde(default = "default_h3_max_incoming")]
+    pub max_incoming: usize,
+}
+
+impl Default for Http3Config {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            udp_bind: None,
+            advertise_alt_svc: true,
+            alt_svc_max_age: default_alt_svc_max_age(),
+            max_concurrent_bidi_streams: default_h3_max_bidi_streams(),
+            max_idle_timeout: default_h3_max_idle_timeout(),
+            enable_0rtt: false,
+            require_retry_token: false,
+            max_incoming: default_h3_max_incoming(),
         }
     }
 }
@@ -2819,6 +2897,70 @@ fn validate_listeners(
                 issues,
             );
         }
+
+        if let Some(http3) = &listener.http3
+            && http3.enabled
+        {
+            validate_listener_http3(name, listener, http3, issues);
+        }
+    }
+
+    let mut seen_udp_binds: HashMap<SocketAddr, &str> = HashMap::new();
+    for (name, listener) in listeners {
+        let Some(http3) = &listener.http3 else {
+            continue;
+        };
+        if !http3.enabled {
+            continue;
+        }
+        let udp_bind = http3.udp_bind.unwrap_or(listener.bind);
+        if udp_bind.port() == 0 {
+            continue;
+        }
+        if let Some(prev) = seen_udp_binds.insert(udp_bind, name.as_str()) {
+            issues.push(ValidationIssue::new(
+                format!("listeners.{name}.http3.udp_bind"),
+                format!("UDP socket address {udp_bind} conflicts with listener '{prev}' http3"),
+            ));
+        }
+    }
+}
+
+fn validate_listener_http3(
+    name: &str,
+    listener: &ListenerConfig,
+    http3: &Http3Config,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if listener.protocol != ListenerProtocol::Https || !listener.tls {
+        issues.push(ValidationIssue::new(
+            format!("listeners.{name}.http3"),
+            "http3 requires protocol = 'https' and tls = true",
+        ));
+    }
+    if listener.proxy_protocol.enabled {
+        issues.push(ValidationIssue::new(
+            format!("listeners.{name}.http3"),
+            "http3 (UDP QUIC) cannot be combined with proxy_protocol on the same listener",
+        ));
+    }
+    if http3.max_concurrent_bidi_streams == 0 {
+        issues.push(ValidationIssue::new(
+            format!("listeners.{name}.http3.max_concurrent_bidi_streams"),
+            "max_concurrent_bidi_streams must be greater than zero",
+        ));
+    }
+    if http3.max_idle_timeout.as_duration().is_zero() {
+        issues.push(ValidationIssue::new(
+            format!("listeners.{name}.http3.max_idle_timeout"),
+            "max_idle_timeout must be greater than zero",
+        ));
+    }
+    if http3.max_incoming == 0 {
+        issues.push(ValidationIssue::new(
+            format!("listeners.{name}.http3.max_incoming"),
+            "max_incoming must be greater than zero",
+        ));
     }
 }
 
