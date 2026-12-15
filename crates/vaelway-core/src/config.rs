@@ -300,7 +300,7 @@ impl VaelwayConfig {
             ));
         }
 
-        validate_listeners(&self.listeners, &self.security, &mut issues);
+        validate_listeners(&self.listeners, &self.security, &self.ip_lists, &mut issues);
         validate_services(&self.services, &mut issues);
         validate_routes(&self.routes, &self.services, &mut issues);
         validate_tcp_services(&self.tcp_services, &self.listeners, &mut issues);
@@ -1149,6 +1149,24 @@ impl IpListConfig {
             Self::File { .. } => crate::ip_lists::IpListSourceKind::File,
             Self::Http { .. } => crate::ip_lists::IpListSourceKind::Http,
             Self::Api { .. } => crate::ip_lists::IpListSourceKind::Api,
+        }
+    }
+
+    /// Returns `true` when this IP list explicitly permits `/0` catch-all networks.
+    pub const fn allow_catch_all(&self) -> bool {
+        match self {
+            Self::Inline {
+                allow_catch_all, ..
+            }
+            | Self::File {
+                allow_catch_all, ..
+            }
+            | Self::Http {
+                allow_catch_all, ..
+            }
+            | Self::Api {
+                allow_catch_all, ..
+            } => *allow_catch_all,
         }
     }
 }
@@ -2147,6 +2165,7 @@ fn is_double_dot_segment(seg: &str) -> bool {
 fn validate_listeners(
     listeners: &BTreeMap<String, ListenerConfig>,
     security: &GlobalSecurityConfig,
+    ip_lists: &BTreeMap<String, IpListConfig>,
     issues: &mut Vec<ValidationIssue>,
 ) {
     let mut seen_binds: HashMap<SocketAddr, &str> = HashMap::new();
@@ -2203,43 +2222,96 @@ fn validate_listeners(
         }
 
         if listener.proxy_protocol.enabled {
-            let pp = &listener.proxy_protocol;
-            if pp.allow_versions.is_empty() {
-                issues.push(ValidationIssue::new(
-                    format!("listeners.{name}.proxy_protocol.allow_versions"),
-                    "proxy_protocol.allow_versions must include at least one version when enabled",
-                ));
-            }
-            if pp.read_timeout.as_duration().is_zero() {
-                issues.push(ValidationIssue::new(
-                    format!("listeners.{name}.proxy_protocol.read_timeout"),
-                    "proxy_protocol.read_timeout must be greater than zero",
-                ));
-            }
-            if !(16..=65_536).contains(&pp.max_header_bytes) {
-                issues.push(ValidationIssue::new(
-                    format!("listeners.{name}.proxy_protocol.max_header_bytes"),
-                    "proxy_protocol.max_header_bytes must be between 16 and 65536",
-                ));
-            }
-            if pp.trusted_cidrs.is_empty()
-                && pp.trusted_lists.is_empty()
-                && security.trusted_proxies.is_empty()
-                && security.trusted_proxies_lists.is_empty()
+            validate_listener_proxy_protocol(
+                name,
+                &listener.proxy_protocol,
+                security,
+                ip_lists,
+                issues,
+            );
+        }
+    }
+}
+
+fn validate_listener_proxy_protocol(
+    name: &str,
+    pp: &ProxyProtocolInboundConfig,
+    security: &GlobalSecurityConfig,
+    ip_lists: &BTreeMap<String, IpListConfig>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if pp.allow_versions.is_empty() {
+        issues.push(ValidationIssue::new(
+            format!("listeners.{name}.proxy_protocol.allow_versions"),
+            "proxy_protocol.allow_versions must include at least one version when enabled",
+        ));
+    }
+    if pp.read_timeout.as_duration().is_zero() {
+        issues.push(ValidationIssue::new(
+            format!("listeners.{name}.proxy_protocol.read_timeout"),
+            "proxy_protocol.read_timeout must be greater than zero",
+        ));
+    }
+    if !(16..=65_536).contains(&pp.max_header_bytes) {
+        issues.push(ValidationIssue::new(
+            format!("listeners.{name}.proxy_protocol.max_header_bytes"),
+            "proxy_protocol.max_header_bytes must be between 16 and 65536",
+        ));
+    }
+    let inherits_global_proxies = pp.trusted_cidrs.is_empty() && pp.trusted_lists.is_empty();
+    if inherits_global_proxies
+        && security.trusted_proxies.is_empty()
+        && security.trusted_proxies_lists.is_empty()
+    {
+        issues.push(ValidationIssue::new(
+            format!("listeners.{name}.proxy_protocol"),
+            "proxy_protocol requires at least one trusted CIDR or IP list (either proxy_protocol.trusted_cidrs/trusted_lists or security.trusted_proxies/trusted_proxies_lists)",
+        ));
+    }
+    if pp
+        .trusted_cidrs
+        .iter()
+        .any(|net| normalize_ip_net(*net).prefix_len() == 0)
+    {
+        issues.push(ValidationIssue::new(
+            format!("listeners.{name}.proxy_protocol.trusted_cidrs"),
+            "catch-all /0 networks (including IPv4-mapped ::ffff:0.0.0.0/96) are forbidden in proxy_protocol.trusted_cidrs",
+        ));
+    }
+    for (idx, list_name) in pp.trusted_lists.iter().enumerate() {
+        if ip_lists
+            .get(list_name)
+            .is_some_and(IpListConfig::allow_catch_all)
+        {
+            issues.push(ValidationIssue::new(
+                format!("listeners.{name}.proxy_protocol.trusted_lists[{idx}]"),
+                format!(
+                    "proxy_protocol cannot reference ip_list '{list_name}' with allow_catch_all = true"
+                ),
+            ));
+        }
+    }
+    if inherits_global_proxies {
+        if security
+            .trusted_proxies
+            .iter()
+            .any(|net| normalize_ip_net(*net).prefix_len() == 0)
+        {
+            issues.push(ValidationIssue::new(
+                format!("listeners.{name}.proxy_protocol"),
+                "catch-all /0 networks (including IPv4-mapped ::ffff:0.0.0.0/96) are forbidden in inherited security.trusted_proxies for proxy_protocol",
+            ));
+        }
+        for list_name in &security.trusted_proxies_lists {
+            if ip_lists
+                .get(list_name)
+                .is_some_and(IpListConfig::allow_catch_all)
             {
                 issues.push(ValidationIssue::new(
                     format!("listeners.{name}.proxy_protocol"),
-                    "proxy_protocol requires at least one trusted CIDR or IP list (either proxy_protocol.trusted_cidrs/trusted_lists or security.trusted_proxies/trusted_proxies_lists)",
-                ));
-            }
-            if pp
-                .trusted_cidrs
-                .iter()
-                .any(|net| normalize_ip_net(*net).prefix_len() == 0)
-            {
-                issues.push(ValidationIssue::new(
-                    format!("listeners.{name}.proxy_protocol.trusted_cidrs"),
-                    "catch-all /0 networks (including IPv4-mapped ::ffff:0.0.0.0/96) are forbidden in proxy_protocol.trusted_cidrs",
+                    format!(
+                        "proxy_protocol cannot inherit security.trusted_proxies_lists entry '{list_name}' with allow_catch_all = true"
+                    ),
                 ));
             }
         }
@@ -2436,6 +2508,41 @@ fn validate_header_values(
     }
 }
 
+/// Returns `true` if `seg` begins with a Windows drive-letter prefix (`[A-Za-z]:`)
+/// or (on Windows) parses as anything other than a single normal path component.
+pub fn has_windows_drive_prefix(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    let drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    #[cfg(windows)]
+    {
+        if drive_prefix {
+            return true;
+        }
+        let mut comps = std::path::Path::new(seg).components();
+        !matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        drive_prefix
+    }
+}
+
+/// Returns `true` when `fallback` is a clean relative file path (`/`-separated, no traversal,
+/// no backslashes, no NUL bytes, and no Windows drive-letter prefixes).
+pub fn is_clean_file_server_fallback(fallback: &str) -> bool {
+    !fallback.is_empty()
+        && !fallback.starts_with('/')
+        && !fallback.contains('\\')
+        && !fallback.contains('\0')
+        && !std::path::Path::new(fallback).is_absolute()
+        && fallback.split('/').all(|seg| {
+            !seg.is_empty() && seg != "." && seg != ".." && !has_windows_drive_prefix(seg)
+        })
+}
+
 fn validate_file_server(
     base_path: &str,
     file_server: &FileServerConfig,
@@ -2455,6 +2562,7 @@ fn validate_file_server(
             || entry.contains('/')
             || entry.contains('\\')
             || entry.contains('\0')
+            || has_windows_drive_prefix(entry)
         {
             issues.push(ValidationIssue::new(
                 format!("{base_path}.index[{idx}]"),
@@ -2462,21 +2570,13 @@ fn validate_file_server(
             ));
         }
     }
-    if let Some(fallback) = &file_server.fallback {
-        let valid = !fallback.is_empty()
-            && !fallback.starts_with('/')
-            && !fallback.contains('\\')
-            && !fallback.contains('\0')
-            && !std::path::Path::new(fallback).is_absolute()
-            && fallback
-                .split('/')
-                .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
-        if !valid {
-            issues.push(ValidationIssue::new(
-                format!("{base_path}.fallback"),
-                "fallback must be a clean relative file path inside root",
-            ));
-        }
+    if let Some(fallback) = &file_server.fallback
+        && !is_clean_file_server_fallback(fallback)
+    {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.fallback"),
+            "fallback must be a clean relative file path inside root",
+        ));
     }
     if file_server.browse {
         issues.push(ValidationIssue::new(

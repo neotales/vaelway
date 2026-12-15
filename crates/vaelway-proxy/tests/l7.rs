@@ -1685,6 +1685,9 @@ async fn file_server_rejects_escaping_symlinks_and_hidden_dotfiles() {
         "/.env",
         "/sub/.secret",
         "/%2egit/HEAD",
+        "/C:/Windows/win.ini",
+        "/%43%3a/secret",
+        "/C:secret.txt",
     ] {
         let res = client.get(proxy.url(blocked)).send().await.unwrap();
         assert_eq!(
@@ -1927,6 +1930,56 @@ async fn file_server_byte_ranges_and_if_range() {
         .unwrap();
     assert_eq!(ir_miss.status(), StatusCode::OK);
     assert_eq!(ir_miss.text().await.unwrap(), "0123456789");
+
+    // Duplicate If-Range headers fail closed to full 200 OK.
+    let ir_dup = client
+        .get(proxy.url("/data.txt"))
+        .header("range", "bytes=0-3")
+        .header("if-range", &etag)
+        .header("if-range", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ir_dup.status(), StatusCode::OK);
+    assert_eq!(ir_dup.text().await.unwrap(), "0123456789");
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn file_server_if_none_match_wildcard_without_etag() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("data.txt"), b"0123456789").unwrap();
+
+    let no_etag = file_server_config(
+        vec!["/{*rest}".into()],
+        None,
+        FileServerConfig {
+            root: root.path().to_path_buf(),
+            etag: false,
+            ..FileServerConfig::default()
+        },
+    );
+    let proxy = common::Running::new(no_etag).await;
+    let client = reqwest::Client::new();
+
+    // With etag = false, If-None-Match: * still yields 304 Not Modified per RFC 9110 §13.1.2.
+    let inm_star = client
+        .get(proxy.url("/data.txt"))
+        .header("if-none-match", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inm_star.status(), StatusCode::NOT_MODIFIED);
+    assert!(!inm_star.headers().contains_key("etag"));
+
+    let inm_other = client
+        .get(proxy.url("/data.txt"))
+        .header("if-none-match", "\"unrelated\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inm_other.status(), StatusCode::OK);
 
     proxy.shutdown().await;
 }

@@ -249,11 +249,8 @@ pub(crate) async fn serve(
 
     let range_spec = if *method == Method::GET
         && let Some(range_header) = single_header(req_headers, &http::header::RANGE)
-        && if_range_allows(
-            single_header(req_headers, &http::header::IF_RANGE).as_deref(),
-            etag.as_deref(),
-            mtime_secs,
-        ) {
+        && if_range_allows_request(req_headers, etag.as_deref(), mtime_secs)
+    {
         parse_byte_range(&range_header, total_len)
     } else {
         ParsedRange::Ignore
@@ -428,7 +425,11 @@ fn parse_relative_segments(
             continue;
         }
         let decoded = percent_decode_segment(raw)?;
-        if decoded.is_empty() || decoded == "." || decoded == ".." {
+        if decoded.is_empty()
+            || decoded == "."
+            || decoded == ".."
+            || vaelway_core::config::has_windows_drive_prefix(&decoded)
+        {
             return Err(());
         }
         if !hidden_files && decoded.starts_with('.') {
@@ -503,7 +504,13 @@ async fn resolve_target(
     }
     if meta.is_dir() {
         for index_name in &cfg.index {
-            if !cfg.hidden_files && index_name.starts_with('.') {
+            if index_name.is_empty()
+                || index_name == "."
+                || index_name == ".."
+                || index_name.contains(['/', '\\', '\0'])
+                || vaelway_core::config::has_windows_drive_prefix(index_name)
+                || (!cfg.hidden_files && index_name.starts_with('.'))
+            {
                 continue;
             }
             let idx_cand = canon.join(index_name);
@@ -533,13 +540,12 @@ async fn resolve_fallback(
     cfg: &FileServerConfig,
 ) -> Option<(PathBuf, std::fs::Metadata)> {
     let fb = cfg.fallback.as_deref()?;
+    if !vaelway_core::config::is_clean_file_server_fallback(fb) {
+        return None;
+    }
     let mut fb_cand = root_canon.to_path_buf();
     for seg in fb.split('/') {
-        if seg.is_empty()
-            || seg == "."
-            || seg == ".."
-            || (!cfg.hidden_files && seg.starts_with('.'))
-        {
+        if !cfg.hidden_files && seg.starts_with('.') {
             return None;
         }
         fb_cand.push(seg);
@@ -659,23 +665,24 @@ fn parse_q_value(raw: &str) -> Option<u16> {
     Some(digits * scale)
 }
 
-fn is_not_modified(req_headers: &HeaderMap, current_etag: Option<&str>, mtime_secs: i64) -> bool {
-    if req_headers.contains_key(http::header::IF_NONE_MATCH) {
-        let Some(current) = current_etag else {
-            return false;
+fn if_none_match_matches(req_headers: &HeaderMap, current_etag: Option<&str>) -> bool {
+    let current_opaque = current_etag.map(strip_weak_prefix);
+    for value in req_headers.get_all(http::header::IF_NONE_MATCH) {
+        let Ok(raw) = value.to_str() else {
+            continue;
         };
-        let current_opaque = strip_weak_prefix(current);
-        for value in req_headers.get_all(http::header::IF_NONE_MATCH) {
-            let Ok(raw) = value.to_str() else {
-                continue;
-            };
-            for tag in split_etag_list(raw) {
-                if tag == "*" || strip_weak_prefix(tag) == current_opaque {
-                    return true;
-                }
+        for tag in split_etag_list(raw) {
+            if tag == "*" || current_opaque.is_some_and(|cur| strip_weak_prefix(tag) == cur) {
+                return true;
             }
         }
-        return false;
+    }
+    false
+}
+
+fn is_not_modified(req_headers: &HeaderMap, current_etag: Option<&str>, mtime_secs: i64) -> bool {
+    if req_headers.contains_key(http::header::IF_NONE_MATCH) {
+        return if_none_match_matches(req_headers, current_etag);
     }
 
     if let Some(ims) = single_header(req_headers, &http::header::IF_MODIFIED_SINCE)
@@ -719,6 +726,20 @@ fn split_etag_list(raw: &str) -> Vec<&str> {
         out.push(tail);
     }
     out
+}
+
+fn if_range_allows_request(
+    req_headers: &HeaderMap,
+    current_etag: Option<&str>,
+    mtime_secs: i64,
+) -> bool {
+    if !req_headers.contains_key(http::header::IF_RANGE) {
+        return true;
+    }
+    let Some(raw) = single_header(req_headers, &http::header::IF_RANGE) else {
+        return false;
+    };
+    if_range_allows(Some(&raw), current_etag, mtime_secs)
 }
 
 fn if_range_allows(if_range: Option<&str>, current_etag: Option<&str>, mtime_secs: i64) -> bool {
@@ -968,10 +989,59 @@ mod tests {
         assert!(parse_relative_segments("/%2egit/HEAD", false).is_err());
         assert!(parse_relative_segments("/sub/.secret", false).is_err());
         assert!(parse_relative_segments("/sub/%2e%2e/a", false).is_err());
+        assert!(parse_relative_segments("/C:/Windows/win.ini", false).is_err());
+        assert!(parse_relative_segments("/%43%3a/secret", false).is_err());
+        assert!(parse_relative_segments("/C:secret.txt", false).is_err());
         assert!(parse_relative_segments("/.well-known/security.txt", true).is_ok());
+        assert_eq!(
+            parse_relative_segments("/2026-12-15T00:00:00.log", false).unwrap(),
+            (vec!["2026-12-15T00:00:00.log".to_owned()], false)
+        );
         assert_eq!(
             parse_relative_segments("/hello%20world.txt", false).unwrap(),
             (vec!["hello world.txt".to_owned()], false)
         );
+    }
+
+    #[test]
+    fn duplicate_if_range_fails_closed_and_wildcard_inm_works_without_etag() {
+        let mut dup_ir = HeaderMap::new();
+        dup_ir.append(
+            http::header::IF_RANGE,
+            HeaderValue::from_static("\"10-1700000000-0\""),
+        );
+        dup_ir.append(
+            http::header::IF_RANGE,
+            HeaderValue::from_static("\"10-1700000000-0\""),
+        );
+        assert!(!if_range_allows_request(
+            &dup_ir,
+            Some("\"10-1700000000-0\""),
+            1_700_000_000
+        ));
+
+        let mut non_utf8_ir = HeaderMap::new();
+        non_utf8_ir.insert(
+            http::header::IF_RANGE,
+            HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert!(!if_range_allows_request(
+            &non_utf8_ir,
+            Some("\"10-1700000000-0\""),
+            1_700_000_000
+        ));
+
+        let mut inm_star = HeaderMap::new();
+        inm_star.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(if_none_match_matches(&inm_star, None));
+        assert!(is_not_modified(&inm_star, None, 1_700_000_000));
+
+        let mut inm_tag = HeaderMap::new();
+        inm_tag.insert(
+            http::header::IF_NONE_MATCH,
+            HeaderValue::from_static("\"abc\""),
+        );
+        assert!(!if_none_match_matches(&inm_tag, None));
+        assert!(!is_not_modified(&inm_tag, None, 1_700_000_000));
     }
 }

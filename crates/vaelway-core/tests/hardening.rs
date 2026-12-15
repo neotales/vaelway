@@ -387,3 +387,69 @@ fn proxy_protocol_inbound_validation_rules() {
     inherited.security.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
     assert!(inherited.validate().is_ok());
 }
+
+#[test]
+fn proxy_protocol_rejects_inherited_and_list_catch_alls() {
+    use vaelway_core::config::{IpListConfig, ProxyProtocolInboundConfig};
+
+    let has_issue = |c: &VaelwayConfig, prefix: &str| {
+        c.validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path.starts_with(prefix))
+    };
+
+    let mut cfg = VaelwayConfig::default();
+    cfg.listeners.insert(
+        "http".into(),
+        ListenerConfig {
+            proxy_protocol: ProxyProtocolInboundConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    for bad_cidr in ["0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96"] {
+        let mut bad_inherited = cfg.clone();
+        bad_inherited.security.trusted_proxies = vec![bad_cidr.parse().unwrap()];
+        assert!(
+            has_issue(&bad_inherited, "listeners.http.proxy_protocol"),
+            "expected inherited catch-all CIDR rejection for {bad_cidr}"
+        );
+    }
+
+    let mut catch_all_list_cfg = cfg.clone();
+    catch_all_list_cfg.ip_lists.insert(
+        "wide_open".into(),
+        IpListConfig::Inline {
+            cidrs: vec!["0.0.0.0/0".parse().unwrap()],
+            allow_catch_all: true,
+        },
+    );
+    catch_all_list_cfg.security.trusted_proxies_lists = vec!["wide_open".into()];
+    assert!(has_issue(
+        &catch_all_list_cfg,
+        "listeners.http.proxy_protocol"
+    ));
+
+    let mut explicit_catch_all_list = cfg;
+    explicit_catch_all_list.ip_lists.insert(
+        "wide_open".into(),
+        IpListConfig::Inline {
+            cidrs: vec!["0.0.0.0/0".parse().unwrap()],
+            allow_catch_all: true,
+        },
+    );
+    explicit_catch_all_list
+        .listeners
+        .get_mut("http")
+        .unwrap()
+        .proxy_protocol
+        .trusted_lists = vec!["wide_open".into()];
+    assert!(has_issue(
+        &explicit_catch_all_list,
+        "listeners.http.proxy_protocol.trusted_lists"
+    ));
+}

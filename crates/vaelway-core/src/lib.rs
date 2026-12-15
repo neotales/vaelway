@@ -720,6 +720,7 @@ mod tests {
                         "..".to_owned(),
                         "a\\b".to_owned(),
                         "bad\0".to_owned(),
+                        "C:index.html".to_owned(),
                     ],
                     fallback: Some("../escape.html".to_owned()),
                     browse: true,
@@ -737,7 +738,7 @@ mod tests {
                 .iter()
                 .any(|i| i.path == "routes.static.file_server.root")
         );
-        for idx in 0..5 {
+        for idx in 0..6 {
             let expected = format!("routes.static.file_server.index[{idx}]");
             assert!(
                 issues.iter().any(|i| i.path == expected),
@@ -760,25 +761,43 @@ mod tests {
                 .any(|i| i.path == "routes.static.file_server.cache_control")
         );
 
-        let mut abs_fb = minimal_valid_config();
-        abs_fb.routes.insert(
+        for bad_fallback in ["/index.html", "C:index.html", "C:/index.html"] {
+            let mut invalid_fallback_cfg = minimal_valid_config();
+            invalid_fallback_cfg.routes.insert(
+                "static".to_owned(),
+                HttpRouteConfig {
+                    file_server: Some(FileServerConfig {
+                        root: std::path::PathBuf::from("./public"),
+                        fallback: Some(bad_fallback.to_owned()),
+                        ..FileServerConfig::default()
+                    }),
+                    ..HttpRouteConfig::default()
+                },
+            );
+            let issues = invalid_fallback_cfg
+                .validate()
+                .expect_err("absolute or drive-prefixed fallback must be rejected");
+            assert!(
+                issues
+                    .iter()
+                    .any(|i| i.path == "routes.static.file_server.fallback"),
+                "expected fallback issue for {bad_fallback}: {issues:?}"
+            );
+        }
+
+        let mut unix_colon = minimal_valid_config();
+        unix_colon.routes.insert(
             "static".to_owned(),
             HttpRouteConfig {
                 file_server: Some(FileServerConfig {
                     root: std::path::PathBuf::from("./public"),
-                    fallback: Some("/index.html".to_owned()),
+                    index: vec!["2026-12-15T00:00:00.html".to_owned()],
+                    fallback: Some("2026-12-15T00:00:00.html".to_owned()),
                     ..FileServerConfig::default()
                 }),
                 ..HttpRouteConfig::default()
             },
         );
-        let issues = abs_fb
-            .validate()
-            .expect_err("absolute fallback must be rejected");
-        assert!(
-            issues
-                .iter()
-                .any(|i| i.path == "routes.static.file_server.fallback")
-        );
+        assert!(unix_colon.validate().is_ok());
     }
 }

@@ -367,12 +367,17 @@ fn inspect_file_servers(config: &VaelwayConfig, checks: &mut Vec<Value>) {
                     "",
                 ));
                 if let Some(fallback) = &fs_cfg.fallback {
-                    let fb_cand = root_canon.join(fallback);
-                    let fb_ok = fs::canonicalize(&fb_cand).is_ok_and(|fb_canon| {
-                        fb_canon.starts_with(&root_canon)
-                            && fb_canon.is_file()
-                            && fs::File::open(&fb_canon).is_ok()
-                    });
+                    let fb_ok = vaelway_core::config::is_clean_file_server_fallback(fallback) && {
+                        let mut fb_cand = root_canon.clone();
+                        for seg in fallback.split('/') {
+                            fb_cand.push(seg);
+                        }
+                        fs::canonicalize(&fb_cand).is_ok_and(|fb_canon| {
+                            fb_canon.starts_with(&root_canon)
+                                && fb_canon.is_file()
+                                && fs::File::open(&fb_canon).is_ok()
+                        })
+                    };
                     checks.push(check(
                         &format!("file_server.{name}.fallback"),
                         if fb_ok { "pass" } else { "fail" },

@@ -75,25 +75,26 @@ pub(crate) fn match_origin<'a>(
         return None;
     }
 
-    if cors.allow_origins.len() == 1
-        && cors.allow_origins[0] == "*"
-        && !cors.allow_credentials
-        && is_safe_header_token(raw_origin)
-    {
+    if !is_safe_header_token(raw_origin) {
+        return None;
+    }
+
+    if cors.allow_origins.len() == 1 && cors.allow_origins[0] == "*" && !cors.allow_credentials {
         return Some(MatchedOrigin::Wildcard);
     }
 
-    let req = parse_cors_origin(raw_origin, false)?;
-    for pattern in &cors.allow_origins {
-        if pattern == "*" {
-            continue;
-        }
-        if let Some(pat) = parse_cors_origin(pattern, true)
-            && req.scheme.eq_ignore_ascii_case(pat.scheme)
-            && req.port == pat.port
-            && host_matches(req.host, pat.host)
-        {
-            return Some(MatchedOrigin::Exact(raw_origin));
+    if let Some(req) = parse_cors_origin(raw_origin, false) {
+        for pattern in &cors.allow_origins {
+            if pattern == "*" {
+                continue;
+            }
+            if let Some(pat) = parse_cors_origin(pattern, true)
+                && req.scheme.eq_ignore_ascii_case(pat.scheme)
+                && req.port == pat.port
+                && host_matches(req.host, pat.host)
+            {
+                return Some(MatchedOrigin::Exact(raw_origin));
+            }
         }
     }
 
@@ -396,6 +397,31 @@ mod tests {
             match_origin(&wildcard_any, "https://anything.example"),
             Some(MatchedOrigin::Wildcard)
         );
+        assert_eq!(
+            match_origin(&wildcard_any, "null"),
+            Some(MatchedOrigin::Wildcard)
+        );
+
+        let mixed_wildcard = CorsConfig {
+            allow_origins: vec!["*".to_owned(), "https://a.example".to_owned()],
+            ..CorsConfig::default()
+        };
+        assert_eq!(
+            match_origin(&mixed_wildcard, "https://a.example"),
+            Some(MatchedOrigin::Exact("https://a.example"))
+        );
+        assert_eq!(
+            match_origin(&mixed_wildcard, "null"),
+            Some(MatchedOrigin::Wildcard)
+        );
+        assert_eq!(match_origin(&mixed_wildcard, "bad origin"), None);
+
+        let mixed_credentialed = CorsConfig {
+            allow_origins: vec!["*".to_owned(), "https://a.example".to_owned()],
+            allow_credentials: true,
+            ..CorsConfig::default()
+        };
+        assert_eq!(match_origin(&mixed_credentialed, "null"), None);
     }
 
     #[test]
