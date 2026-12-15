@@ -20,8 +20,8 @@ use vaelway_core::config::{
     CircuitBreakerConfig, CompressionConfig, CorsConfig, FileServerConfig, HttpRouteConfig,
     IpFilterConfig, IpListConfig, JwtAuthConfig, ListenerProtocol, PassiveHealthConfig,
     PathRewriteConfig, ProxyProtocolInboundConfig, ProxyProtocolVersion, RateLimitConfig,
-    RetryConfig, SecurityHeadersConfig, SlotConfig, SlotPinningConfig, TrafficMirrorConfig,
-    UpstreamConfig, UpstreamProtocol, UpstreamTlsConfig,
+    RetryConfig, SecurityHeadersConfig, SlotConfig, SlotPinningConfig, StaticRedirectConfig,
+    StaticResponseConfig, TrafficMirrorConfig, UpstreamConfig, UpstreamProtocol, UpstreamTlsConfig,
 };
 use vaelway_core::ip_lists::IpListSourceKind;
 use vaelway_core::traits::ProxyStatusProvider;
@@ -2465,6 +2465,76 @@ async fn file_server_dynamic_compression_precompressed_and_range_gates() {
     proxy.shutdown().await;
 }
 
+#[tokio::test]
+async fn small_respond_and_redirect_bypass_compression_via_size_hint() {
+    let mut config = compression_config("127.0.0.1:1".parse().unwrap());
+    config.services.clear();
+    config.routes.insert(
+        "app".into(),
+        HttpRouteConfig {
+            paths: vec!["/health".into()],
+            compression: Some(CompressionConfig::default()),
+            respond: Some(StaticResponseConfig {
+                status: 200,
+                content_type: Some("text/plain".into()),
+                body: "tiny".into(),
+                headers: BTreeMap::new(),
+            }),
+            ..HttpRouteConfig::default()
+        },
+    );
+    config.routes.insert(
+        "old".into(),
+        HttpRouteConfig {
+            paths: vec!["/old".into()],
+            compression: Some(CompressionConfig::default()),
+            redirect: Some(StaticRedirectConfig {
+                to: "/health".into(),
+                status: 308,
+            }),
+            ..HttpRouteConfig::default()
+        },
+    );
+    let proxy = common::Running::new(config).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Small edge-local `respond` body (< min_bytes via size_hint) must not
+    // be compressed even though `apply` sees no Content-Length header.
+    let res = client
+        .get(proxy.url("/health"))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        !res.headers().contains_key("content-encoding"),
+        "{:?}",
+        res.headers()
+    );
+    assert_eq!(res.text().await.unwrap(), "tiny");
+
+    // Empty 308 `redirect` body must not expand into a compressed frame.
+    let res = client
+        .get(proxy.url("/old"))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 308);
+    assert_eq!(res.headers()["location"], "/health");
+    assert!(
+        !res.headers().contains_key("content-encoding"),
+        "{:?}",
+        res.headers()
+    );
+    assert_eq!(res.bytes().await.unwrap().len(), 0);
+    proxy.shutdown().await;
+}
+
 /// Recording shadow backend: captures (headers, body) after an optional
 /// delay, increments `entered` on handler entry, and replies `status`.
 async fn shadow_backend(
@@ -2816,6 +2886,104 @@ async fn mirror_oversized_and_percentage_and_buffered_paths() {
     )
     .await;
     assert_eq!(recorded.lock().unwrap()[1].1, "buffered-body");
+
+    proxy.shutdown().await;
+    primary.abort();
+    shadow.abort();
+}
+
+#[tokio::test]
+async fn mirror_stalled_body_times_out_within_deadline_and_releases_permit() {
+    // Raw shadow backend: first request gets 200 headers immediately, then
+    // the body stalls for 3s. Later requests complete at once.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let shadow_addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    let shadow = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = hits_clone.clone();
+            tokio::spawn(async move {
+                // Read request head (GET: no body).
+                let mut buf = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let idx = hits.fetch_add(1, Ordering::Relaxed);
+                if idx == 0 {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let _ = stream.write_all(b"late").await;
+                } else {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nshadow",
+                        )
+                        .await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let (primary_addr, primary) = common::backend().await;
+    let mut config = common::config(primary_addr);
+    config.services.insert(
+        "shadow".into(),
+        vaelway_core::config::ServiceConfig {
+            upstreams: vec![UpstreamConfig {
+                address: shadow_addr.to_string(),
+                ..UpstreamConfig::default()
+            }],
+            ..vaelway_core::config::ServiceConfig::default()
+        },
+    );
+    let mut mirror = mirror_config("shadow", None);
+    mirror.timeout = Duration::from_millis(250).into();
+    mirror.max_in_flight = 1;
+    config.routes.get_mut("app").unwrap().mirror = Some(mirror);
+    let proxy = common::Running::new(config).await;
+    let client = reqwest::Client::new();
+
+    assert_eq!(
+        client.get(proxy.url("/")).send().await.unwrap().status(),
+        200
+    );
+    wait_until(
+        || hits.load(Ordering::Relaxed) >= 1,
+        "stalled shadow request to arrive",
+    )
+    .await;
+
+    // The single-flight deadline is 250ms from the shadow send; by ~450ms
+    // after it arrived the permit must be released (not at the 3s stall
+    // end), so this second primary IS mirrored.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(
+        client.get(proxy.url("/")).send().await.unwrap().status(),
+        200
+    );
+    wait_until(
+        || hits.load(Ordering::Relaxed) >= 2,
+        "second shadow request after permit release",
+    )
+    .await;
 
     proxy.shutdown().await;
     primary.abort();

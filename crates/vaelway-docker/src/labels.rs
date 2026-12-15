@@ -499,11 +499,10 @@ impl CompressionLabelDraft {
                 .unwrap_or(true),
             algorithms: if self.algorithms_set {
                 self.algorithms.clone()
+            } else if let Some(d) = defaults.filter(|d| d.algorithms_set) {
+                d.algorithms.clone()
             } else {
-                defaults.map_or_else(
-                    || CompressionConfig::default().algorithms,
-                    |d| d.algorithms.clone(),
-                )
+                CompressionConfig::default().algorithms
             },
             min_bytes: self
                 .min_bytes
@@ -2662,5 +2661,38 @@ mod tests {
             vec!["application/json", "text/csv"]
         );
         assert!(!patch.services.contains_key("bad"));
+    }
+
+    #[test]
+    fn multi_route_compression_without_algorithms_uses_defaults() {
+        let container = make_container(
+            "cmp-multi",
+            "cmp-multi",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.service", "api"),
+                ("vaelway.http.a.hosts", "api.example.com"),
+                ("vaelway.http.a.paths", "/"),
+                ("vaelway.compression.enabled", "true"),
+            ],
+            vec![("bridge", "172.17.0.92")],
+            vec![tcp_port(8080, None)],
+        );
+
+        let patch = parse_containers(&[container], &DockerProviderConfig::default());
+        let compression = patch.routes["api.a"]
+            .compression
+            .as_ref()
+            .expect("compression config present");
+        assert!(compression.enabled);
+        assert_eq!(
+            compression.algorithms,
+            vec![
+                CompressionAlgorithm::Zstd,
+                CompressionAlgorithm::Br,
+                CompressionAlgorithm::Gzip
+            ]
+        );
+        assert!(patch.services.contains_key("api"));
     }
 }

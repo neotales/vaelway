@@ -280,28 +280,39 @@ pub(crate) fn spawn_mirror(ctx: MirrorContext, body: Bytes, permit: OwnedSemapho
         ) {
             *request.version_mut() = http::Version::HTTP_2;
         }
-        let send = ctx
-            .generation
-            .clients
-            .send(&service, &address, request, ctx.proxy_addrs);
-        let outcome = match tokio::time::timeout(config.timeout.as_duration(), send).await {
-            Err(_) => "timeout",
-            Ok(Err(_)) => "error",
-            Ok(Ok(mut response)) => {
-                // Drain and discard at most 64 KiB so keepalive connections
-                // stay clean without unbounded reads.
-                let mut drained = 0_usize;
-                let body = response.body_mut();
-                while drained <= MAX_DRAIN_BYTES {
-                    match body.frame().await {
-                        Some(Ok(frame)) => {
-                            drained += frame.data_ref().map_or(0, Bytes::len);
+        let generation = ctx.generation.clone();
+        let proxy_addrs = ctx.proxy_addrs;
+        // One deadline covers both the send (up to response headers) and the
+        // bounded body drain: a shadow that sends headers immediately and
+        // then stalls mid-body must still time out cleanly, releasing the
+        // semaphore permit and the generation clone held by this task.
+        let shadow = async move {
+            match generation
+                .clients
+                .send(&service, &address, request, proxy_addrs)
+                .await
+            {
+                Err(_) => "error",
+                Ok(mut response) => {
+                    // Drain and discard at most 64 KiB so keepalive connections
+                    // stay clean without unbounded reads.
+                    let mut drained = 0_usize;
+                    let body = response.body_mut();
+                    while drained <= MAX_DRAIN_BYTES {
+                        match body.frame().await {
+                            Some(Ok(frame)) => {
+                                drained += frame.data_ref().map_or(0, Bytes::len);
+                            }
+                            _ => break,
                         }
-                        _ => break,
                     }
+                    "ok"
                 }
-                "ok"
             }
+        };
+        let outcome = match tokio::time::timeout(config.timeout.as_duration(), shadow).await {
+            Err(_) => "timeout",
+            Ok(outcome) => outcome,
         };
         metrics::counter!(
             "vaelway_mirror_requests_total",
@@ -401,13 +412,19 @@ impl Body for MirrorTeeBody {
                 if !this.overflowed
                     && let Some(data) = frame.data_ref()
                 {
-                    if this.buf.len() + data.len() <= this.max_bytes {
+                    if this
+                        .buf
+                        .len()
+                        .checked_add(data.len())
+                        .is_some_and(|n| n <= this.max_bytes)
+                    {
                         this.buf.extend_from_slice(data);
                     } else {
+                        let service = this.service_name();
                         this.overflowed = true;
                         this.buf = BytesMut::new();
                         this.permit.take();
-                        let service = this.service_name();
+                        this.ctx.take();
                         dropped(&service, "body_too_large");
                     }
                 }

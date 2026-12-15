@@ -30,6 +30,8 @@ pub struct OutboundPolicy {
     pub request_timeout: Duration,
     /// Maximum response body size in bytes.
     pub max_response_bytes: usize,
+    /// Optional custom CA PEM bundle file trusted in addition to webpki/native roots.
+    pub custom_ca_pem: Option<std::path::PathBuf>,
 }
 
 impl Default for OutboundPolicy {
@@ -41,6 +43,7 @@ impl Default for OutboundPolicy {
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
             max_response_bytes: 8 * 1024 * 1024,
+            custom_ca_pem: None,
         }
     }
 }
@@ -154,7 +157,11 @@ impl SafeOutboundClient {
     #[allow(deprecated)]
     pub fn build(policy: OutboundPolicy) -> Result<Self, VaelwayError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let tls_cfg = build_upstream_tls_config(&UpstreamTlsConfig::default())?;
+        let upstream_tls = UpstreamTlsConfig {
+            ca_pem: policy.custom_ca_pem.clone(),
+            ..UpstreamTlsConfig::default()
+        };
+        let tls_cfg = build_upstream_tls_config(&upstream_tls)?;
 
         let client = reqwest::Client::builder()
             .tls_backend_preconfigured((*tls_cfg).clone())

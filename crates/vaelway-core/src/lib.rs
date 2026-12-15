@@ -440,7 +440,7 @@ mod tests {
         }
 
         let defs = schema["$defs"].as_object().unwrap();
-        let struct_checks: [(&str, serde_json::Value); 15] = [
+        let struct_checks: [(&str, serde_json::Value); 17] = [
             (
                 "ListenerConfig",
                 serde_json::to_value(ListenerConfig::default()).unwrap(),
@@ -500,6 +500,14 @@ mod tests {
             (
                 "TrustedProxyAuthConfig",
                 serde_json::to_value(TrustedProxyAuthConfig::default()).unwrap(),
+            ),
+            (
+                "CompressionConfig",
+                serde_json::to_value(CompressionConfig::default()).unwrap(),
+            ),
+            (
+                "TrafficMirrorConfig",
+                serde_json::to_value(TrafficMirrorConfig::default()).unwrap(),
             ),
         ];
 

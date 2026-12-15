@@ -154,11 +154,10 @@ fn has_no_transform(headers: &HeaderMap) -> bool {
         })
 }
 
-fn known_content_length(headers: &HeaderMap) -> Option<u64> {
-    header_value(headers, "content-length")?
-        .trim()
-        .parse::<u64>()
-        .ok()
+fn known_content_length(headers: &HeaderMap, body: &ProxyBody) -> Option<u64> {
+    header_value(headers, "content-length")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .or_else(|| body.size_hint().exact())
 }
 
 fn weaken_etags(headers: &mut HeaderMap) {
@@ -317,16 +316,14 @@ impl Body for CompressBody {
             match Pin::new(&mut this.inner).poll_frame(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
-                Poll::Ready(Some(Ok(frame))) => {
-                    let data_owned = frame.data_ref().cloned();
-                    if let Some(data) = data_owned.as_ref() {
-                        match this.encoder.feed(data) {
-                            Ok(bytes) => {
-                                this.pending.extend_from_slice(&bytes);
-                            }
-                            Err(error) => return Poll::Ready(Some(Err(error))),
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => match this.encoder.feed(&data) {
+                        Ok(bytes) => {
+                            this.pending.extend_from_slice(&bytes);
                         }
-                    } else if let Err(frame) = frame.into_trailers() {
+                        Err(error) => return Poll::Ready(Some(Err(error))),
+                    },
+                    Err(frame) => {
                         if let Ok(trailers) = frame.into_trailers() {
                             this.pending_trailers = Some(trailers);
                         }
@@ -336,7 +333,7 @@ impl Body for CompressBody {
                         }
                         this.finalized = true;
                     }
-                }
+                },
                 Poll::Ready(None) => {
                     match this.encoder.finish() {
                         Ok(bytes) => this.pending.extend_from_slice(&bytes),
@@ -400,8 +397,8 @@ pub(crate) fn apply(
             return;
         }
     }
-    if let Some(length) = known_content_length(response.headers())
-        && length < config.min_bytes
+    if let Some(length) = known_content_length(response.headers(), response.body())
+        && (length == 0 || length < config.min_bytes)
     {
         return;
     }
@@ -474,6 +471,49 @@ mod tests {
             negotiate(&headers_with_accept_encoding("br, gzip"), &gzip_first),
             Some(CompressionAlgorithm::Gzip)
         );
+    }
+
+    #[tokio::test]
+    async fn compressed_body_preserves_trailers_and_decompressed_body() {
+        use std::io::Read as _;
+
+        let payload = Bytes::from("trailer-payload/".repeat(100));
+        let frames = [
+            Ok::<_, BoxError>(Frame::data(payload.clone())),
+            Ok(Frame::trailers(HeaderMap::from_iter([(
+                http::HeaderName::from_static("x-checksum"),
+                HeaderValue::from_static("abc123"),
+            )]))),
+        ];
+        let inner =
+            http_body_util::StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync();
+        let config = CompressionConfig {
+            algorithms: vec![CompressionAlgorithm::Gzip],
+            min_bytes: 1,
+            ..CompressionConfig::default()
+        };
+        let mut response = Response::new(inner);
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain"),
+        );
+        apply(
+            &mut response,
+            &Method::GET,
+            &headers_with_accept_encoding("gzip"),
+            Some(&config),
+        );
+        assert_eq!(response.headers()["content-encoding"], "gzip");
+        let collected = response.into_body().collect().await.unwrap();
+        let trailers = collected.trailers().cloned();
+        let wire = collected.to_bytes();
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&wire[..])
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, payload.as_ref());
+        let trailers = trailers.expect("compressed response must preserve trailers");
+        assert_eq!(trailers["x-checksum"], "abc123");
     }
 
     #[test]

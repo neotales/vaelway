@@ -612,6 +612,7 @@ fn build_http_spec(
         connect_timeout: Duration::from_secs(10).min(timeout),
         request_timeout: timeout,
         max_response_bytes: usize::try_from(max_bytes.as_u64()).unwrap_or(usize::MAX),
+        custom_ca_pem: None,
     };
     let client = SafeOutboundClient::build(policy).map_err(|e| e.to_string());
     HttpSpec {

@@ -31,8 +31,8 @@ use zeroize::Zeroizing;
 
 use crate::dev_ca::{DevCa, build_sans};
 use crate::dns::{
-    Dns01PresentHandle, Dns01Provider, Dns01Record, build_dns01_provider, dns01_fqdn,
-    dns01_txt_value,
+    Dns01PresentHandle, Dns01Provider, Dns01Record, build_dns01_provider_with_custom_ca,
+    dns01_fqdn, dns01_txt_value,
 };
 use crate::resolver::{DynamicCertResolver, build_upstream_tls_config_with_provider};
 use crate::store::{
@@ -349,12 +349,13 @@ impl AcmeClient {
         let signing_key = load_or_create_account_key(account_dir.as_ref(), age)?;
         let (jwk, thumbprint) = compute_jwk_and_thumbprint(&signing_key);
         let dns = if config.challenge == AcmeChallengeType::Dns01 {
-            Some(build_dns01_provider(
+            Some(build_dns01_provider_with_custom_ca(
                 config
                     .dns
                     .as_ref()
                     .ok_or_else(|| VaelwayError::Acme("DNS-01 requires acme.dns".into()))?,
                 http.clone(),
+                config.custom_ca_pem.clone(),
             )?)
         } else {
             None

@@ -51,6 +51,8 @@ pub struct Dns01PresentHandle {
     pub fqdn: String,
     /// Only this TXT value may be removed.
     pub value: String,
+    /// TTL (seconds) the record was presented with.
+    pub ttl: u32,
 }
 
 /// DNS adapter contract; cleanup must preserve unrelated TXT values.
@@ -144,6 +146,7 @@ fn handle(record: &Dns01Record, zone: Option<String>, id: Option<String>) -> Dns
         zone_id: zone,
         fqdn: record.fqdn.clone(),
         value: record.value.clone(),
+        ttl: record.ttl,
     }
 }
 
@@ -226,6 +229,22 @@ fn domain_from_fqdn(fqdn: &str) -> String {
 #[derive(Debug)]
 pub struct HttpreqDnsProvider(HttpreqInner);
 
+fn has_header(out: &BTreeMap<String, SecretString>, name: &str) -> bool {
+    out.keys()
+        .any(|existing| existing.eq_ignore_ascii_case(name))
+}
+
+fn remove_header(out: &mut BTreeMap<String, SecretString>, name: &str) {
+    let stale: Vec<String> = out
+        .keys()
+        .filter(|existing| existing.eq_ignore_ascii_case(name))
+        .cloned()
+        .collect();
+    for key in stale {
+        out.remove(&key);
+    }
+}
+
 #[derive(Debug)]
 struct HttpreqInner {
     config: DnsProviderConfig,
@@ -234,7 +253,10 @@ struct HttpreqInner {
 }
 
 impl HttpreqInner {
-    fn from_config(config: &DnsProviderConfig) -> Result<Self, VaelwayError> {
+    fn from_config(
+        config: &DnsProviderConfig,
+        custom_ca_pem: Option<PathBuf>,
+    ) -> Result<Self, VaelwayError> {
         let DnsProviderConfig::Httpreq {
             allow_insecure_http,
             allow_private_ips,
@@ -252,6 +274,7 @@ impl HttpreqInner {
             connect_timeout: timeout.min(Duration::from_secs(10)),
             request_timeout: timeout,
             max_response_bytes: 64 * 1024,
+            custom_ca_pem,
         })?;
         Ok(Self {
             config: config.clone(),
@@ -273,6 +296,8 @@ impl HttpreqInner {
             unreachable!()
         };
         let mut out = headers.clone();
+        // Explicit `headers` win case-insensitively: never duplicate a header
+        // they already carry with the auth-token or basic credentials.
         let token_header = auth_token.as_ref().map(|_| {
             auth_header
                 .as_deref()
@@ -280,15 +305,21 @@ impl HttpreqInner {
                 .unwrap_or("Authorization")
                 .to_owned()
         });
-        if let (Some(name), Some(token)) = (&token_header, auth_token) {
+        if let (Some(name), Some(token)) = (&token_header, auth_token)
+            && !has_header(&out, name)
+        {
+            remove_header(&mut out, name);
             out.insert(name.clone(), token.clone());
         }
-        if let (Some(user), Some(pass)) = (username, password) {
+        if let (Some(user), Some(pass)) = (username, password)
+            && !has_header(&out, "Authorization")
+        {
             let has_authorization_token = token_header
                 .as_deref()
                 .is_some_and(|name| name.eq_ignore_ascii_case("authorization"));
             if !has_authorization_token {
                 let encoded = STANDARD.encode(format!("{user}:{}", pass.expose()));
+                remove_header(&mut out, "Authorization");
                 out.insert(
                     "Authorization".to_owned(),
                     SecretString::new(format!("Basic {encoded}")),
@@ -538,7 +569,7 @@ impl Dns01Provider for ExecDnsProvider {
                 &handle.fqdn,
                 &domain,
                 &handle.value,
-                60,
+                handle.ttl,
                 handle.provider_record_id.as_deref(),
             )
             .await?;
@@ -551,12 +582,23 @@ pub fn build_dns01_provider(
     cfg: &AcmeDnsConfig,
     client: Client,
 ) -> Result<Arc<dyn Dns01Provider>, VaelwayError> {
+    build_dns01_provider_with_custom_ca(cfg, client, None)
+}
+
+/// Builds a provider like [`build_dns01_provider`], additionally trusting
+/// `custom_ca_pem` (the ACME `custom_ca_pem` bundle) for the `httpreq`
+/// webhook's own outbound client.
+pub fn build_dns01_provider_with_custom_ca(
+    cfg: &AcmeDnsConfig,
+    client: Client,
+    custom_ca_pem: Option<PathBuf>,
+) -> Result<Arc<dyn Dns01Provider>, VaelwayError> {
     if !cfg.provider.validate(true).is_empty() {
         return Err(error("invalid DNS-01 provider configuration"));
     }
     match &cfg.provider {
         DnsProviderConfig::Httpreq { .. } => {
-            let inner = HttpreqInner::from_config(&cfg.provider)?;
+            let inner = HttpreqInner::from_config(&cfg.provider, custom_ca_pem)?;
             return Ok(Arc::new(HttpreqDnsProvider(inner)));
         }
         DnsProviderConfig::Exec { .. } => {
