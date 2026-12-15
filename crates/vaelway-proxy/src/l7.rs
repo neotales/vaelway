@@ -827,7 +827,13 @@ impl Middleware {
             let token = header(headers, "authorization")
                 .and_then(|v| v.strip_prefix("Bearer ").map(str::to_owned))
                 .ok_or_else(|| response(StatusCode::UNAUTHORIZED, "unauthorized"))?;
-            let verifier = JwtVerifier::new(auth.clone(), self.jwks_cache.clone());
+            let verifier = JwtVerifier::new_arc(
+                route
+                    .jwt_auth_arc
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(auth.clone())),
+                self.jwks_cache.clone(),
+            );
             let claims = verifier.verify(&token).await.map_err(|err| match err {
                 JwtVerifyError::Forbidden(_) => {
                     response(StatusCode::FORBIDDEN, "insufficient scope")
@@ -1025,6 +1031,15 @@ pub(crate) async fn handle(
     handle_proxy_body(engine, ctx, request).await
 }
 
+/// Minimal clone carrying only `Accept-Encoding` (all `compress::apply` reads).
+fn accept_encoding_only(headers: &HeaderMap) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    for value in headers.get_all(http::header::ACCEPT_ENCODING) {
+        out.append(http::header::ACCEPT_ENCODING, value.clone());
+    }
+    out
+}
+
 /// Shared L7 pipeline over [`ProxyBody`], used identically by Hyper and HTTP/3.
 #[expect(
     clippy::too_many_lines,
@@ -1053,7 +1068,7 @@ pub(crate) async fn handle_proxy_body(
         return Ok(res);
     };
     let mut headers = request.headers().clone();
-    let compress_req_headers = request.headers().clone();
+    let compress_req_headers = accept_encoding_only(request.headers());
     let ip = forwarded_headers_with_lists(
         &mut headers,
         peer.ip(),
@@ -1640,8 +1655,8 @@ async fn dispatch_post_cors(
         .filter(|_| !upgrade && may_retry_method(request.method(), true));
     let exceeded = Arc::new(AtomicBool::new(false));
     let compress_method = request.method().clone();
-    let compress_req_headers = request.headers().clone();
-    let (parts, body) = request.into_parts();
+    let compress_req_headers = accept_encoding_only(request.headers());
+    let (mut parts, body) = request.into_parts();
     let body = LimitedIncoming {
         body: if route.max_body_bytes == 0 {
             body
@@ -1680,7 +1695,11 @@ async fn dispatch_post_cors(
     // Step 4j: traffic mirroring. Never blocks or fails the primary request:
     // sampling + a non-blocking permit happen before any mirror bytes are
     // buffered; WebSocket upgrades are never mirrored.
-    if !upgrade && let Some(mirror_cfg) = &route.mirror {
+    if !upgrade
+        && let Some(mirror_cfg) = route.mirror.as_ref()
+        && let Some(permit) = generation.mirrors.try_acquire_permit(route)
+    {
+        let mirror_cfg = mirror_cfg.clone();
         let ctx = crate::mirror::MirrorContext::new(
             generation.clone(),
             mirror_cfg.clone(),
@@ -1691,33 +1710,30 @@ async fn dispatch_post_cors(
             normalize_ip(ip),
             (peer, local_dst),
         );
-        if let Some((ctx, permit)) = generation.mirrors.try_begin(route, ctx) {
-            let max = mirror_cfg.max_body_bytes.as_u64();
-            if max == 0 {
-                crate::mirror::spawn_mirror(ctx, Bytes::new(), permit);
-            } else if let Some((bytes, _trailers)) = &buffered {
-                if bytes.len() as u64 <= max {
-                    crate::mirror::spawn_mirror(ctx, bytes.clone(), permit);
-                } else {
-                    metrics::counter!(
-                        "vaelway_mirror_dropped_total",
-                        "service" => mirror_cfg.service.clone(),
-                        "reason" => "body_too_large"
-                    )
-                    .increment(1);
-                }
-            } else if let Some(stream_body) = streaming.take() {
-                streaming = Some(
-                    crate::mirror::MirrorTeeBody::new(
-                        stream_body,
-                        ctx,
-                        permit,
-                        usize::try_from(max).unwrap_or(usize::MAX),
-                    )
-                    .boxed(),
-                );
+        let max = mirror_cfg.max_body_bytes.as_u64();
+        if max == 0 {
+            crate::mirror::spawn_mirror(ctx, Bytes::new(), permit);
+        } else if let Some((bytes, _trailers)) = &buffered {
+            if bytes.len() as u64 <= max {
+                crate::mirror::spawn_mirror(ctx, bytes.clone(), permit);
+            } else {
+                metrics::counter!(
+                    "vaelway_mirror_dropped_total",
+                    "service" => mirror_cfg.service.clone(),
+                    "reason" => "body_too_large"
+                )
+                .increment(1);
             }
-            // If neither buffered nor streaming exists, the permit drops here.
+        } else if let Some(stream_body) = streaming.take() {
+            streaming = Some(
+                crate::mirror::MirrorTeeBody::new(
+                    stream_body,
+                    ctx,
+                    permit,
+                    usize::try_from(max).unwrap_or(usize::MAX),
+                )
+                .boxed(),
+            );
         }
     }
     let streaming = Mutex::new(streaming);
@@ -1731,6 +1747,14 @@ async fn dispatch_post_cors(
     )
     .expect("validated retry count")
     .with_budget(retry.map_or(service.request_timeout, |r| r.budget.0));
+    // When retries are disabled the single attempt moves `parts.headers`
+    // directly instead of cloning it; otherwise the holder stays empty and
+    // each attempt clones from `parts.headers` as before.
+    let moved_headers = Mutex::new(if retry.is_some() {
+        None
+    } else {
+        Some(std::mem::take(&mut parts.headers))
+    });
     let selected_final = Mutex::new(None);
     let retry_delay = Mutex::new(None);
     let result = policy.run_async(|| {
@@ -1744,7 +1768,8 @@ async fn dispatch_post_cors(
             },
         );
         let mut req = Request::new(body);
-        *req.method_mut() = parts.method.clone(); *req.headers_mut() = parts.headers.clone();
+        *req.method_mut() = parts.method.clone();
+        *req.headers_mut() = moved_headers.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_else(|| parts.headers.clone());
         let selected_final = &selected_final;
         let rewritten = &rewritten;
         let host = &host;

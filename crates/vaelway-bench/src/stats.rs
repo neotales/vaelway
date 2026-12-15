@@ -285,6 +285,232 @@ pub fn compare_reports(
     result
 }
 
+/// Point-in-time process memory/FD snapshot (Linux `/proc`); `None` off Linux.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessMemorySnapshot {
+    pub vm_rss_kib: u64,
+    pub vm_hwm_kib: u64,
+    pub open_fds: usize,
+}
+
+/// Samples current RSS/HWM and open-FD count on Linux via `/proc/self`.
+#[must_use]
+pub fn sample_process_memory() -> Option<ProcessMemorySnapshot> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mut rss = 0_u64;
+    let mut hwm = 0_u64;
+    for line in status.lines() {
+        if let Some(v) = line.strip_prefix("VmRSS:") {
+            rss = v
+                .split_whitespace()
+                .next()
+                .and_then(|x| x.parse().ok())
+                .unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("VmHWM:") {
+            hwm = v
+                .split_whitespace()
+                .next()
+                .and_then(|x| x.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    let fds = std::fs::read_dir("/proc/self/fd").ok()?.count();
+    Some(ProcessMemorySnapshot {
+        vm_rss_kib: rss,
+        vm_hwm_kib: hwm,
+        open_fds: fds.saturating_sub(1),
+    })
+}
+
+/// O(1)-memory streaming latency stats for soak (never accumulates samples).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StreamingStats {
+    pub count: u64,
+    pub errors: u64,
+    pub bytes: u64,
+    pub min_ns: u64,
+    pub max_ns: u64,
+    pub sum_ns: u128,
+    /// Fixed log2 histogram over nanoseconds (64 buckets).
+    pub buckets: Vec<u64>,
+}
+
+impl Default for StreamingStats {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            errors: 0,
+            bytes: 0,
+            min_ns: 0,
+            max_ns: 0,
+            sum_ns: 0,
+            buckets: vec![0; 64],
+        }
+    }
+}
+
+impl StreamingStats {
+    /// Records one successful sample of `latency` transferring `bytes`.
+    pub fn record(&mut self, latency: Duration, bytes: u64) {
+        let ns = latency.as_nanos().min(u128::from(u64::MAX)) as u64;
+        if self.count == 0 || ns < self.min_ns {
+            self.min_ns = ns;
+        }
+        self.max_ns = self.max_ns.max(ns);
+        self.sum_ns += u128::from(ns);
+        self.count += 1;
+        self.bytes += bytes;
+        let bucket = if ns == 0 {
+            0
+        } else {
+            63 - ns.leading_zeros() as usize
+        };
+        self.buckets[bucket.min(63)] += 1;
+    }
+    /// Records one failed sample.
+    pub fn record_error(&mut self) {
+        self.errors += 1;
+    }
+    /// Mean latency in microseconds (0 when empty).
+    #[must_use]
+    pub fn mean_us(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            (self.sum_ns as f64 / self.count as f64) / 1000.0
+        }
+    }
+    /// Approximate percentile (microseconds) from the log histogram bucket upper bound.
+    #[must_use]
+    pub fn percentile_us(&self, thousandths: u64) -> f64 {
+        if self.count == 0 {
+            return 0.0;
+        }
+        let target = (self.count * thousandths).div_ceil(1000).max(1);
+        let mut acc = 0_u64;
+        for (i, &c) in self.buckets.iter().enumerate() {
+            acc += c;
+            if acc >= target {
+                let upper_ns = if i >= 63 {
+                    u64::MAX
+                } else {
+                    (1_u64 << (i + 1)) - 1
+                };
+                return upper_ns as f64 / 1000.0;
+            }
+        }
+        self.max_ns as f64 / 1000.0
+    }
+    /// Merges another accumulator into this one.
+    pub fn merge(&mut self, other: &Self) {
+        if other.count > 0 && (self.count == 0 || other.min_ns < self.min_ns) {
+            self.min_ns = other.min_ns;
+        }
+        self.max_ns = self.max_ns.max(other.max_ns);
+        self.count += other.count;
+        self.errors += other.errors;
+        self.bytes += other.bytes;
+        self.sum_ns += other.sum_ns;
+        for (a, b) in self.buckets.iter_mut().zip(&other.buckets) {
+            *a += *b;
+        }
+    }
+}
+
+/// One RSS/FD sample taken during a soak run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SoakPoint {
+    pub elapsed_secs: f64,
+    pub vm_rss_kib: u64,
+    pub vm_hwm_kib: u64,
+    pub open_fds: usize,
+}
+
+/// Result of a bounded RSS/FD soak run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SoakReport {
+    pub duration_secs: f64,
+    pub warmup_secs: f64,
+    pub concurrency: usize,
+    pub passed: bool,
+    pub failures: Vec<String>,
+    pub primary_errors: u64,
+    pub total_samples: u64,
+    pub bytes: u64,
+    pub mean_us: f64,
+    pub p50_us: f64,
+    pub p99_us: f64,
+    pub ops_per_sec: f64,
+    pub start: Option<ProcessMemorySnapshot>,
+    pub peak: Option<ProcessMemorySnapshot>,
+    pub pre_shutdown: Option<ProcessMemorySnapshot>,
+    pub post_shutdown: Option<ProcessMemorySnapshot>,
+    pub rss_slope_kib_per_sec: f64,
+    pub points: Vec<SoakPoint>,
+}
+
+impl SoakReport {
+    /// Human-readable Markdown summary.
+    #[must_use]
+    pub fn markdown(&self) -> String {
+        let mut text = format!(
+            "Soak: **{}** duration={:.0}s warmup={:.0}s concurrency={} samples={} errors={} mean_us={:.2} p50_us={:.2} p99_us={:.2} ops/s={:.2}\n",
+            if self.passed { "PASS" } else { "FAIL" },
+            self.duration_secs,
+            self.warmup_secs,
+            self.concurrency,
+            self.total_samples,
+            self.primary_errors,
+            self.mean_us,
+            self.p50_us,
+            self.p99_us,
+            self.ops_per_sec
+        );
+        let fmt = |label: &str, s: &Option<ProcessMemorySnapshot>| match s {
+            Some(v) => format!(
+                "{label}: rss_kib={} hwm_kib={} open_fds={}\n",
+                v.vm_rss_kib, v.vm_hwm_kib, v.open_fds
+            ),
+            None => format!("{label}: n/a\n"),
+        };
+        text.push_str(&fmt("start", &self.start));
+        text.push_str(&fmt("peak", &self.peak));
+        text.push_str(&fmt("pre_shutdown", &self.pre_shutdown));
+        text.push_str(&fmt("post_shutdown", &self.post_shutdown));
+        let _ = writeln!(
+            text,
+            "rss_slope_kib_per_sec={:.2}",
+            self.rss_slope_kib_per_sec
+        );
+        for f in &self.failures {
+            let _ = writeln!(text, "- FAIL: {f}");
+        }
+        text
+    }
+}
+
+/// OLS slope (KiB/s) over the second half of `points`; 0 when too few points.
+#[must_use]
+pub fn rss_slope_second_half(points: &[SoakPoint]) -> f64 {
+    if points.len() < 2 {
+        return 0.0;
+    }
+    let half = &points[points.len() / 2..];
+    let n = half.len() as f64;
+    let mx = half.iter().map(|p| p.elapsed_secs).sum::<f64>() / n;
+    #[allow(clippy::cast_precision_loss)]
+    let my = half.iter().map(|p| p.vm_rss_kib as f64).sum::<f64>() / n;
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for p in half {
+        #[allow(clippy::cast_precision_loss)]
+        let y = p.vm_rss_kib as f64;
+        num += (p.elapsed_secs - mx) * (y - my);
+        den += (p.elapsed_secs - mx).powi(2);
+    }
+    if den == 0.0 { 0.0 } else { num / den }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +592,42 @@ mod tests {
         c.micro.clear();
         assert!(!compare_reports(&b, &c, 15.0).passed);
         assert!(!compare_reports(&b, &b, f64::NAN).passed);
+    }
+    #[test]
+    fn streaming_stats_bounded_and_percentiles() {
+        let mut st = StreamingStats::default();
+        for us in [1_u64, 2, 3, 1000] {
+            st.record(Duration::from_micros(us), 10);
+        }
+        st.record_error();
+        assert_eq!(st.count, 4);
+        assert_eq!(st.errors, 1);
+        assert_eq!(st.bytes, 40);
+        assert_eq!(st.min_ns, 1000);
+        assert!(st.mean_us() > 0.0);
+        assert!(st.percentile_us(500) >= 1.0);
+        assert!(sample_process_memory().is_none() || sample_process_memory().unwrap().open_fds > 0);
+    }
+
+    #[test]
+    fn rss_slope_flat_and_rising() {
+        let flat: Vec<SoakPoint> = (0..10)
+            .map(|i| SoakPoint {
+                elapsed_secs: f64::from(i),
+                vm_rss_kib: 1000,
+                vm_hwm_kib: 1000,
+                open_fds: 10,
+            })
+            .collect();
+        assert!(rss_slope_second_half(&flat).abs() < 1e-9);
+        let rising: Vec<SoakPoint> = (0..10)
+            .map(|i| SoakPoint {
+                elapsed_secs: i as f64,
+                vm_rss_kib: 1000 + 100 * i,
+                vm_hwm_kib: 1000,
+                open_fds: 10,
+            })
+            .collect();
+        assert!((rss_slope_second_half(&rising) - 100.0).abs() < 1e-6);
     }
 }

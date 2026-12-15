@@ -116,6 +116,32 @@ enum Command {
         #[command(flatten)]
         output: Output,
     },
+    /// Run bounded RSS/FD soak (mixed H2+H3+files+compression+mirror+reload churn).
+    Soak {
+        /// Soak duration in seconds.
+        #[arg(long, default_value_t = 30)]
+        duration: u64,
+        /// Warmup duration in seconds.
+        #[arg(long, default_value_t = 3)]
+        warmup: u64,
+        /// Number of concurrent workers (split H2/H3).
+        #[arg(long, default_value_t = 32)]
+        concurrency: usize,
+        /// Snapshot reload interval in milliseconds.
+        #[arg(long, default_value_t = 100)]
+        reload_interval_ms: u64,
+        /// Maximum RSS growth percent over start snapshot.
+        #[arg(long, default_value_t = 15.0)]
+        max_rss_growth_pct: f64,
+        /// Maximum RSS growth KiB floor over start snapshot.
+        #[arg(long, default_value_t = 16_384)]
+        max_rss_growth_kib: u64,
+        /// Maximum open-FD delta before shutdown.
+        #[arg(long, default_value_t = 4)]
+        max_fd_delta: usize,
+        #[command(flatten)]
+        output: Output,
+    },
     /// Compare benchmark reports for regressions.
     Compare {
         /// Baseline JSON report.
@@ -148,6 +174,7 @@ fn emit(report: &BenchmarkReport, output: Output) -> Result<()> {
 
 #[tokio::main]
 #[allow(deprecated, reason = "workspace requires the ring crypto provider")]
+#[expect(clippy::too_many_lines, reason = "CLI dispatch kept together")]
 async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
@@ -216,6 +243,41 @@ async fn main() -> Result<()> {
             report.micro = micro::run(iterations, 100)?;
             report.load = load::run("all", &timing.options()).await?;
             emit(&report, output)?;
+        }
+        Command::Soak {
+            duration,
+            warmup,
+            concurrency,
+            reload_interval_ms,
+            max_rss_growth_pct,
+            max_rss_growth_kib,
+            max_fd_delta,
+            output,
+        } => {
+            let opts = load::SoakOptions {
+                duration: Duration::from_secs(duration),
+                warmup: Duration::from_secs(warmup),
+                concurrency,
+                reload_interval_ms,
+                max_rss_growth_pct,
+                max_rss_growth_kib,
+                max_fd_delta,
+            };
+            let report = load::soak(&opts).await?;
+            let passed = report.passed;
+            let json = serde_json::to_string_pretty(&report)?;
+            if let Some(path) = output.output {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(path, format!("{json}\n"))?;
+            }
+            if output.markdown {
+                print!("{}", report.markdown());
+            } else {
+                println!("{json}");
+            }
+            ensure!(passed, "soak failed: {:?}", report.failures);
         }
         Command::Compare {
             baseline,

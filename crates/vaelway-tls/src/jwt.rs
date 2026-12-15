@@ -118,6 +118,7 @@ struct CacheEntry {
 #[derive(Debug, Clone)]
 struct CachedJwks {
     json: Arc<String>,
+    parsed: Arc<ParsedJwks>,
     fetched_at: Instant,
     last_forced_refresh: Option<Instant>,
     last_failed_refresh: Option<Instant>,
@@ -221,6 +222,7 @@ impl JwksCache {
                 let json = Arc::new(json);
                 *entry.cached.write().await = Some(CachedJwks {
                     json: json.clone(),
+                    parsed: Arc::new(ParsedJwks::parse(&json)),
                     fetched_at: Instant::now(),
                     last_forced_refresh: last_forced,
                     last_failed_refresh: None,
@@ -237,6 +239,7 @@ impl JwksCache {
                 if let Some(disk) = self.load_disk(url) {
                     *entry.cached.write().await = Some(CachedJwks {
                         json: disk.clone(),
+                        parsed: Arc::new(ParsedJwks::parse(&disk)),
                         fetched_at: Instant::now()
                             .checked_sub(config.jwks_refresh.as_duration())
                             .unwrap_or_else(Instant::now),
@@ -266,7 +269,7 @@ impl JwksCache {
             let cached = entry.cached.read().await;
             if let Some(c) = cached.as_ref() {
                 let doc: Arc<String> = c.json.clone();
-                if jwks_contains_kid(&doc, kid) {
+                if c.parsed.contains_kid(kid) {
                     return Some(doc);
                 }
                 if c.last_forced_refresh
@@ -283,6 +286,7 @@ impl JwksCache {
                 let json = Arc::new(json);
                 *entry.cached.write().await = Some(CachedJwks {
                     json: json.clone(),
+                    parsed: Arc::new(ParsedJwks::parse(&json)),
                     fetched_at: now,
                     last_forced_refresh: Some(now),
                     last_failed_refresh: None,
@@ -300,6 +304,7 @@ impl JwksCache {
                 if let Some(disk) = self.load_disk(url) {
                     *cached = Some(CachedJwks {
                         json: disk.clone(),
+                        parsed: Arc::new(ParsedJwks::parse(&disk)),
                         fetched_at: now
                             .checked_sub(config.jwks_refresh.as_duration())
                             .unwrap_or(now),
@@ -311,6 +316,41 @@ impl JwksCache {
                 None
             }
         }
+    }
+
+    /// Returns the pre-parsed JWKS for `config`'s `jwks_url` (zero per-request JSON parsing).
+    ///
+    /// # Errors
+    /// Same as [`Self::get_jwks`].
+    pub async fn get_parsed_jwks(
+        &self,
+        config: &JwtAuthConfig,
+    ) -> Result<Arc<ParsedJwks>, JwtVerifyError> {
+        let _ = self.get_jwks(config).await?;
+        let url = config.jwks_url.as_deref().unwrap_or_default();
+        let entry = self.entry_for(config, url);
+        entry
+            .cached
+            .read()
+            .await
+            .as_ref()
+            .map(|c| c.parsed.clone())
+            .ok_or_else(|| JwtVerifyError::Unavailable("no cached JWKS".to_owned()))
+    }
+
+    /// Like [`Self::refresh_for_kid`] but returns the pre-parsed JWKS.
+    pub async fn refresh_parsed_for_kid(
+        &self,
+        config: &JwtAuthConfig,
+        kid: &str,
+    ) -> Option<Arc<ParsedJwks>> {
+        let _ = self.refresh_for_kid(config, kid).await?;
+        let url = config.jwks_url.as_deref()?.trim();
+        if url.is_empty() {
+            return None;
+        }
+        let entry = self.entry_for(config, url);
+        entry.cached.read().await.as_ref().map(|c| c.parsed.clone())
     }
 
     fn disk_path(&self, url: &str) -> Option<PathBuf> {
@@ -413,20 +453,6 @@ fn validate_jwks_document(text: &str) -> Result<(), ()> {
     }
 }
 
-/// Whether a JWKS document carries a key with exactly this `kid`.
-fn jwks_contains_kid(jwks_json: &str, kid: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(jwks_json) else {
-        return false;
-    };
-    value
-        .get("keys")
-        .and_then(Value::as_array)
-        .is_some_and(|keys| {
-            keys.iter()
-                .any(|k| k.get("kid").and_then(Value::as_str) == Some(kid))
-        })
-}
-
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(digest.len() * 2);
@@ -435,6 +461,156 @@ fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+/// Pre-decoded JWKS with already-constructed verifying keys.
+///
+/// Parsing a JWKS once into this type removes all per-request JWKS JSON
+/// parsing and RSA/EC/Ed25519 key reconstruction from the hot path.
+#[derive(Clone, Debug, Default)]
+pub struct ParsedJwks {
+    keys: Vec<CompiledJwk>,
+}
+
+#[derive(Clone, Debug)]
+struct CompiledJwk {
+    kid: Option<String>,
+    alg: Option<String>,
+    usable: bool,
+    material: CompiledKey,
+}
+
+#[derive(Clone, Debug)]
+enum CompiledKey {
+    Ed(ed25519_dalek::VerifyingKey),
+    Es256(p256::ecdsa::VerifyingKey),
+    Es384(p384::ecdsa::VerifyingKey),
+    Rs(rsa::PublicKey),
+    Invalid,
+}
+
+impl ParsedJwks {
+    /// Parses `json` once, constructing all usable verifying keys eagerly.
+    #[must_use]
+    pub fn parse(json: &str) -> Self {
+        let Ok(value) = serde_json::from_str::<Value>(json) else {
+            return Self { keys: Vec::new() };
+        };
+        let Some(keys) = value.get("keys").and_then(Value::as_array) else {
+            return Self { keys: Vec::new() };
+        };
+        Self {
+            keys: keys.iter().map(compile_jwk).collect(),
+        }
+    }
+
+    /// Number of keys in this JWKS.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Whether this JWKS contains no keys.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Whether any key carries exactly this `kid`.
+    #[must_use]
+    pub fn contains_kid(&self, kid: &str) -> bool {
+        self.keys.iter().any(|k| k.kid.as_deref() == Some(kid))
+    }
+}
+
+fn compile_jwk(key: &Value) -> CompiledJwk {
+    let usable = key_usable_base(key);
+    let kid = key.get("kid").and_then(Value::as_str).map(str::to_owned);
+    let alg = key.get("alg").and_then(Value::as_str).map(str::to_owned);
+    let kty = key.get("kty").and_then(Value::as_str);
+    let material = match kty {
+        Some("OKP") if key.get("crv").and_then(Value::as_str) == Some("Ed25519") => {
+            match jwk_bytes(key, "x")
+                .and_then(|x| <[u8; 32]>::try_from(x.as_slice()).ok())
+                .and_then(|x| ed25519_dalek::VerifyingKey::from_bytes(&x).ok())
+            {
+                Some(vk) => CompiledKey::Ed(vk),
+                None => CompiledKey::Invalid,
+            }
+        }
+        Some("EC") if key.get("crv").and_then(Value::as_str) == Some("P-256") => {
+            let built = (|| {
+                let x = jwk_bytes(key, "x")?;
+                let y = jwk_bytes(key, "y")?;
+                if x.len() != 32 || y.len() != 32 {
+                    return None;
+                }
+                let mut point = Vec::with_capacity(65);
+                point.push(0x04);
+                point.extend_from_slice(&x);
+                point.extend_from_slice(&y);
+                p256::ecdsa::VerifyingKey::from_sec1_bytes(&point).ok()
+            })();
+            built.map_or(CompiledKey::Invalid, CompiledKey::Es256)
+        }
+        Some("EC") if key.get("crv").and_then(Value::as_str) == Some("P-384") => {
+            let built = (|| {
+                let x = jwk_bytes(key, "x")?;
+                let y = jwk_bytes(key, "y")?;
+                if x.len() != 48 || y.len() != 48 {
+                    return None;
+                }
+                let mut point = Vec::with_capacity(97);
+                point.push(0x04);
+                point.extend_from_slice(&x);
+                point.extend_from_slice(&y);
+                p384::ecdsa::VerifyingKey::from_sec1_bytes(&point).ok()
+            })();
+            built.map_or(CompiledKey::Invalid, CompiledKey::Es384)
+        }
+        Some("RSA") => {
+            let built = (|| {
+                let n_bytes = jwk_bytes(key, "n")?;
+                let e_bytes = jwk_bytes(key, "e")?;
+                if !(2048..=8192).contains(&modulus_bits(&n_bytes)) {
+                    return None;
+                }
+                let e_value = exponent_value(&e_bytes)?;
+                if e_value < 3 || e_value % 2 == 0 {
+                    return None;
+                }
+                let n = rsa::BoxedUint::from_be_slice_vartime(&n_bytes);
+                let e = rsa::BoxedUint::from_be_slice_vartime(&e_bytes);
+                rsa::PublicKey::new_with_size_limits(n, e, 2048..=8192).ok()
+            })();
+            built.map_or(CompiledKey::Invalid, CompiledKey::Rs)
+        }
+        _ => CompiledKey::Invalid,
+    };
+    CompiledJwk {
+        kid,
+        alg,
+        usable,
+        material,
+    }
+}
+
+/// `use`/`key_ops` gate (independent of the token `alg`, unlike the JWK `alg` pin).
+fn key_usable_base(key: &Value) -> bool {
+    if let Some(use_value) = key.get("use")
+        && use_value.as_str() != Some("sig")
+    {
+        return false;
+    }
+    if let Some(ops) = key.get("key_ops") {
+        let Some(ops) = ops.as_array() else {
+            return false;
+        };
+        if !ops.iter().any(|op| op.as_str() == Some("verify")) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Parsed compact-serialization header.
@@ -462,15 +638,37 @@ impl From<JwtVerifyError> for CoreError {
 /// by a shared [`JwksCache`].
 #[derive(Clone, Debug)]
 pub struct JwtVerifier {
-    config: JwtAuthConfig,
+    config: Arc<JwtAuthConfig>,
     cache: Arc<JwksCache>,
+    inline_parsed: Option<Arc<ParsedJwks>>,
 }
 
 impl JwtVerifier {
     /// Creates a verifier for `config` backed by `cache`.
     #[must_use]
     pub fn new(config: JwtAuthConfig, cache: Arc<JwksCache>) -> Self {
-        Self { config, cache }
+        Self::new_arc(Arc::new(config), cache)
+    }
+
+    /// Creates a verifier sharing an already-allocated configuration (hot path: no config clone).
+    #[must_use]
+    pub fn new_arc(config: Arc<JwtAuthConfig>, cache: Arc<JwksCache>) -> Self {
+        let inline_parsed = config
+            .jwks_json
+            .as_deref()
+            .filter(|j| !j.trim().is_empty())
+            .map(|j| Arc::new(ParsedJwks::parse(j)));
+        Self {
+            config,
+            cache,
+            inline_parsed,
+        }
+    }
+
+    /// The pre-parsed inline JWKS, when `jwks_json` is configured.
+    #[must_use]
+    pub fn inline_parsed_jwks(&self) -> Option<&Arc<ParsedJwks>> {
+        self.inline_parsed.as_ref()
     }
 
     /// Returns the verifier configuration.
@@ -513,15 +711,12 @@ impl JwtVerifier {
         if !self.config.allowed_algorithms.contains(&header.alg) {
             return Err(JwtVerifyError::unauthorized("algorithm not allowed"));
         }
-        let mut docs: Vec<Arc<String>> = Vec::new();
-        if let Some(json) = self
-            .config
-            .jwks_json
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            docs.push(Arc::new(json.to_owned()));
+        let mut docs: Vec<&ParsedJwks> = Vec::new();
+        if let Some(parsed) = &self.inline_parsed {
+            docs.push(parsed.as_ref());
         }
+        // Keep owned Arcs alive for the duration of this call.
+        let mut owned: Vec<Arc<ParsedJwks>> = Vec::new();
         let mut remote_error: Option<JwtVerifyError> = None;
         if self
             .config
@@ -529,32 +724,40 @@ impl JwtVerifier {
             .as_deref()
             .is_some_and(|u| !u.trim().is_empty())
         {
-            match self.cache.get_jwks(&self.config).await {
-                Ok(doc) => docs.push(doc),
+            match self.cache.get_parsed_jwks(&self.config).await {
+                Ok(parsed) => owned.push(parsed),
                 Err(err) => {
-                    if docs.is_empty() {
+                    if docs.is_empty() && owned.is_empty() {
                         return Err(err);
                     }
                     remote_error = Some(err);
                 }
             }
         }
-        match verify_with_docs(token, &self.config, &docs, expected_nonce) {
+        for parsed in &owned {
+            docs.push(parsed.as_ref());
+        }
+        match verify_with_parsed_header(&header, &self.config, &docs, expected_nonce) {
             Ok(claims) => Ok(claims),
             Err(CoreError::Known(err)) => Err(err),
             Err(CoreError::UnknownKid) => {
                 if let Some(kid) = header.kid.as_deref()
-                    && let Some(fresh) = self.cache.refresh_for_kid(&self.config, kid).await
+                    && let Some(fresh) = self.cache.refresh_parsed_for_kid(&self.config, kid).await
                 {
                     let mut refreshed = docs.clone();
-                    refreshed.push(fresh);
-                    return verify_with_docs(token, &self.config, &refreshed, expected_nonce)
-                        .map_err(|err| match err {
-                            CoreError::Known(e) => e,
-                            CoreError::UnknownKid => {
-                                JwtVerifyError::unauthorized("unknown signing key")
-                            }
-                        });
+                    refreshed.push(fresh.as_ref());
+                    return verify_with_parsed_header(
+                        &header,
+                        &self.config,
+                        &refreshed,
+                        expected_nonce,
+                    )
+                    .map_err(|err| match err {
+                        CoreError::Known(e) => e,
+                        CoreError::UnknownKid => {
+                            JwtVerifyError::unauthorized("unknown signing key")
+                        }
+                    });
                 }
                 if let Some(err) = remote_error {
                     return Err(err);
@@ -576,10 +779,28 @@ impl JwtVerifier {
         jwks_json: &str,
         expected_nonce: Option<&str>,
     ) -> Result<VerifiedJwtClaims, JwtVerifyError> {
-        let docs = [Arc::new(jwks_json.to_owned())];
-        verify_with_docs(token, &self.config, &docs, expected_nonce).map_err(|err| match err {
-            CoreError::Known(e) => e,
-            CoreError::UnknownKid => JwtVerifyError::unauthorized("unknown signing key"),
+        self.verify_with_parsed_jwks(token, &ParsedJwks::parse(jwks_json), expected_nonce)
+    }
+
+    /// Verifies `token` against a pre-parsed JWKS (zero JWKS JSON parsing / key reconstruction).
+    ///
+    /// # Errors
+    /// Same taxonomy as [`Self::verify`].
+    pub fn verify_with_parsed_jwks(
+        &self,
+        token: &str,
+        parsed: &ParsedJwks,
+        expected_nonce: Option<&str>,
+    ) -> Result<VerifiedJwtClaims, JwtVerifyError> {
+        let header = parse_header(token)?;
+        if !self.config.allowed_algorithms.contains(&header.alg) {
+            return Err(JwtVerifyError::unauthorized("algorithm not allowed"));
+        }
+        verify_with_parsed_header(&header, &self.config, &[parsed], expected_nonce).map_err(|err| {
+            match err {
+                CoreError::Known(e) => e,
+                CoreError::UnknownKid => JwtVerifyError::unauthorized("unknown signing key"),
+            }
         })
     }
 }
@@ -644,14 +865,13 @@ fn parse_header(token: &str) -> Result<ParsedHeader, JwtVerifyError> {
     })
 }
 
-/// Core verification over a candidate set of JWKS documents.
-fn verify_with_docs(
-    token: &str,
+/// Core verification over pre-parsed JWKS documents (header already parsed once by caller).
+fn verify_with_parsed_header(
+    header: &ParsedHeader,
     config: &JwtAuthConfig,
-    docs: &[Arc<String>],
+    docs: &[&ParsedJwks],
     expected_nonce: Option<&str>,
 ) -> Result<VerifiedJwtClaims, CoreError> {
-    let header = parse_header(token)?;
     if !config.allowed_algorithms.contains(&header.alg) {
         return Err(JwtVerifyError::unauthorized("algorithm not allowed").into());
     }
@@ -661,23 +881,22 @@ fn verify_with_docs(
     let mut any_kid_match = false;
     let mut verified = false;
     for doc in docs {
-        let Ok(value) = serde_json::from_str::<Value>(doc) else {
-            continue;
-        };
-        let Some(keys) = value.get("keys").and_then(Value::as_array) else {
-            continue;
-        };
-        for key in keys {
-            if !key_usable_for_signing(key, header.alg) {
+        for key in &doc.keys {
+            if !key.usable {
+                continue;
+            }
+            if let Some(jwk_alg) = key.alg.as_deref()
+                && jwk_alg != header.alg.as_str()
+            {
                 continue;
             }
             if let Some(kid) = header.kid.as_deref() {
-                if key.get("kid").and_then(Value::as_str) != Some(kid) {
+                if key.kid.as_deref() != Some(kid) {
                     continue;
                 }
                 any_kid_match = true;
             }
-            if verify_signature(header.alg, key, &header.signing_input, &signature) {
+            if verify_compiled_signature(header.alg, key, &header.signing_input, &signature) {
                 verified = true;
                 break;
             }
@@ -704,28 +923,40 @@ fn verify_with_docs(
     validate_and_build_claims(&claims, config, expected_nonce)
 }
 
-/// Whether a JWK may be considered for `alg`: signing use required and any
-/// pinned JWK `alg` must match the token header exactly.
-fn key_usable_for_signing(key: &Value, alg: JwtAlgorithm) -> bool {
-    if let Some(use_value) = key.get("use")
-        && use_value.as_str() != Some("sig")
-    {
-        return false;
-    }
-    if let Some(ops) = key.get("key_ops") {
-        let Some(ops) = ops.as_array() else {
-            return false;
-        };
-        if !ops.iter().any(|op| op.as_str() == Some("verify")) {
-            return false;
+fn verify_compiled_signature(
+    alg: JwtAlgorithm,
+    key: &CompiledJwk,
+    signing_input: &str,
+    signature: &[u8],
+) -> bool {
+    match (alg, &key.material) {
+        (JwtAlgorithm::EdDsa, CompiledKey::Ed(vk)) => {
+            let Ok(sig64) = <[u8; 64]>::try_from(signature) else {
+                return false;
+            };
+            vk.verify(
+                signing_input.as_bytes(),
+                &ed25519_dalek::Signature::from_bytes(&sig64),
+            )
+            .is_ok()
         }
+        (JwtAlgorithm::Es256, CompiledKey::Es256(vk)) => {
+            let Ok(sig) = p256::ecdsa::Signature::from_slice(signature) else {
+                return false;
+            };
+            vk.verify(signing_input.as_bytes(), &sig).is_ok()
+        }
+        (JwtAlgorithm::Es384, CompiledKey::Es384(vk)) => {
+            let Ok(sig) = p384::ecdsa::Signature::from_slice(signature) else {
+                return false;
+            };
+            vk.verify(signing_input.as_bytes(), &sig).is_ok()
+        }
+        (JwtAlgorithm::Rs256, CompiledKey::Rs(pub_key)) => pub_key
+            .pkcs1v15_verify::<Sha256>(signing_input.as_bytes(), signature)
+            .is_ok(),
+        _ => false,
     }
-    if let Some(jwk_alg) = key.get("alg")
-        && jwk_alg.as_str() != Some(alg.as_str())
-    {
-        return false;
-    }
-    true
 }
 
 /// Decodes a base64url JWK string parameter.
@@ -759,106 +990,6 @@ fn exponent_value(bytes: &[u8]) -> Option<u64> {
         value = (value << 8) | u64::from(byte);
     }
     Some(value)
-}
-
-/// Strict per-algorithm signature verification for one candidate JWK.
-/// Returns `false` on any key-family mismatch or cryptographic failure.
-fn verify_signature(alg: JwtAlgorithm, key: &Value, signing_input: &str, signature: &[u8]) -> bool {
-    let kty = key.get("kty").and_then(Value::as_str);
-    match alg {
-        JwtAlgorithm::EdDsa => {
-            if kty != Some("OKP") || key.get("crv").and_then(Value::as_str) != Some("Ed25519") {
-                return false;
-            }
-            let Some(x) = jwk_bytes(key, "x") else {
-                return false;
-            };
-            let Ok(x32) = <[u8; 32]>::try_from(x.as_slice()) else {
-                return false;
-            };
-            let Ok(sig64) = <[u8; 64]>::try_from(signature) else {
-                return false;
-            };
-            let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&x32) else {
-                return false;
-            };
-            vk.verify(
-                signing_input.as_bytes(),
-                &ed25519_dalek::Signature::from_bytes(&sig64),
-            )
-            .is_ok()
-        }
-        JwtAlgorithm::Es256 => {
-            if kty != Some("EC") || key.get("crv").and_then(Value::as_str) != Some("P-256") {
-                return false;
-            }
-            let (Some(x), Some(y)) = (jwk_bytes(key, "x"), jwk_bytes(key, "y")) else {
-                return false;
-            };
-            if x.len() != 32 || y.len() != 32 {
-                return false;
-            }
-            let mut point = Vec::with_capacity(65);
-            point.push(0x04);
-            point.extend_from_slice(&x);
-            point.extend_from_slice(&y);
-            let Ok(vk) = p256::ecdsa::VerifyingKey::from_sec1_bytes(&point) else {
-                return false;
-            };
-            let Ok(sig) = p256::ecdsa::Signature::from_slice(signature) else {
-                return false;
-            };
-            vk.verify(signing_input.as_bytes(), &sig).is_ok()
-        }
-        JwtAlgorithm::Es384 => {
-            if kty != Some("EC") || key.get("crv").and_then(Value::as_str) != Some("P-384") {
-                return false;
-            }
-            let (Some(x), Some(y)) = (jwk_bytes(key, "x"), jwk_bytes(key, "y")) else {
-                return false;
-            };
-            if x.len() != 48 || y.len() != 48 {
-                return false;
-            }
-            let mut point = Vec::with_capacity(97);
-            point.push(0x04);
-            point.extend_from_slice(&x);
-            point.extend_from_slice(&y);
-            let Ok(vk) = p384::ecdsa::VerifyingKey::from_sec1_bytes(&point) else {
-                return false;
-            };
-            let Ok(sig) = p384::ecdsa::Signature::from_slice(signature) else {
-                return false;
-            };
-            vk.verify(signing_input.as_bytes(), &sig).is_ok()
-        }
-        JwtAlgorithm::Rs256 => {
-            if kty != Some("RSA") {
-                return false;
-            }
-            let (Some(n_bytes), Some(e_bytes)) = (jwk_bytes(key, "n"), jwk_bytes(key, "e")) else {
-                return false;
-            };
-            let bits = modulus_bits(&n_bytes);
-            if !(2048..=8192).contains(&bits) {
-                return false;
-            }
-            let Some(e_value) = exponent_value(&e_bytes) else {
-                return false;
-            };
-            if e_value < 3 || e_value % 2 == 0 {
-                return false;
-            }
-            let n = rsa::BoxedUint::from_be_slice_vartime(&n_bytes);
-            let e = rsa::BoxedUint::from_be_slice_vartime(&e_bytes);
-            let Ok(pub_key) = rsa::PublicKey::new_with_size_limits(n, e, 2048..=8192) else {
-                return false;
-            };
-            pub_key
-                .pkcs1v15_verify::<Sha256>(signing_input.as_bytes(), signature)
-                .is_ok()
-        }
-    }
 }
 
 /// Extracts an integral claim value; malformed values are rejected.
@@ -904,14 +1035,12 @@ fn validate_and_build_claims(
     if exp.saturating_add(skew) <= now {
         return Err(JwtVerifyError::unauthorized("token expired").into());
     }
-    if let Some(nbf) = numeric_claim(claims, "nbf").map_err(CoreError::Known)?
-        && nbf.saturating_sub(skew) > now
-    {
+    let nbf = numeric_claim(claims, "nbf").map_err(CoreError::Known)?;
+    if nbf.is_some_and(|v| v.saturating_sub(skew) > now) {
         return Err(JwtVerifyError::unauthorized("token not yet valid").into());
     }
-    if let Some(iat) = numeric_claim(claims, "iat").map_err(CoreError::Known)?
-        && iat > now.saturating_add(skew)
-    {
+    let iat = numeric_claim(claims, "iat").map_err(CoreError::Known)?;
+    if iat.is_some_and(|v| v > now.saturating_add(skew)) {
         return Err(JwtVerifyError::unauthorized("token issued in the future").into());
     }
     let iss = claims.get("iss").and_then(Value::as_str).map(str::to_owned);
@@ -978,8 +1107,8 @@ fn validate_and_build_claims(
         iss,
         aud,
         exp,
-        nbf: numeric_claim(claims, "nbf").map_err(CoreError::Known)?,
-        iat: numeric_claim(claims, "iat").map_err(CoreError::Known)?,
+        nbf,
+        iat,
         scopes,
         raw_claims: claims.clone(),
     })
@@ -1518,5 +1647,66 @@ mod tests {
             .verify_with_jwks_json(&token, &jwks, Some("wrong"))
             .unwrap_err();
         assert!(matches!(err, JwtVerifyError::Unauthorized(_)), "{err:?}");
+    }
+    #[tokio::test]
+    async fn rejects_enc_and_encrypt_key_ops_keys() {
+        let (ed, ed_jwk) = ed_key();
+        let token = token_with(
+            &json!({"alg": "EdDSA", "kid": "ed1"}),
+            &base_claims(),
+            |i| ed.sign(i.as_bytes()).to_bytes().to_vec(),
+        );
+        for mut jwk in [ed_jwk.clone(), ed_jwk.clone()] {
+            if jwk.get("use").is_none() && jwk.get("key_ops").is_none() {
+                jwk["use"] = json!("enc");
+            } else {
+                jwk["key_ops"] = json!(["encrypt"]);
+            }
+            let err = verifier(inline_config(json!({"keys": [jwk]})))
+                .verify(&token)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, JwtVerifyError::Unauthorized(_)), "{err:?}");
+        }
+        // key_ops ["encrypt"] variant explicitly
+        let mut jwk = ed_jwk.clone();
+        jwk["key_ops"] = json!(["encrypt"]);
+        assert!(
+            verifier(inline_config(json!({"keys": [jwk]})))
+                .verify(&token)
+                .await
+                .is_err()
+        );
+        let _ = ed_jwk;
+    }
+
+    #[tokio::test]
+    async fn rejects_even_exponent_and_oversized_rsa_modulus() {
+        let (signer, mut jwk) = rsa_key(2048, "rsa1").await;
+        let token = token_with(
+            &json!({"alg": "RS256", "kid": "rsa1"}),
+            &base_claims(),
+            |i| rsa_sign(&signer, i),
+        );
+        jwk["e"] = json!(b64(&[2u8]));
+        assert!(matches!(
+            verifier(inline_config(json!({"keys": [jwk.clone()]})))
+                .verify(&token)
+                .await
+                .unwrap_err(),
+            JwtVerifyError::Unauthorized(_)
+        ));
+        // >8192 bits: 1025-byte modulus with top bit set.
+        let mut big = vec![0u8; 1025];
+        big[0] = 0x80;
+        jwk["e"] = json!(b64(&[1u8, 0, 1]));
+        jwk["n"] = json!(b64(&big));
+        assert!(matches!(
+            verifier(inline_config(json!({"keys": [jwk]})))
+                .verify(&token)
+                .await
+                .unwrap_err(),
+            JwtVerifyError::Unauthorized(_)
+        ));
     }
 }

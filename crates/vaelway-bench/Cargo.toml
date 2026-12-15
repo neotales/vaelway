@@ -23,6 +23,20 @@ name = "vaelway_bench"
 harness = false
 
 [dependencies]
+base64.workspace = true
+brotli.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
+getrandom.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+ipnet.workspace = true
+p256.workspace = true
+ppp.workspace = true
+quinn.workspace = true
+rsa.workspace = true
+ruzstd.workspace = true
+sha2.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true

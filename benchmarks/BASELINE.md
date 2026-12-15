@@ -49,3 +49,37 @@ The informational 15% regression comparison failed for L4 TLS p99 (52,252.18 →
 ## Verification
 
 Offline locked workspace check, 236 workspace tests, Clippy and formatting passed. The isolated all-scenario release run recorded zero errors. The baseline self-comparison passed.
+
+## Wave 5 baseline (WU-5B)
+
+Captured 2026-12-15T12:11:59.7102766Z from revision `dd4e7b5f08a0acbcb960c746f92ade82253a96a4` plus the WU-5B working tree; linux-x86_64; 8 logical CPUs. Release `all` run: 5,000 micro iterations, 5 s per load scenario, 32 concurrency, 1 s warmup. Machine not isolated.
+
+Micro (new/changed workloads):
+
+| Workload | ops/s | p50 µs | p99 µs |
+|---|---:|---:|---:|
+| ip_lookup_100k_cidrs | 249104.63 | 0.030 | 0.037 |
+| proxy_protocol_v2_parse | 479971.23 | 0.031 | 0.033 |
+| compress_64k_gzip | 8029.60 | 123.059 | 135.594 |
+| compress_64k_brotli | 13075.50 | 74.309 | 92.563 |
+| compress_64k_zstd | 5773.30 | 171.559 | 184.674 |
+| jwt_verify_eddsa | 32511.13 | 30.367 | 37.280 |
+| jwt_verify_es256 | 4854.14 | 201.927 | 301.974 |
+| jwt_verify_rs256 | 20122.18 | 47.739 | 88.466 |
+
+`ip_lookup_100k_cidrs` p50 is 0.030 µs (30 ns/lookup, target < 100 ns) over 100,000 non-coalescing CIDRs (asserted `len_ranges() == 100_000`).
+
+Load (new scenarios):
+
+| Scenario | ops/s | p50 µs | p99 µs | errors |
+|---|---:|---:|---:|---:|
+| l7_http3_proxy | 58671.94 | 531.41 | 961.40 | 0 |
+| l7_file_server_1k | 53820.49 | 564.51 | 1411.05 | 0 |
+| l7_file_server_precompressed_zst | 42908.36 | 704.11 | 1731.51 | 0 |
+| l7_compress_gzip | 23156.22 | 1360.15 | 2142.03 | 0 |
+| l7_compress_zstd | 18071.67 | 1742.16 | 2775.88 | 0 |
+| l7_mirror_saturated | 62187.98 | 497.33 | 980.88 | 0 |
+
+Regression compare vs the previous baseline (`--max-regression-pct 15`) failed only on sub-microsecond noise: `host_wildcard_match` p99 0.05→0.07 µs, `router_lookup_10_routes` p99 0.33→0.38 µs, and `ucl_parse_small` ops/s 24611→19040 (p99 improved 64.05→62.30 µs). The UCL parser path is untouched by WU-5B; two repeat micro runs gave 17891/19048 ops/s, indicating non-isolated-machine drift rather than a code regression. All load scenarios passed within 15%.
+
+Soak (30 s, release): PASS — 1,176,978 samples, 0 errors, 39,232 ops/s, mean 896.58 µs, p50 1048.58 µs (histogram), p99 4194.30 µs (histogram); RSS start 45616 KiB → pre-shutdown 53804 KiB (+8188 KiB, within 16384 KiB floor / 15%), FDs 431 → 435 pre-shutdown → 426 post-shutdown, second-half RSS slope 210.35 KiB/s (slope gate applies only at ≥60 s durations).

@@ -3772,3 +3772,118 @@ async fn oidc_pkce_flow_and_failure_paths() {
     backend.abort();
     mock_handle.abort();
 }
+
+#[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one combined cross-feature scenario")]
+async fn file_server_compression_cors_jwt_combined_preflight_304_and_weak_etag() {
+    let root = tempfile::tempdir().unwrap();
+    let payload = "{\"k\":\"vaelway-bench\",\"v\":123456},".repeat(64);
+    std::fs::write(root.path().join("asset.json"), &payload).unwrap();
+    let (jwks, token) = signed_token();
+    let mut config = file_server_config(
+        vec!["/{*rest}".into()],
+        None,
+        FileServerConfig {
+            root: root.path().to_path_buf(),
+            etag: true,
+            ..FileServerConfig::default()
+        },
+    );
+    let route = config.routes.get_mut("app").unwrap();
+    route.compression = Some(CompressionConfig {
+        min_bytes: vaelway_core::types::ConfigByteSize::from_bytes(1),
+        ..CompressionConfig::default()
+    });
+    route.cors = Some(CorsConfig {
+        enabled: true,
+        allow_origins: vec!["https://app.example.com".into()],
+        allow_methods: vec!["GET".into(), "OPTIONS".into()],
+        allow_headers: vec!["Authorization".into()],
+        ..CorsConfig::default()
+    });
+    route.jwt_auth = Some(JwtAuthConfig {
+        jwks_json: Some(jwks),
+        issuer: Some("issuer".into()),
+        audience: Some("api".into()),
+        required_scopes: vec!["read".into()],
+        ..JwtAuthConfig::default()
+    });
+    let proxy = common::Running::new(config).await;
+    let client = reqwest::Client::new();
+
+    // CORS preflight bypasses JWT and file-server method guard: 204.
+    let pre = client
+        .request(reqwest::Method::OPTIONS, proxy.url("/asset.json"))
+        .header("origin", "https://app.example.com")
+        .header("access-control-request-method", "GET")
+        .header("access-control-request-headers", "authorization")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre.status(), 204, "preflight status {}", pre.status());
+    assert_eq!(
+        pre.headers()["access-control-allow-origin"],
+        "https://app.example.com"
+    );
+
+    // Unauthenticated GET is still 401.
+    assert_eq!(
+        client
+            .get(proxy.url("/asset.json"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    let res = client
+        .get(proxy.url("/asset.json"))
+        .bearer_auth(&token)
+        .header("origin", "https://app.example.com")
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-encoding"], "gzip");
+    assert_eq!(
+        res.headers()["access-control-allow-origin"],
+        "https://app.example.com"
+    );
+    let vary = res.headers()["vary"].to_str().unwrap().to_owned();
+    assert!(
+        vary.contains("Accept-Encoding") && vary.contains("Origin"),
+        "vary={vary}"
+    );
+    let etag = res.headers()["etag"].to_str().unwrap().to_owned();
+    assert!(etag.starts_with("W/"), "weak etag expected: {etag}");
+    assert_eq!(
+        decompress("gzip", &res.bytes().await.unwrap()),
+        payload.as_bytes()
+    );
+
+    // Weak-tag revalidation: 304 keeps Vary + ACAO, uncompressed.
+    let not_mod = client
+        .get(proxy.url("/asset.json"))
+        .bearer_auth(&token)
+        .header("origin", "https://app.example.com")
+        .header("accept-encoding", "gzip")
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_mod.status(), 304);
+    assert!(!not_mod.headers().contains_key("content-encoding"));
+    assert_eq!(
+        not_mod.headers()["access-control-allow-origin"],
+        "https://app.example.com"
+    );
+    let vary2 = not_mod.headers()["vary"].to_str().unwrap().to_owned();
+    assert!(
+        vary2.contains("Accept-Encoding") && vary2.contains("Origin"),
+        "vary2={vary2}"
+    );
+
+    proxy.shutdown().await;
+}

@@ -1,10 +1,12 @@
 //! Pure-Rust, zero-`unsafe` static file server with symlink jail, precompressed
 //! sidecars, conditional requests, and single byte-range streaming.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::SystemTime;
 
@@ -20,6 +22,31 @@ use vaelway_core::config::FileServerConfig;
 use crate::l7::{BoxError, ProxyBody};
 
 const CHUNK_SIZE: usize = 64 * 1024;
+const SLAB_SIZE: usize = 256 * 1024;
+
+/// Process-wide cache of canonicalized static roots, keyed by configured root.
+/// Avoids two blocking `tokio::fs` hops per request; misses canonicalize once.
+fn root_cache() -> &'static Mutex<BTreeMap<PathBuf, PathBuf>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+async fn cached_root_canon(root: &Path) -> Option<PathBuf> {
+    if let Some(hit) = root_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(root)
+        .cloned()
+    {
+        return Some(hit);
+    }
+    let canon = tokio::fs::canonicalize(root).await.ok()?;
+    root_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(root.to_path_buf(), canon.clone());
+    Some(canon)
+}
 
 const IMF_FIXDATE: &[FormatItem<'static>] = time::macros::format_description!(
     "[weekday repr:short], [day] [month repr:short] [year padding:zero] [hour]:[minute]:[second] GMT"
@@ -99,7 +126,7 @@ impl FileRangeBody {
         Self {
             file,
             remaining: len,
-            buf: BytesMut::new(),
+            buf: BytesMut::with_capacity(SLAB_SIZE),
         }
     }
 }
@@ -142,7 +169,9 @@ impl Body for FileRangeBody {
                     )))));
                 }
                 this.remaining -= n as u64;
-                let chunk = this.buf.split_to(n).freeze();
+                // Copy out of the reusable slab instead of `split_to`, which would
+                // detach the whole allocation and force a fresh 64 KiB alloc per chunk.
+                let chunk = Bytes::copy_from_slice(&this.buf[..n]);
                 this.buf.clear();
                 Poll::Ready(Some(Ok(Frame::data(chunk))))
             }
@@ -181,7 +210,7 @@ pub(crate) async fn serve(
         return text_response(StatusCode::NOT_FOUND, "not found");
     };
 
-    let Ok(root_canon) = tokio::fs::canonicalize(&cfg.root).await else {
+    let Some(root_canon) = cached_root_canon(&cfg.root).await else {
         return text_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "file server root unavailable",
@@ -588,7 +617,13 @@ async fn select_precompressed(
     req_headers: &HeaderMap,
     hidden_files: bool,
 ) -> Option<(PathBuf, std::fs::Metadata, ContentEncoding)> {
+    if !req_headers.contains_key(http::header::ACCEPT_ENCODING) {
+        return None;
+    }
     let candidates = parse_accept_encoding(req_headers);
+    if candidates.is_empty() {
+        return None;
+    }
     for encoding in candidates {
         let mut os = OsString::from(target_canon.as_os_str());
         os.push(encoding.file_ext());
@@ -868,29 +903,51 @@ fn mime_for_path(path: &Path) -> &'static str {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return "application/octet-stream";
     };
-    match ext.to_ascii_lowercase().as_str() {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" | "mjs" => "application/javascript; charset=utf-8",
-        "json" | "map" => "application/json; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "ico" => "image/x-icon",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "ttf" => "font/ttf",
-        "otf" => "font/otf",
-        "wasm" => "application/wasm",
-        "txt" => "text/plain; charset=utf-8",
-        "xml" => "application/xml; charset=utf-8",
-        "pdf" => "application/pdf",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        _ => "application/octet-stream",
+    let is = |name: &str| ext.eq_ignore_ascii_case(name);
+    if is("html") || is("htm") {
+        "text/html; charset=utf-8"
+    } else if is("css") {
+        "text/css; charset=utf-8"
+    } else if is("js") || is("mjs") {
+        "application/javascript; charset=utf-8"
+    } else if is("json") || is("map") {
+        "application/json; charset=utf-8"
+    } else if is("svg") {
+        "image/svg+xml"
+    } else if is("png") {
+        "image/png"
+    } else if is("jpg") || is("jpeg") {
+        "image/jpeg"
+    } else if is("gif") {
+        "image/gif"
+    } else if is("webp") {
+        "image/webp"
+    } else if is("avif") {
+        "image/avif"
+    } else if is("ico") {
+        "image/x-icon"
+    } else if is("woff") {
+        "font/woff"
+    } else if is("woff2") {
+        "font/woff2"
+    } else if is("ttf") {
+        "font/ttf"
+    } else if is("otf") {
+        "font/otf"
+    } else if is("wasm") {
+        "application/wasm"
+    } else if is("txt") {
+        "text/plain; charset=utf-8"
+    } else if is("xml") {
+        "application/xml; charset=utf-8"
+    } else if is("pdf") {
+        "application/pdf"
+    } else if is("mp4") {
+        "video/mp4"
+    } else if is("webm") {
+        "video/webm"
+    } else {
+        "application/octet-stream"
     }
 }
 

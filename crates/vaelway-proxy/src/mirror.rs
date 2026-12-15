@@ -94,18 +94,27 @@ impl MirrorDispatcher {
     /// plus permit on success; `None` (after recording a drop metric where
     /// applicable) when mirroring is disabled for the route, not sampled,
     /// or saturated. Never blocks and never queues.
+    #[allow(dead_code, reason = "kept as single-call sampling+permit convenience")]
     pub(crate) fn try_begin(
         &self,
         route: &CompiledRoute,
         ctx: MirrorContext,
     ) -> Option<(MirrorContext, OwnedSemaphorePermit)> {
+        let permit = self.try_acquire_permit(route)?;
+        Some((ctx, permit))
+    }
+
+    /// Samples and try-acquires a permit for `route` without building any
+    /// mirror context. Callers build `MirrorContext` only on success, so
+    /// unsampled/saturated requests pay zero header/config cloning.
+    pub(crate) fn try_acquire_permit(&self, route: &CompiledRoute) -> Option<OwnedSemaphorePermit> {
         let config = route.mirror.as_ref()?;
         let state = self.routes.get(&route.name)?;
         if !state.sampled(config.percentage) {
             return None;
         }
         if let Ok(permit) = Arc::clone(&state.semaphore).try_acquire_owned() {
-            Some((ctx, permit))
+            Some(permit)
         } else {
             metrics::counter!(
                 "vaelway_mirror_dropped_total",
@@ -497,5 +506,66 @@ mod tests {
         assert_eq!(out["x-vaelway-mirrored"], "true");
         // Source is untouched.
         assert!(headers.contains_key("authorization"));
+    }
+    #[tokio::test]
+    async fn mirror_tee_abort_releases_permit_without_mirroring() {
+        use std::collections::BTreeMap;
+        use vaelway_core::config::VaelwayConfig;
+        use vaelway_core::snapshot::RuntimeSnapshot;
+        let snapshot = Arc::new(
+            RuntimeSnapshot::compile(
+                "mirror-abort",
+                1,
+                VaelwayConfig::default(),
+                &BTreeMap::new(),
+            )
+            .unwrap(),
+        );
+        let generation = Arc::new(crate::engine::ActiveGeneration::new(
+            snapshot.clone(),
+            crate::l7::CompiledRouter::new(snapshot).unwrap(),
+            Arc::new(crate::health::HealthRegistry::new(Arc::new(
+                RuntimeSnapshot::compile(
+                    "mirror-abort-h",
+                    1,
+                    VaelwayConfig::default(),
+                    &BTreeMap::new(),
+                )
+                .unwrap(),
+            ))),
+        ));
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+        let ctx = MirrorContext::new(
+            generation,
+            TrafficMirrorConfig {
+                service: "shadow".into(),
+                ..TrafficMirrorConfig::default()
+            },
+            Method::POST,
+            "/".into(),
+            HeaderMap::new(),
+            "localhost".into(),
+            "127.0.0.1".parse().unwrap(),
+            (
+                "127.0.0.1:1".parse().unwrap(),
+                "127.0.0.1:2".parse().unwrap(),
+            ),
+        );
+        let frames = vec![Ok::<_, BoxError>(Frame::data(Bytes::from_static(
+            b"partial",
+        )))];
+        let inner = http_body_util::StreamBody::new(futures_util::stream::iter(frames)).boxed();
+        let mut tee = MirrorTeeBody::new(inner, ctx, permit, 1024);
+        // Poll exactly one frame (partial body), then abort by dropping.
+        let first = tee.frame().await.expect("one frame").unwrap();
+        assert_eq!(first.data_ref().map(Bytes::len), Some(7));
+        drop(tee);
+        // Permit must be released (semaphore back to 1) and no shadow sent
+        // (service "shadow" does not exist; abort path drops ctx silently).
+        assert!(
+            Arc::clone(&semaphore).try_acquire_owned().is_ok(),
+            "permit leaked on abort"
+        );
     }
 }

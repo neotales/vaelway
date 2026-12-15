@@ -54,7 +54,7 @@ pub(crate) struct ActiveGeneration {
 }
 
 impl ActiveGeneration {
-    fn new(
+    pub(crate) fn new(
         snapshot: Arc<RuntimeSnapshot>,
         router: CompiledRouter,
         health: Arc<HealthRegistry>,
@@ -535,6 +535,10 @@ impl ProxyEngine {
         else {
             return;
         };
+        // Never pin a stale generation (router/health/client pool) for the
+        // lifetime of a persistent keep-alive / HTTP2 connection; per-request
+        // handling loads the current generation from `active`.
+        drop(generation);
         let io = Box::new(crate::l4::IdleStream::with_timeouts(
             io,
             config.idle_timeout,

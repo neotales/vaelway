@@ -809,4 +809,59 @@ mod tests {
             Some("https://feeds.example/list.txt")
         );
     }
+    #[test]
+    fn concurrent_readers_vs_writers_no_torn_state() {
+        use std::sync::Arc as StdArc;
+        let reg = StdArc::new(IpListRegistry::new());
+        reg.upsert_list("bans", IpListSourceKind::Inline, 100_000, false);
+        reg.upsert_list("api_bans", IpListSourceKind::Api, 100_000, false);
+        let set_a: Vec<IpNet> = vec!["192.0.2.0/24".parse().unwrap()];
+        let set_b: Vec<IpNet> = vec!["198.51.100.0/24".parse().unwrap()];
+        reg.update_compiled("bans", &set_a, None, 1).unwrap();
+        let filter = IpFilterConfig {
+            deny_lists: vec!["bans".into()],
+            ..IpFilterConfig::default()
+        };
+        let mut handles = Vec::new();
+        // Writers: alternate compiled sets, churn API entries, prune.
+        for _ in 0..2 {
+            let reg = reg.clone();
+            let a = set_a.clone();
+            let b = set_b.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..200_u32 {
+                    let _ = reg.update_compiled("bans", if i % 2 == 0 { &a } else { &b }, None, 1);
+                    let cidr: IpNet = format!("203.0.113.{}/32", i % 200).parse().unwrap();
+                    let _ = reg.add_api_entry(
+                        "api_bans",
+                        ApiIpEntry {
+                            cidr,
+                            added_at: 100,
+                            expires_at: Some(150),
+                            reason: None,
+                        },
+                    );
+                    let _ = reg.remove_api_entry("api_bans", cidr);
+                    let _ = reg.prune_expired_api_entries(200);
+                }
+            }));
+        }
+        // Readers: filter evaluation must never panic or tear.
+        for _ in 0..4 {
+            let reg = reg.clone();
+            let filter = filter.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..500 {
+                    let _ = reg.matches_filter(&filter, "192.0.2.9".parse().unwrap());
+                    let _ = reg.contains_in_list("bans", "198.51.100.9".parse().unwrap());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        reg.update_compiled("bans", &set_a, None, 9).unwrap();
+        assert!(reg.contains_in_list("bans", "192.0.2.9".parse().unwrap()));
+        assert!(!reg.contains_in_list("bans", "198.51.100.9".parse().unwrap()));
+    }
 }

@@ -212,7 +212,7 @@ fn parse_v1_buffered(
     Ok(None)
 }
 
-fn parse_v2_buffered(
+pub(crate) fn parse_v2_buffered(
     buf: &[u8],
     socket_peer: SocketAddr,
     socket_local: SocketAddr,

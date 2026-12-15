@@ -8,7 +8,7 @@ use std::io::Write as _;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http::{HeaderMap, HeaderValue, Method, Response};
@@ -161,6 +161,9 @@ fn known_content_length(headers: &HeaderMap, body: &ProxyBody) -> Option<u64> {
 }
 
 fn weaken_etags(headers: &mut HeaderMap) {
+    if !headers.contains_key(http::header::ETAG) {
+        return;
+    }
     let replacements: Vec<HeaderValue> = headers
         .get_all(http::header::ETAG)
         .iter()
@@ -227,12 +230,18 @@ impl Encoder {
             Self::Gzip(encoder) => {
                 encoder.write_all(data)?;
                 encoder.flush()?;
-                Ok(Bytes::from(std::mem::take(encoder.get_mut())))
+                let taken = std::mem::take(encoder.get_mut());
+                let cap = taken.capacity().min(256 * 1024);
+                *encoder.get_mut() = Vec::with_capacity(cap);
+                Ok(Bytes::from(taken))
             }
             Self::Brotli(writer) => {
                 writer.write_all(data)?;
                 writer.flush()?;
-                Ok(Bytes::from(std::mem::take(writer.get_mut())))
+                let taken = std::mem::take(writer.get_mut());
+                let cap = taken.capacity().min(256 * 1024);
+                *writer.get_mut() = Vec::with_capacity(cap);
+                Ok(Bytes::from(taken))
             }
             Self::Zstd {
                 level,
@@ -244,41 +253,33 @@ impl Encoder {
                 compressor.set_drain(&mut *out);
                 compressor.compress();
                 *emitted_frame = true;
-                Ok(Bytes::from(std::mem::take(out)))
+                let taken = std::mem::take(out);
+                let cap = taken.capacity().min(256 * 1024);
+                *out = Vec::with_capacity(cap);
+                Ok(Bytes::from(taken))
             }
         }
     }
 
     /// Finalizes the stream; returns any trailing compressed bytes.
-    fn finish(&mut self) -> Result<Bytes, BoxError> {
+    fn finish(self) -> Result<Bytes, BoxError> {
         match self {
-            Self::Gzip(encoder) => {
-                let encoder =
-                    std::mem::replace(encoder, GzEncoder::new(Vec::new(), Compression::new(4)));
-                Ok(Bytes::from(encoder.finish()?))
-            }
-            Self::Brotli(writer) => {
-                let writer = std::mem::replace(
-                    &mut **writer,
-                    brotli::CompressorWriter::new(Vec::new(), 4096, 4, 20),
-                );
-                Ok(Bytes::from(writer.finish()?))
-            }
+            Self::Gzip(encoder) => Ok(Bytes::from(encoder.finish()?)),
+            Self::Brotli(writer) => Ok(Bytes::from(writer.finish()?)),
             Self::Zstd {
                 level,
-                out,
+                mut out,
                 emitted_frame,
             } => {
-                if *emitted_frame {
+                if emitted_frame {
                     Ok(Bytes::new())
                 } else {
-                    *emitted_frame = true;
                     let empty: &[u8] = &[];
-                    let mut compressor = ruzstd::encoding::FrameCompressor::new(*level);
+                    let mut compressor = ruzstd::encoding::FrameCompressor::new(level);
                     compressor.set_source(empty);
-                    compressor.set_drain(&mut *out);
+                    compressor.set_drain(&mut out);
                     compressor.compress();
-                    Ok(Bytes::from(std::mem::take(out)))
+                    Ok(Bytes::from(out))
                 }
             }
         }
@@ -288,8 +289,8 @@ impl Encoder {
 /// Streaming compression wrapper around the inner proxy body.
 struct CompressBody {
     inner: ProxyBody,
-    encoder: Encoder,
-    pending: BytesMut,
+    encoder: Option<Encoder>,
+    pending: Option<Bytes>,
     pending_trailers: Option<HeaderMap>,
     finalized: bool,
 }
@@ -304,8 +305,12 @@ impl Body for CompressBody {
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let this = self.get_mut();
         loop {
-            if !this.pending.is_empty() {
-                return Poll::Ready(Some(Ok(Frame::data(this.pending.split().freeze()))));
+            if let Some(bytes) = this.pending.take() {
+                if bytes.is_empty() {
+                    // fall through to produce/finish more output
+                } else {
+                    return Poll::Ready(Some(Ok(Frame::data(bytes))));
+                }
             }
             if this.finalized {
                 if let Some(trailers) = this.pending_trailers.take() {
@@ -317,9 +322,13 @@ impl Body for CompressBody {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
                 Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
-                    Ok(data) => match this.encoder.feed(&data) {
+                    Ok(data) => match this
+                        .encoder
+                        .as_mut()
+                        .map_or(Ok(Bytes::new()), |e| e.feed(&data))
+                    {
                         Ok(bytes) => {
-                            this.pending.extend_from_slice(&bytes);
+                            this.pending = Some(bytes);
                         }
                         Err(error) => return Poll::Ready(Some(Err(error))),
                     },
@@ -327,16 +336,24 @@ impl Body for CompressBody {
                         if let Ok(trailers) = frame.into_trailers() {
                             this.pending_trailers = Some(trailers);
                         }
-                        match this.encoder.finish() {
-                            Ok(bytes) => this.pending.extend_from_slice(&bytes),
+                        match this
+                            .encoder
+                            .take()
+                            .map_or(Ok(Bytes::new()), Encoder::finish)
+                        {
+                            Ok(bytes) => this.pending = Some(bytes),
                             Err(error) => return Poll::Ready(Some(Err(error))),
                         }
                         this.finalized = true;
                     }
                 },
                 Poll::Ready(None) => {
-                    match this.encoder.finish() {
-                        Ok(bytes) => this.pending.extend_from_slice(&bytes),
+                    match this
+                        .encoder
+                        .take()
+                        .map_or(Ok(Bytes::new()), Encoder::finish)
+                    {
+                        Ok(bytes) => this.pending = Some(bytes),
                         Err(error) => return Poll::Ready(Some(Err(error))),
                     }
                     this.finalized = true;
@@ -350,7 +367,7 @@ impl Body for CompressBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.finalized && self.pending.is_empty() && self.pending_trailers.is_none()
+        self.finalized && self.pending.is_none() && self.pending_trailers.is_none()
     }
 }
 
@@ -370,7 +387,12 @@ pub(crate) fn apply(
         return;
     }
     let status = response.status().as_u16();
-    if (100..200).contains(&status) || matches!(status, 204 | 206 | 304) {
+    if status == 304 {
+        // A 304 must carry the Vary the corresponding 200 would have sent.
+        crate::cors::append_vary(response.headers_mut(), &["Accept-Encoding"]);
+        return;
+    }
+    if (100..200).contains(&status) || matches!(status, 204 | 206) {
         return;
     }
     let headers = response.headers();
@@ -413,8 +435,8 @@ pub(crate) fn apply(
     let inner = std::mem::replace(response.body_mut(), empty_body());
     *response.body_mut() = CompressBody {
         inner,
-        encoder,
-        pending: BytesMut::new(),
+        encoder: Some(encoder),
+        pending: None,
         pending_trailers: None,
         finalized: false,
     }

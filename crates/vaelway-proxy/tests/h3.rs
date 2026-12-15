@@ -696,3 +696,81 @@ async fn http3_hot_reload_tls_client_cert_updates_live_endpoint() {
     harness.shutdown().await;
     backend_task.abort();
 }
+
+#[tokio::test]
+async fn http3_persistent_connection_survives_reload_and_saturated_mirror() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    // Sleeping shadow: accepts, stalls 5s per connection.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let shadow_addr = listener.local_addr().unwrap();
+    let shadow = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    let (backend_addr, backend_task) = common::backend().await;
+    let mut config = base_config(backend_addr, None, false);
+    config.services.insert(
+        "shadow".into(),
+        ServiceConfig {
+            upstreams: vec![UpstreamConfig {
+                address: shadow_addr.to_string(),
+                ..UpstreamConfig::default()
+            }],
+            ..ServiceConfig::default()
+        },
+    );
+    config.routes.get_mut("app").unwrap().mirror =
+        Some(vaelway_core::config::TrafficMirrorConfig {
+            service: "shadow".into(),
+            percentage: 100.0,
+            max_in_flight: 1,
+            timeout: Duration::from_millis(200).into(),
+            max_body_bytes: vaelway_core::types::ConfigByteSize::from_bytes(65_536),
+            ..Default::default()
+        });
+    let harness = start(config.clone()).await;
+    let (_endpoint, _conn, mut sender) = connect_h3_conn(harness.udp_addr).await;
+
+    let (status, headers, body) = h3_request(&mut sender, "GET", "/", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("alt-svc"), "H3 must not send alt-svc");
+    assert!(!body.is_empty());
+
+    // Live reload on the persistent QUIC connection.
+    let snap2 = Arc::new(
+        RuntimeSnapshot::compile(
+            "h3-test",
+            2,
+            config.clone(),
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap(),
+    );
+    harness.engine.apply_snapshot(snap2).unwrap();
+
+    // Saturated mirror (1 permit, sleeping shadow) must not stall H3 streams.
+    let (status, headers, body) = tokio::time::timeout(
+        Duration::from_secs(3),
+        h3_request(&mut sender, "GET", "/", &[], &[]),
+    )
+    .await
+    .expect("H3 request stalled under saturated mirror");
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("alt-svc"));
+    assert!(!body.is_empty());
+
+    harness.shutdown().await;
+    backend_task.abort();
+    shadow.abort();
+}

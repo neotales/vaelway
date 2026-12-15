@@ -169,6 +169,8 @@ pub struct CompiledRoute {
     pub rate_limit: Option<RateLimitConfig>,
     /// Optional Ed25519 JWT/JWKS verification policy.
     pub jwt_auth: Option<JwtAuthConfig>,
+    /// Shared allocation of `jwt_auth` for zero-clone verifier construction on the hot path.
+    pub jwt_auth_arc: Option<std::sync::Arc<JwtAuthConfig>>,
     /// Optional OIDC Authorization Code + PKCE policy (hot-reloadable).
     pub oidc: Option<crate::config::OidcConfig>,
     /// Optional client CIDR allow/deny filter.
@@ -403,6 +405,10 @@ fn compile_services(
     Ok(compiled)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered host/route compilation kept together for review"
+)]
 fn compile_http_hosts(config: &VaelwayConfig) -> Result<CompiledHttpHosts, VaelwayError> {
     let mut exact: BTreeMap<String, CompiledHostBucket> = BTreeMap::new();
     let mut wildcard_map: BTreeMap<String, CompiledHostBucket> = BTreeMap::new();
@@ -451,6 +457,7 @@ fn compile_http_hosts(config: &VaelwayConfig) -> Result<CompiledHttpHosts, Vaelw
             retry: route.retry.clone(),
             rate_limit: route.rate_limit.clone(),
             jwt_auth: route.jwt_auth.clone(),
+            jwt_auth_arc: route.jwt_auth.clone().map(std::sync::Arc::new),
             oidc: route.oidc.clone(),
             ip_filter: route.ip_filter.clone(),
             max_body_bytes: route
