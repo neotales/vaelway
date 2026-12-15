@@ -1393,6 +1393,15 @@ async fn dispatch(
     }
     hop_headers(request.headers_mut(), upgrade, &protected);
     request.headers_mut().remove("expect");
+    // Capture trusted X-Forwarded-Proto before forwarded rewriting overwrites it.
+    let forwarded_proto_https = header(request.headers(), "x-forwarded-proto")
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+        && is_trusted_hop(
+            normalize_ip(peer.ip()),
+            &snapshot.trusted_proxies,
+            &snapshot.trusted_proxies_lists,
+            &engine.ip_lists,
+        );
     let ip = forwarded_headers_with_lists(
         request.headers_mut(),
         peer.ip(),
@@ -1446,6 +1455,7 @@ async fn dispatch(
         wall,
         protocol,
         alt_svc,
+        forwarded_proto_https,
     )
     .await?;
     res.extensions_mut().insert(ApplyCors);
@@ -1474,6 +1484,7 @@ async fn dispatch_post_cors(
     wall: SystemTime,
     protocol: &str,
     alt_svc: Option<&str>,
+    forwarded_proto_https: bool,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let snapshot = &generation.snapshot;
     let tls = listener.tls;
@@ -1485,8 +1496,21 @@ async fn dispatch_post_cors(
         return Ok(res);
     }
     // Step 4i: OIDC (after jwt_auth inside security_after_ip_filter, before forward_auth).
+    let cookie_secure = tls
+        || route
+            .oidc
+            .as_ref()
+            .is_some_and(|c| c.redirect_url.starts_with("https://"))
+        || forwarded_proto_https;
     if route.oidc.as_ref().is_some_and(|c| c.enabled)
-        && let Some(res) = oidc_step(&engine.middleware, route, &mut request, &path, tls).await
+        && let Some(res) = oidc_step(
+            &engine.middleware,
+            route,
+            &mut request,
+            &path,
+            cookie_secure,
+        )
+        .await
     {
         return Ok(res);
     }
@@ -1972,7 +1996,7 @@ async fn oidc_step(
     route: &CompiledRoute,
     request: &mut Request<ProxyBody>,
     path: &str,
-    tls: bool,
+    cookie_secure: bool,
 ) -> Option<Response<ProxyBody>> {
     let config = route.oidc.as_ref().filter(|c| c.enabled)?;
     // Unconditionally strip spoofable forwarded identity headers first.
@@ -2011,13 +2035,13 @@ async fn oidc_step(
                             config,
                             "session",
                             &outcome.session_cookie_value,
-                            tls,
+                            cookie_secure,
                             max_age,
                         ),
                     );
                     append_set_cookie(
                         &mut res,
-                        &client.build_clear_cookie_header(config, "tx", tls),
+                        &client.build_clear_cookie_header(config, "tx", cookie_secure),
                     );
                     res
                 }
@@ -2071,7 +2095,7 @@ async fn oidc_step(
                         config,
                         "tx",
                         &start.tx_cookie_value,
-                        tls,
+                        cookie_secure,
                         u64::try_from(vaelway_tls::oidc::TX_TTL_SECS).unwrap_or(300),
                     ),
                 );

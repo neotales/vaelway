@@ -175,7 +175,8 @@ fn schema_defs_scalars_and_listeners() -> Value {
                 "max_idle_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "30s" },
                 "enable_0rtt": { "type": "boolean", "default": false },
                 "require_retry_token": { "type": "boolean", "default": false },
-                "max_incoming": { "type": "integer", "minimum": 1, "default": 4096 }
+                "max_incoming": { "type": "integer", "minimum": 1, "default": 4096 },
+                "max_header_list_size": { "$ref": "#/$defs/ConfigByteSize", "default": "64kib" }
             }
         },
         "ProxyProtocolVersion": {
@@ -801,7 +802,7 @@ fn schema_defs_tls() -> Value {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "enabled": { "type": "boolean", "default": false },
+                "enabled": { "type": "boolean", "default": true },
                 "ask_url": { "type": ["string", "null"], "default": null },
                 "allowed_domain_suffixes": { "type": "array", "items": { "type": "string" }, "default": [] },
                 "allow_insecure_http": { "type": "boolean", "default": false },

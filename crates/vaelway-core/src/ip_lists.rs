@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::IpFilterConfig;
 use crate::error::VaelwayError;
-use crate::ip_matcher::{CompiledIpList, ip_matches_net, normalize_ip_net};
+use crate::ip_matcher::{CompiledIpList, ip_matches_net, is_catch_all_net, normalize_ip_net};
 
 /// Origin kind of a named IP list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,11 +374,7 @@ impl IpListRegistry {
                 meta.max_entries
             )));
         }
-        if !meta.allow_catch_all
-            && cidrs
-                .iter()
-                .any(|net| normalize_ip_net(*net).prefix_len() == 0)
-        {
+        if !meta.allow_catch_all && cidrs.iter().any(|net| is_catch_all_net(*net)) {
             return Err(VaelwayError::Config(format!(
                 "ip_list '{name}' contains catch-all /0 CIDR without allow_catch_all = true"
             )));
@@ -500,7 +496,7 @@ impl IpListRegistry {
         }
 
         entry.cidr = normalize_ip_net(entry.cidr);
-        if entry.cidr.prefix_len() == 0 && !meta.allow_catch_all {
+        if is_catch_all_net(entry.cidr) && !meta.allow_catch_all {
             return Err(VaelwayError::Config(format!(
                 "ip_list '{name}' rejects catch-all /0 CIDR without allow_catch_all = true"
             )));
@@ -749,6 +745,34 @@ mod tests {
         reg.update_compiled("permissive", &[mapped_all], None, 1)
             .unwrap();
         assert!(reg.contains_in_list("permissive", "192.0.2.5".parse().unwrap()));
+    }
+
+    #[test]
+    fn wide_ipv6_catch_all_rejected_in_update_compiled_and_api_entry() {
+        let reg = IpListRegistry::new();
+        reg.upsert_list("strict", IpListSourceKind::Inline, 10, false);
+        reg.upsert_list("permissive", IpListSourceKind::Inline, 10, true);
+        reg.upsert_list("bans_strict", IpListSourceKind::Api, 10, false);
+        reg.upsert_list("bans_permissive", IpListSourceKind::Api, 10, true);
+        for cidr in ["::/95", "::ffff:0:0/95", "::/1"] {
+            let net: IpNet = cidr.parse().unwrap();
+            assert!(
+                reg.update_compiled("strict", &[net], None, 1).is_err(),
+                "{cidr}"
+            );
+            reg.update_compiled("permissive", &[net], None, 1).unwrap();
+            let entry = ApiIpEntry {
+                cidr: net,
+                added_at: 1,
+                expires_at: None,
+                reason: None,
+            };
+            assert!(
+                reg.add_api_entry("bans_strict", entry.clone()).is_err(),
+                "{cidr} api"
+            );
+            reg.add_api_entry("bans_permissive", entry).unwrap();
+        }
     }
 
     #[test]

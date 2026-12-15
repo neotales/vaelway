@@ -239,11 +239,12 @@ pub(crate) async fn oidc_callback(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let ttl = (outcome.session.exp - now).clamp(1, 30 * 86_400);
-    let Ok((token, _claims)) =
-        state
-            .sessions
-            .issue_oidc(subject.clone(), outcome.groups.clone(), ttl)
-    else {
+    let Ok((token, _claims)) = state.sessions.issue_oidc(
+        subject.clone(),
+        outcome.groups.clone(),
+        ttl,
+        &session::oidc_credential_tag(&config),
+    ) else {
         audit(&state, "auth.login_oidc", None, peer_ip, false).await;
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -294,14 +295,17 @@ pub(crate) async fn logout(
         )
         .await;
     }
-    Ok((
-        [(
-            header::SET_COOKIE,
-            "vaelway_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
-        )],
-        Json(json!({"ok": true})),
-    )
-        .into_response())
+    let secure = request_is_https(
+        &state,
+        request.headers(),
+        request.uri(),
+        auth::peer_addr(&request),
+    );
+    let cookie = format!(
+        "vaelway_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}",
+        if secure { "; Secure" } else { "" }
+    );
+    Ok(([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response())
 }
 
 async fn audit(

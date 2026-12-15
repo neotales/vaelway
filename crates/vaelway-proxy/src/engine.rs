@@ -98,6 +98,7 @@ pub struct ProxyEngine {
     started: Instant,
     listeners: Mutex<Vec<Arc<ListenerState>>>,
     udp_addrs: Mutex<std::collections::BTreeMap<String, std::net::SocketAddr>>,
+    h3_endpoints: Mutex<std::collections::BTreeMap<String, (quinn::Endpoint, CompiledListener)>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     tunnels: Mutex<Vec<JoinHandle<()>>>,
     shutdown: Mutex<Option<watch::Receiver<bool>>>,
@@ -151,6 +152,7 @@ impl ProxyEngine {
             started: Instant::now(),
             listeners: Mutex::new(Vec::new()),
             udp_addrs: Mutex::new(std::collections::BTreeMap::new()),
+            h3_endpoints: Mutex::new(std::collections::BTreeMap::new()),
             workers: Mutex::new(Vec::new()),
             tunnels: Mutex::new(Vec::new()),
             shutdown: Mutex::new(None),
@@ -221,12 +223,58 @@ impl ProxyEngine {
             .apply_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // Rebuild QUIC server configs (e.g. new mTLS requirements) before
+        // publishing, so a build failure leaves the old generation intact.
+        let mut h3_updates: Vec<(
+            quinn::Endpoint,
+            Option<quinn::ServerConfig>,
+            CompiledListener,
+        )> = Vec::new();
+        {
+            let handles = self
+                .h3_endpoints
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (name, (endpoint, old)) in handles.iter() {
+                let listener = snapshot.listeners.iter().find(|l| &l.name == name);
+                let (server_config, new_listener) =
+                    match listener.and_then(|l| l.http3.as_ref().filter(|h| h.enabled)) {
+                        Some(http3) => (
+                            Some(crate::h3::build_server_config(
+                                &self.resolver,
+                                &snapshot.config.tls,
+                                http3,
+                            )?),
+                            listener.cloned(),
+                        ),
+                        None => (None, listener.cloned()),
+                    };
+                if let Some(new_listener) = new_listener {
+                    h3_updates.push((endpoint.clone(), server_config, new_listener));
+                } else {
+                    h3_updates.push((endpoint.clone(), None, old.clone()));
+                }
+            }
+        }
         let health = Arc::new(self.active.load().health.fork(snapshot.clone()));
         self.active.store(Arc::new(ActiveGeneration::new(
             snapshot,
             router,
             health.clone(),
         )));
+        {
+            let mut handles = self
+                .h3_endpoints
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (endpoint, server_config, new_listener) in &h3_updates {
+                endpoint.set_server_config(server_config.clone());
+                handles.insert(
+                    new_listener.name.clone(),
+                    (endpoint.clone(), new_listener.clone()),
+                );
+            }
+        }
         self.health.follow(&health);
         self.health.sync_probes();
         Ok(())
@@ -270,6 +318,10 @@ impl ProxyEngine {
                     http3,
                     udp_bind,
                 )?;
+                self.h3_endpoints
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(config.name.clone(), (endpoint.clone(), config.clone()));
                 http3_endpoint = Some((endpoint, udp_addr));
             }
             // Precompute Alt-Svc once per listener from the actual UDP bind.

@@ -397,9 +397,13 @@ pub(crate) async fn authenticate_request(
             .verify(token)
             .ok_or(AuthFailure::Unauthorized)?;
         if claims.auth_source == "oidc" {
-            // OIDC-backed session: no admin.users entry required, but the
-            // distinct OIDC credential tag must still match.
-            if !state.sessions.credentials_match(&claims, "oidc") {
+            let Some(oidc) = state.config.oidc.as_ref().filter(|o| o.enabled) else {
+                return Err(AuthFailure::Unauthorized);
+            };
+            if !state
+                .sessions
+                .credentials_match(&claims, &crate::session::oidc_credential_tag(oidc))
+            {
                 return Err(AuthFailure::Unauthorized);
             }
             if let Some(oidc) = &state.config.oidc

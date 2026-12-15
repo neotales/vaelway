@@ -2469,6 +2469,7 @@ async fn oidc_admin_login_flow_issues_session_and_audits() {
 
     let admin = AdminConfig {
         enabled: true,
+        session_secret: Some(SecretString::new("persistent-session-secret-for-test")),
         oidc: Some(OidcConfig {
             issuer: issuer.clone(),
             client_id: "test-client".to_owned(),
@@ -2481,6 +2482,7 @@ async fn oidc_admin_login_flow_issues_session_and_audits() {
         }),
         ..AdminConfig::default()
     };
+    let admin_template = admin.clone();
     let harness = Harness::start(
         false,
         admin,
@@ -2581,5 +2583,83 @@ async fn oidc_admin_login_flow_issues_session_and_audits() {
     assert!(audit_text.contains("auth.login_oidc"), "{audit_text}");
 
     harness.shutdown().await;
+
+    // MED-01: the same session cookie (persistent session_secret) must be
+    // rejected after restart when admin.oidc is removed, disabled, or its
+    // issuer/client_id/groups_claim changes; accepted unchanged.
+    let dash = DashboardConfig {
+        enabled: false,
+        ..DashboardConfig::default()
+    };
+    let with_bearer = |mut a: AdminConfig| {
+        a.bearer_tokens = vec![SecretString::new("super-secret-token")];
+        a
+    };
+    // Positive control: identical config still accepts the cookie.
+    {
+        let h2 = Harness::start(false, admin_template.clone(), dash.clone()).await;
+        let st = client
+            .get(format!("{}/api/v1/status", h2.base))
+            .header("cookie", &session_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            st.status(),
+            200,
+            "unchanged oidc config must accept session"
+        );
+        h2.shutdown().await;
+    }
+    let oidc_base = admin_template.oidc.clone().unwrap();
+    let variants: Vec<AdminConfig> = vec![
+        with_bearer(AdminConfig {
+            oidc: None,
+            ..admin_template.clone()
+        }),
+        with_bearer(AdminConfig {
+            oidc: Some(OidcConfig {
+                enabled: false,
+                ..oidc_base.clone()
+            }),
+            ..admin_template.clone()
+        }),
+        with_bearer(AdminConfig {
+            oidc: Some(OidcConfig {
+                issuer: "http://127.0.0.1:9".into(),
+                ..oidc_base.clone()
+            }),
+            ..admin_template.clone()
+        }),
+        with_bearer(AdminConfig {
+            oidc: Some(OidcConfig {
+                client_id: "other-client".into(),
+                ..oidc_base.clone()
+            }),
+            ..admin_template.clone()
+        }),
+        with_bearer(AdminConfig {
+            oidc: Some(OidcConfig {
+                groups_claim: "roles".into(),
+                ..oidc_base
+            }),
+            ..admin_template.clone()
+        }),
+    ];
+    for (idx, variant) in variants.into_iter().enumerate() {
+        let h2 = Harness::start(false, variant, dash.clone()).await;
+        let st = client
+            .get(format!("{}/api/v1/status", h2.base))
+            .header("cookie", &session_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            st.status(),
+            401,
+            "variant {idx} must reject stale oidc session"
+        );
+        h2.shutdown().await;
+    }
     drop(server);
 }

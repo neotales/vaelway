@@ -36,6 +36,21 @@ pub(crate) struct Claims {
     pub auth_source: String,
 }
 
+/// SHA-256 hex tag binding an OIDC session to `(issuer, client_id, groups_claim)`.
+pub(crate) fn oidc_credential_tag(oidc: &vaelway_core::config::OidcConfig) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(oidc.issuer.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(oidc.client_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(oidc.groups_claim.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 pub(crate) struct Sessions {
     key: Zeroizing<[u8; 32]>,
     pub dummy_hash: String,
@@ -78,8 +93,9 @@ impl Sessions {
         sub: String,
         roles: Vec<String>,
         ttl: i64,
+        cred_tag: &str,
     ) -> Result<(String, Claims), VaelwayError> {
-        self.issue_with_source(sub, roles, ttl, "oidc", "oidc")
+        self.issue_with_source(sub, roles, ttl, cred_tag, "oidc")
     }
 
     fn issue_with_source(
@@ -178,7 +194,16 @@ impl Sessions {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         attempts.retain(|_, (start, _)| now - *start < 60);
         if !attempts.contains_key(&peer) && attempts.len() >= CAPACITY {
-            return false;
+            // Evict the oldest window instead of globally denying new peers.
+            if let Some(oldest) = attempts
+                .iter()
+                .min_by_key(|(_, (start, _))| *start)
+                .map(|(key, _)| *key)
+            {
+                attempts.remove(&oldest);
+            } else {
+                return false;
+            }
         }
         let (_, count) = attempts.entry(peer).or_insert((now, 0));
         if *count >= 10 {
@@ -252,6 +277,48 @@ mod tests {
     }
 
     #[test]
+    fn oidc_credential_tag_binds_issuer_client_and_groups_claim() {
+        use vaelway_core::config::OidcConfig;
+        let base = OidcConfig {
+            issuer: "https://issuer-a.example".into(),
+            client_id: "client-a".into(),
+            groups_claim: "groups".into(),
+            ..OidcConfig::default()
+        };
+        let tag = oidc_credential_tag(&base);
+        assert_eq!(tag.len(), 64);
+        for mutated in [
+            OidcConfig {
+                issuer: "https://issuer-b.example".into(),
+                ..base.clone()
+            },
+            OidcConfig {
+                client_id: "client-b".into(),
+                ..base.clone()
+            },
+            OidcConfig {
+                groups_claim: "roles".into(),
+                ..base.clone()
+            },
+        ] {
+            assert_ne!(oidc_credential_tag(&mutated), tag);
+        }
+        let sessions = Sessions::new(&AdminConfig::default()).unwrap();
+        let (_token, claims) = sessions
+            .issue_oidc("user@example.com".into(), vec![], 60, &tag)
+            .unwrap();
+        assert!(sessions.credentials_match(&claims, &tag));
+        assert!(!sessions.credentials_match(
+            &claims,
+            &oidc_credential_tag(&OidcConfig {
+                client_id: "other".into(),
+                ..base
+            })
+        ));
+        assert!(!sessions.credentials_match(&claims, "oidc"));
+    }
+
+    #[test]
     fn login_limiter_is_per_peer_bounded_and_prunes_old_windows() {
         let sessions = Sessions::new(&AdminConfig::default()).unwrap();
         let peer = Some("127.0.0.1".parse().unwrap());
@@ -275,7 +342,7 @@ mod tests {
                 attempts.insert(Some(IpAddr::V6(ip)), (now, 1));
             }
         }
-        assert!(!sessions.allow_login(peer));
+        assert!(sessions.allow_login(peer));
         assert_eq!(sessions.attempts.lock().unwrap().len(), CAPACITY);
     }
 }

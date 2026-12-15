@@ -616,3 +616,83 @@ async fn http3_upstream_body_reset_yields_stream_error_not_clean_eof() {
     harness.shutdown().await;
     backend_task.abort();
 }
+
+#[tokio::test]
+async fn http3_oversized_headers_rejected_by_max_header_list_size() {
+    let (backend_addr, backend_task) = common::backend().await;
+    let mut cfg = base_config(backend_addr, None, false);
+    cfg.listeners
+        .get_mut("web")
+        .unwrap()
+        .http3
+        .as_mut()
+        .unwrap()
+        .max_header_list_size = vaelway_core::types::ConfigByteSize::from_bytes(1024);
+    let harness = start(cfg).await;
+    let (_endpoint, mut sender) = connect_h3(harness.udp_addr).await;
+    let big = "x".repeat(4096);
+    let req = Request::builder()
+        .method("GET")
+        .uri("https://localhost/echo")
+        .version(http::Version::HTTP_3)
+        .header("x-big", big)
+        .body(())
+        .unwrap();
+    let mut stream = sender.send_request(req).await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(3), stream.recv_response())
+        .await
+        .expect("oversized-header request timed out instead of being rejected");
+    if let Ok(resp) = outcome {
+        assert_ne!(
+            resp.status(),
+            StatusCode::OK,
+            "oversized headers must not succeed"
+        );
+    }
+    harness.shutdown().await;
+    backend_task.abort();
+}
+
+#[tokio::test]
+async fn http3_hot_reload_tls_client_cert_updates_live_endpoint() {
+    let (backend_addr, backend_task) = common::backend().await;
+    let harness = start(base_config(backend_addr, None, false)).await;
+    // Baseline: unauthenticated QUIC connects.
+    let (_ep, _conn, _sender) = connect_h3_conn(harness.udp_addr).await;
+
+    // Client CA file for mTLS reload.
+    let dir = tempfile::tempdir().unwrap();
+    let ca = vaelway_tls::DevCa::generate_self_signed(&["client-ca".to_owned()], 1).unwrap();
+    let ca_path = dir.path().join("client-ca.pem");
+    std::fs::write(&ca_path, &ca.cert_chain_pem).unwrap();
+
+    let mut cfg = harness.engine.snapshot().config.clone();
+    cfg.tls.client_ca_pem = Some(ca_path);
+    cfg.tls.require_client_cert = true;
+    let snapshot = Arc::new(
+        RuntimeSnapshot::compile("h3-reload", 2, cfg, &std::collections::BTreeMap::new()).unwrap(),
+    );
+    harness.engine.apply_snapshot(snapshot).unwrap();
+
+    // New unauthenticated QUIC connections must now fail.
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let connecting = endpoint
+        .connect_with(quic_client_config(), harness.udp_addr, "localhost")
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), connecting).await;
+    // Quinn may complete the transport handshake before the client-cert
+    // failure surfaces; the connection must still be unusable promptly.
+    let rejected = match result {
+        Ok(Ok(conn)) => {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            conn.close_reason().is_some()
+        }
+        _ => true,
+    };
+    assert!(
+        rejected,
+        "unauthenticated QUIC must be rejected after mTLS hot reload"
+    );
+    harness.shutdown().await;
+    backend_task.abort();
+}

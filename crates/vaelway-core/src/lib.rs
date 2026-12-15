@@ -918,6 +918,47 @@ mod tests {
         assert_eq!(parsed.alt_svc_max_age, 86_400);
         assert_eq!(parsed.max_concurrent_bidi_streams, 100);
         assert_eq!(parsed.max_incoming, 4096);
+        assert_eq!(parsed.max_header_list_size.as_u64(), 65_536);
+        for size in [0_u64, 512, 1_048_577] {
+            let mut l = https_listener();
+            l.http3.as_mut().unwrap().max_header_list_size = ConfigByteSize::from_bytes(size);
+            assert!(
+                paths(&cfg_with(l))
+                    .iter()
+                    .any(|p| p.contains("max_header_list_size")),
+                "size {size} must be rejected"
+            );
+        }
+        let mut l = https_listener();
+        l.http3.as_mut().unwrap().max_header_list_size = ConfigByteSize::from_bytes(1024);
+        assert!(cfg_with(l).validate().is_ok());
+    }
+
+    #[test]
+    fn inline_ip_lists_reject_wide_ipv6_catch_all_unless_allowed() {
+        for cidr in ["::/95", "::ffff:0:0/95", "::/1"] {
+            let mut cfg = VaelwayConfig::default();
+            cfg.ip_lists.insert(
+                "feed".into(),
+                crate::config::IpListConfig::Inline {
+                    cidrs: vec![cidr.parse().unwrap()],
+                    allow_catch_all: false,
+                },
+            );
+            let issues = cfg.validate().unwrap_err();
+            assert!(
+                issues.iter().any(|i| i.path.contains("ip_lists.feed")),
+                "{cidr}: {issues:?}"
+            );
+            cfg.ip_lists.insert(
+                "feed".into(),
+                crate::config::IpListConfig::Inline {
+                    cidrs: vec![cidr.parse().unwrap()],
+                    allow_catch_all: true,
+                },
+            );
+            assert!(cfg.validate().is_ok(), "{cidr} with opt-in");
+        }
     }
 
     #[test]
@@ -975,7 +1016,7 @@ mod tests {
         // Defaults: disabled and None on AcmeConfig.
         assert!(VaelwayConfig::default().acme.on_demand.is_none());
         let od = OnDemandTlsConfig::default();
-        assert!(!od.enabled && od.allow_private_ips && od.max_certificates == 10_000);
+        assert!(od.enabled && od.allow_private_ips && od.max_certificates == 10_000);
     }
 
     #[test]

@@ -214,7 +214,8 @@ pub(crate) async fn serve(
 
     let content_type = mime_for_path(&target_canon);
     let (serve_canon, serve_meta, encoding) = if cfg.precompressed {
-        match select_precompressed(&root_canon, &target_canon, req_headers).await {
+        match select_precompressed(&root_canon, &target_canon, req_headers, cfg.hidden_files).await
+        {
             Some((canon, meta, enc)) => (canon, meta, Some(enc)),
             None => (target_canon, target_meta, None),
         }
@@ -401,9 +402,25 @@ fn apply_common_headers(
     if let Some(cc) = cache_control {
         insert_header(headers, &http::header::CACHE_CONTROL, cc);
     }
+    if !headers.contains_key(http::header::X_CONTENT_TYPE_OPTIONS) {
+        headers.insert(
+            http::header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+    }
     if precompressed {
         crate::cors::append_vary(headers, &["Accept-Encoding"]);
     }
+}
+
+fn has_hidden_component(root: &Path, canon: &Path) -> bool {
+    canon.strip_prefix(root).is_ok_and(|rel| {
+        rel.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.starts_with('.') && s != ".")
+        })
+    })
 }
 
 fn parse_relative_segments(
@@ -492,6 +509,9 @@ async fn resolve_target(
     if !canon.starts_with(root_canon) {
         return ResolveOutcome::Rejected;
     }
+    if !cfg.hidden_files && has_hidden_component(root_canon, &canon) {
+        return ResolveOutcome::Rejected;
+    }
 
     let Ok(meta) = tokio::fs::metadata(&canon).await else {
         return ResolveOutcome::NotFound;
@@ -517,7 +537,9 @@ async fn resolve_target(
             let Ok(idx_canon) = tokio::fs::canonicalize(&idx_cand).await else {
                 continue;
             };
-            if !idx_canon.starts_with(root_canon) {
+            if !idx_canon.starts_with(root_canon)
+                || (!cfg.hidden_files && has_hidden_component(root_canon, &idx_canon))
+            {
                 return ResolveOutcome::Rejected;
             }
             if let Ok(idx_meta) = tokio::fs::metadata(&idx_canon).await
@@ -551,7 +573,9 @@ async fn resolve_fallback(
         fb_cand.push(seg);
     }
     let fb_canon = tokio::fs::canonicalize(&fb_cand).await.ok()?;
-    if !fb_canon.starts_with(root_canon) {
+    if !fb_canon.starts_with(root_canon)
+        || (!cfg.hidden_files && has_hidden_component(root_canon, &fb_canon))
+    {
         return None;
     }
     let fb_meta = tokio::fs::metadata(&fb_canon).await.ok()?;
@@ -562,6 +586,7 @@ async fn select_precompressed(
     root_canon: &Path,
     target_canon: &Path,
     req_headers: &HeaderMap,
+    hidden_files: bool,
 ) -> Option<(PathBuf, std::fs::Metadata, ContentEncoding)> {
     let candidates = parse_accept_encoding(req_headers);
     for encoding in candidates {
@@ -571,7 +596,9 @@ async fn select_precompressed(
         let Ok(sidecar_canon) = tokio::fs::canonicalize(&sidecar_cand).await else {
             continue;
         };
-        if !sidecar_canon.starts_with(root_canon) {
+        if !sidecar_canon.starts_with(root_canon)
+            || (!hidden_files && has_hidden_component(root_canon, &sidecar_canon))
+        {
             continue;
         }
         if let Ok(sidecar_meta) = tokio::fs::metadata(&sidecar_canon).await
@@ -1001,6 +1028,28 @@ mod tests {
             parse_relative_segments("/hello%20world.txt", false).unwrap(),
             (vec!["hello world.txt".to_owned()], false)
         );
+    }
+
+    #[tokio::test]
+    async fn symlink_to_dotfile_blocked_and_nosniff_emitted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".secret"), b"topsecret").unwrap();
+        std::fs::write(dir.path().join("hello.txt"), b"hello").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join(".secret"), dir.path().join("link.txt"))
+            .unwrap();
+        let cfg = FileServerConfig {
+            root: dir.path().to_path_buf(),
+            ..FileServerConfig::default()
+        };
+        let ok = serve(&cfg, &Method::GET, &HeaderMap::new(), "/hello.txt").await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers()["x-content-type-options"], "nosniff");
+        #[cfg(unix)]
+        {
+            let blocked = serve(&cfg, &Method::GET, &HeaderMap::new(), "/link.txt").await;
+            assert_eq!(blocked.status(), StatusCode::NOT_FOUND);
+        }
     }
 
     #[test]

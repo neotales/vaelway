@@ -196,6 +196,93 @@ fn aad(cookie_name: &str, purpose: &str) -> Vec<u8> {
     format!("{cookie_name}:{purpose}").into_bytes()
 }
 
+fn aad_bound(cookie_name: &str, purpose: &str, issuer: &str, client_id: &str) -> Vec<u8> {
+    format!("{cookie_name}\0{purpose}\0{issuer}\0{client_id}").into_bytes()
+}
+
+/// Seals `plaintext` bound to AAD including `issuer` and `client_id`.
+pub fn seal_cookie_bound(
+    secret: &str,
+    cookie_name: &str,
+    purpose: &str,
+    issuer: &str,
+    client_id: &str,
+    plaintext: &[u8],
+) -> Result<String, OidcError> {
+    seal_cookie_aad(
+        secret,
+        aad_bound(cookie_name, purpose, issuer, client_id),
+        plaintext,
+    )
+}
+
+/// Opens a cookie sealed by [`seal_cookie_bound`].
+pub fn open_cookie_bound(
+    secret: &str,
+    cookie_name: &str,
+    purpose: &str,
+    issuer: &str,
+    client_id: &str,
+    encoded: &str,
+) -> Result<Vec<u8>, OidcError> {
+    open_cookie_aad(
+        secret,
+        aad_bound(cookie_name, purpose, issuer, client_id),
+        encoded,
+    )
+}
+
+fn seal_cookie_aad(
+    secret: &str,
+    aad_bytes: Vec<u8>,
+    plaintext: &[u8],
+) -> Result<String, OidcError> {
+    let key_bytes = derive_key(secret)?;
+    let key = LessSafeKey::new(
+        UnboundKey::new(&AES_256_GCM, &key_bytes)
+            .map_err(|_| OidcError::unavailable("cookie key derivation failed"))?,
+    );
+    let mut nonce_bytes = [0_u8; 12];
+    getrandom::fill(&mut nonce_bytes)
+        .map_err(|_| OidcError::unavailable("random generation failed"))?;
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut ciphertext = plaintext.to_vec();
+    key.seal_in_place_append_tag(nonce, Aad::from(aad_bytes), &mut ciphertext)
+        .map_err(|_| OidcError::unavailable("cookie sealing failed"))?;
+    let mut out = Vec::with_capacity(12 + ciphertext.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(URL_SAFE_NO_PAD.encode(out))
+}
+
+fn open_cookie_aad(secret: &str, aad_bytes: Vec<u8>, encoded: &str) -> Result<Vec<u8>, OidcError> {
+    if encoded.is_empty() || encoded.len() > 8192 {
+        return Err(OidcError::unauthorized("invalid cookie"));
+    }
+    let raw = URL_SAFE_NO_PAD
+        .decode(encoded.as_bytes())
+        .map_err(|_| OidcError::unauthorized("invalid cookie"))?;
+    if raw.len() <= 12 + 16 {
+        return Err(OidcError::unauthorized("invalid cookie"));
+    }
+    let (nonce_bytes, ciphertext_slice) = raw.split_at(12);
+    let mut ciphertext = ciphertext_slice.to_vec();
+    let mut nonce_arr = [0_u8; 12];
+    nonce_arr.copy_from_slice(nonce_bytes);
+    let key_bytes = derive_key(secret)?;
+    let key = LessSafeKey::new(
+        UnboundKey::new(&AES_256_GCM, &key_bytes)
+            .map_err(|_| OidcError::unavailable("cookie key derivation failed"))?,
+    );
+    let nonce = Nonce::assume_unique_for_key(nonce_arr);
+    let opened_len = key
+        .open_in_place(nonce, Aad::from(aad_bytes), &mut ciphertext)
+        .map_err(|_| OidcError::unauthorized("invalid cookie"))?
+        .len();
+    ciphertext.truncate(opened_len);
+    Ok(ciphertext)
+}
+
 /// Seals `plaintext` as `base64url_nopad(nonce || ciphertext_with_tag)` bound
 /// to AAD `{cookie_name}:{purpose}` (purpose `"tx"` or `"session"`).
 pub fn seal_cookie(
@@ -559,20 +646,24 @@ impl OidcClient {
         };
         let tx_json = serde_json::to_vec(&transaction)
             .map_err(|_| OidcError::unavailable("transaction encoding failed"))?;
-        let mut tx_cookie_value = seal_cookie(
+        let mut tx_cookie_value = seal_cookie_bound(
             config.cookie_secret.expose(),
             &config.cookie_name,
             "tx",
+            &config.issuer,
+            &config.client_id,
             &tx_json,
         )?;
         if tx_cookie_value.len() >= MAX_SESSION_COOKIE_BYTES && transaction.return_to != "/" {
             "/".clone_into(&mut transaction.return_to);
             let tx_json = serde_json::to_vec(&transaction)
                 .map_err(|_| OidcError::unavailable("transaction encoding failed"))?;
-            tx_cookie_value = seal_cookie(
+            tx_cookie_value = seal_cookie_bound(
                 config.cookie_secret.expose(),
                 &config.cookie_name,
                 "tx",
+                &config.issuer,
+                &config.client_id,
                 &tx_json,
             )?;
         }
@@ -618,10 +709,12 @@ impl OidcClient {
         if code.is_empty() {
             return Err(OidcError::unauthorized("missing authorization code"));
         }
-        let tx_bytes = open_cookie(
+        let tx_bytes = open_cookie_bound(
             config.cookie_secret.expose(),
             &config.cookie_name,
             "tx",
+            &config.issuer,
+            &config.client_id,
             tx_cookie_value,
         )?;
         let tx: OidcTransaction = serde_json::from_slice(&tx_bytes)
@@ -729,10 +822,12 @@ impl OidcClient {
         };
         let session_json = serde_json::to_vec(&session)
             .map_err(|_| OidcError::unavailable("session encoding failed"))?;
-        let session_cookie_value = seal_cookie(
+        let session_cookie_value = seal_cookie_bound(
             config.cookie_secret.expose(),
             &config.cookie_name,
             "session",
+            &config.issuer,
+            &config.client_id,
             &session_json,
         )?;
         if session_cookie_value.len() >= MAX_SESSION_COOKIE_BYTES {
@@ -753,10 +848,12 @@ impl OidcClient {
         config: &OidcConfig,
         cookie_value: &str,
     ) -> Result<OidcSession, OidcError> {
-        let bytes = open_cookie(
+        let bytes = open_cookie_bound(
             config.cookie_secret.expose(),
             &config.cookie_name,
             "session",
+            &config.issuer,
+            &config.client_id,
             cookie_value,
         )?;
         let session: OidcSession = serde_json::from_slice(&bytes)
@@ -783,10 +880,12 @@ impl OidcClient {
     ) -> Result<String, OidcError> {
         let json = serde_json::to_vec(session)
             .map_err(|_| OidcError::unavailable("session encoding failed"))?;
-        let value = seal_cookie(
+        let value = seal_cookie_bound(
             config.cookie_secret.expose(),
             &config.cookie_name,
             "session",
+            &config.issuer,
+            &config.client_id,
             &json,
         )?;
         if value.len() >= MAX_SESSION_COOKIE_BYTES {
@@ -827,6 +926,82 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn bound_cookie_aad_binds_issuer_and_client_id() {
+        for purpose in ["session", "tx"] {
+            let sealed = seal_cookie_bound(
+                SECRET,
+                "vaelway_oidc",
+                purpose,
+                "https://issuer-a.example",
+                "client-a",
+                b"hello",
+            )
+            .unwrap();
+            assert!(
+                open_cookie_bound(
+                    SECRET,
+                    "vaelway_oidc",
+                    purpose,
+                    "https://issuer-a.example",
+                    "client-a",
+                    &sealed
+                )
+                .is_ok()
+            );
+            assert!(
+                open_cookie_bound(
+                    SECRET,
+                    "vaelway_oidc",
+                    purpose,
+                    "https://issuer-b.example",
+                    "client-a",
+                    &sealed
+                )
+                .is_err()
+            );
+            assert!(
+                open_cookie_bound(
+                    SECRET,
+                    "vaelway_oidc",
+                    purpose,
+                    "https://issuer-a.example",
+                    "client-b",
+                    &sealed
+                )
+                .is_err()
+            );
+        }
+        // Session-cookie API: sealed under config A fails under config B.
+        let client = OidcClient::default();
+        let base = OidcConfig {
+            issuer: "https://issuer-a.example".to_owned(),
+            client_id: "client-a".to_owned(),
+            cookie_secret: SecretString::new(SECRET),
+            ..OidcConfig::default()
+        };
+        let session = OidcSession {
+            sub: "u".to_owned(),
+            claims: BTreeMap::new(),
+            groups: vec![],
+            exp: now_unix() + 3600,
+            iat: now_unix(),
+        };
+        let value = client.seal_session_cookie(&base, &session).unwrap();
+        for mutated in [
+            OidcConfig {
+                issuer: "https://issuer-b.example".to_owned(),
+                ..base.clone()
+            },
+            OidcConfig {
+                client_id: "client-b".to_owned(),
+                ..base
+            },
+        ] {
+            assert!(client.verify_session_cookie(&mutated, &value).is_err());
+        }
     }
 
     #[test]
@@ -1089,10 +1264,12 @@ mod tests {
                 return_to: "/protected".to_owned(),
                 exp: now_unix() + 300,
             };
-            let tx_value = seal_cookie(
+            let tx_value = seal_cookie_bound(
                 SECRET,
                 &config.cookie_name,
                 "tx",
+                &config.issuer,
+                &config.client_id,
                 &serde_json::to_vec(&tx).unwrap(),
             )
             .unwrap();

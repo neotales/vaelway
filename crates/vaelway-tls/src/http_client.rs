@@ -120,6 +120,12 @@ pub fn validate_outbound_ip(policy: &OutboundPolicy, ip: IpAddr) -> Result<(), S
                 return Err(format!("blocked link-local IPv4 destination {v4}"));
             }
             let octets = v4.octets();
+            if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
+                return Err(format!("blocked benchmarking IPv4 destination {v4}"));
+            }
+            if octets[0] >= 240 {
+                return Err(format!("blocked reserved IPv4 destination {v4}"));
+            }
             let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
             if (v4.is_loopback() || v4.is_private() || is_cgnat) && !policy.allow_private_ips {
                 return Err(format!(
@@ -140,6 +146,24 @@ pub fn validate_outbound_ip(policy: &OutboundPolicy, ip: IpAddr) -> Result<(), S
             }
             if (v6.is_loopback() || v6.is_unique_local()) && !policy.allow_private_ips {
                 return Err(format!("blocked loopback/ULA IPv6 destination {v6}"));
+            }
+            // ::1 was handled above (loopback allowed when allow_private_ips).
+            let segs = v6.segments();
+            let val = u128::from(v6);
+            if !v6.is_loopback() && val < (1_u128 << 32) {
+                return Err(format!("blocked IPv4-compatible IPv6 destination {v6}"));
+            }
+            if segs[0] & 0xffc0 == 0xfec0 {
+                return Err(format!("blocked site-local IPv6 destination {v6}"));
+            }
+            if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6].iter().all(|s| *s == 0) {
+                return Err(format!("blocked NAT64 well-known IPv6 destination {v6}"));
+            }
+            if segs[0] == 0x2002 {
+                return Err(format!("blocked 6to4 IPv6 destination {v6}"));
+            }
+            if segs[0] == 0x2001 && segs[1] == 0 {
+                return Err(format!("blocked Teredo IPv6 destination {v6}"));
             }
             Ok(())
         }
@@ -244,7 +268,10 @@ impl SafeOutboundClient {
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|err| {
-            VaelwayError::Runtime(format!("failed reading outbound response body: {err}"))
+            VaelwayError::Runtime(format!(
+                "failed reading outbound response body: {}",
+                err.without_url()
+            ))
         })? {
             if body.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(VaelwayError::Config(format!(
@@ -369,10 +396,12 @@ impl SafeOutboundClient {
             req = req.header(IF_MODIFIED_SINCE, last_modified);
         }
 
-        let response = req
-            .send()
-            .await
-            .map_err(|err| VaelwayError::Runtime(format!("outbound HTTP request failed: {err}")))?;
+        let response = req.send().await.map_err(|err| {
+            VaelwayError::Runtime(format!(
+                "outbound HTTP request failed: {}",
+                err.without_url()
+            ))
+        })?;
 
         let resp_etag = response
             .headers()
@@ -455,6 +484,41 @@ mod tests {
                 "{blocked} must be blocked under default policy"
             );
         }
+
+        for blocked in [
+            "fec0::1",
+            "::2",
+            "::192.0.2.1",
+            "64:ff9b::192.0.2.1",
+            "2002::1",
+            "2001::1",
+            "198.18.0.1",
+            "198.19.255.1",
+            "240.0.0.1",
+            "255.255.255.254",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                validate_outbound_ip(&strict, ip).is_err(),
+                "{blocked} must be blocked"
+            );
+            // New ranges stay blocked even when private IPs are allowed.
+            let private_ok = OutboundPolicy {
+                allow_private_ips: true,
+                allow_link_local: true,
+                ..OutboundPolicy::default()
+            };
+            assert!(
+                validate_outbound_ip(&private_ok, ip).is_err(),
+                "{blocked} must stay blocked with allow_private_ips"
+            );
+        }
+        // ::1 still passes when loopback/private is allowed.
+        let private_ok = OutboundPolicy {
+            allow_private_ips: true,
+            ..OutboundPolicy::default()
+        };
+        assert!(validate_outbound_ip(&private_ok, "::1".parse().unwrap()).is_ok());
 
         // Public IPs pass
         assert!(validate_outbound_ip(&strict, "93.184.216.34".parse().unwrap()).is_ok());
@@ -593,6 +657,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("307"));
+    }
+
+    #[tokio::test]
+    async fn fetch_failure_does_not_leak_url_userinfo_or_query() {
+        let client = SafeOutboundClient::build(OutboundPolicy {
+            allow_insecure_http: true,
+            allow_private_ips: true,
+            connect_timeout: Duration::from_millis(200),
+            request_timeout: Duration::from_millis(500),
+            ..OutboundPolicy::default()
+        })
+        .unwrap();
+        let err = client
+            .get_bounded(
+                "http://user:pass@127.0.0.1:1/list?token=supersecret",
+                &BTreeMap::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("supersecret"), "{err}");
+        assert!(!err.contains("pass"), "{err}");
+        assert!(!err.contains("user"), "{err}");
     }
 
     #[tokio::test]

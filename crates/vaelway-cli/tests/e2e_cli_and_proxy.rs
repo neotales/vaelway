@@ -1799,3 +1799,56 @@ fn cli_explain_and_doctor_support_file_server() {
         "{doctor_bad_root}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_live_explain_succeeds_with_redacted_admin_secrets() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = TempDir::new().unwrap();
+    let mut cfg = VaelwayConfig {
+        state_dir: dir.path().join("state"),
+        ..Default::default()
+    };
+    cfg.tls.store = CertStoreConfig::Memory;
+    cfg.listeners.insert(
+        "http".into(),
+        ListenerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        },
+    );
+    cfg.admin.enabled = true;
+    cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
+    cfg.admin
+        .bearer_tokens
+        .push(vaelway_core::types::SecretString::new(TOKEN));
+    cfg.admin.users = vec![vaelway_core::config::AdminUserConfig {
+        username: "admin".to_owned(),
+        password_hash: vaelway_core::types::SecretString::new(
+            "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGg",
+        ),
+        roles: vec!["admin".to_owned()],
+    }];
+    cfg.admin.session_secret = Some(vaelway_core::types::SecretString::new(
+        "a-long-session-secret-value",
+    ));
+    cfg.admin.trusted_proxy = Some(vaelway_core::config::TrustedProxyAuthConfig {
+        enabled: true,
+        trusted_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+        shared_secret_header: Some("X-Proxy-Secret".to_owned()),
+        shared_secret: Some(vaelway_core::types::SecretString::new(
+            "proxy-shared-secret",
+        )),
+        ..vaelway_core::config::TrustedProxyAuthConfig::default()
+    });
+    let running = VaelwayRuntime::start(RuntimeOptions {
+        initial_config: Some(cfg),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let base = format!("http://{}", running.admin_addr().unwrap());
+    let explanation = remote(dir.path(), &base, &["explain"]).await;
+    assert_eq!(explanation["ok"], true, "{explanation}");
+    assert_eq!(explanation["source"], "live", "{explanation}");
+    running.shutdown().await.unwrap();
+}

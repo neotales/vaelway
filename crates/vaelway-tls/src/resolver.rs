@@ -480,12 +480,9 @@ impl ResolvesServerCert for DynamicCertResolver {
             }
         }
 
-        if let Some(cert) = table.fallback.clone() {
-            return Some(cert);
-        }
-        // Cold-SNI miss: notify the optional non-blocking prewarm hook so a
-        // background issuance can warm the cache (QUIC clients fall back to TCP).
-        if let Some(name) = sni {
+        // Cold-SNI miss: notify prewarm before serving fallback so background
+        // issuance can warm the cache even when a fallback cert exists.
+        if let Some(name) = sni.clone() {
             let hook = self
                 .prewarm_hook
                 .lock()
@@ -495,7 +492,7 @@ impl ResolvesServerCert for DynamicCertResolver {
                 hook(name);
             }
         }
-        None
+        table.fallback.clone()
     }
 }
 
@@ -907,6 +904,28 @@ mod tests {
                 .is_err()
         );
 
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn prewarm_hook_invoked_even_when_fallback_present() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let resolver = Arc::new(DynamicCertResolver::new_ring());
+        let fallback = DevCa::generate_self_signed(&["fallback.local".to_owned()], 30).unwrap();
+        resolver.set_fallback_from_stored(&fallback).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        resolver.set_prewarm_hook(Some(Arc::new(move |sni| {
+            assert_eq!(sni, "cold.example.com");
+            calls_clone.fetch_add(1, AtomicOrdering::SeqCst);
+        })));
+        let (addr, server_task) = spawn_echo_tls_server(Arc::clone(&resolver)).await;
+        assert!(
+            tls_probe(addr, "cold.example.com", vec![b"http/1.1".to_vec()], None)
+                .await
+                .is_ok()
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
         server_task.abort();
     }
 

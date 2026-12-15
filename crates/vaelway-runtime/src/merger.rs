@@ -162,6 +162,21 @@ fn deep_merge(target: &mut Value, patch: Value) {
 // private, short-lived tree. This must never be written to logs, revisions, or API responses.
 fn private_json(config: &VaelwayConfig) -> Result<Value, VaelwayError> {
     let mut value = serde_json::to_value(config).map_err(|error| config_error(&error))?;
+    for (idx, user) in config.admin.users.iter().enumerate() {
+        value["admin"]["users"][idx]["password_hash"] =
+            Value::String(user.password_hash.expose().to_owned());
+    }
+    value["admin"]["session_secret"] = config
+        .admin
+        .session_secret
+        .as_ref()
+        .map_or(Value::Null, |s| Value::String(s.expose().to_owned()));
+    if let Some(proxy) = &config.admin.trusted_proxy {
+        value["admin"]["trusted_proxy"]["shared_secret"] = proxy
+            .shared_secret
+            .as_ref()
+            .map_or(Value::Null, |s| Value::String(s.expose().to_owned()));
+    }
     value["admin"]["bearer_tokens"] = config
         .admin
         .bearer_tokens
@@ -250,6 +265,41 @@ mod tests {
         admin.observability.log_level = "warn".into();
         merger.override_config(admin);
         assert_eq!(merger.merge().unwrap().observability.log_level, "warn");
+    }
+
+    #[test]
+    fn initial_config_admin_secrets_survive_merge() {
+        use vaelway_core::config::{AdminUserConfig, TrustedProxyAuthConfig};
+        let mut base = VaelwayConfig::default();
+        base.admin.users = vec![AdminUserConfig {
+            username: "admin".into(),
+            password_hash: SecretString::new("$argon2id$hash"),
+            roles: vec!["admin".into()],
+        }];
+        base.admin.session_secret = Some(SecretString::new("session-secret-value"));
+        base.admin.trusted_proxy = Some(TrustedProxyAuthConfig {
+            enabled: true,
+            shared_secret: Some(SecretString::new("proxy-shared-secret")),
+            ..TrustedProxyAuthConfig::default()
+        });
+        let merger = ConfigMerger::new(base);
+        let cfg = merger.merge().unwrap();
+        assert_eq!(cfg.admin.users[0].password_hash.expose(), "$argon2id$hash");
+        assert_eq!(
+            cfg.admin.session_secret.as_ref().unwrap().expose(),
+            "session-secret-value"
+        );
+        assert_eq!(
+            cfg.admin
+                .trusted_proxy
+                .as_ref()
+                .unwrap()
+                .shared_secret
+                .as_ref()
+                .unwrap()
+                .expose(),
+            "proxy-shared-secret"
+        );
     }
 
     #[test]

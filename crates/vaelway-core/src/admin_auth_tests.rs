@@ -133,6 +133,31 @@ fn validates_proxy_trust_and_header_pairs() {
 }
 
 #[test]
+fn redacted_secrets_rejected_on_disabled_trusted_proxy_and_oidc() {
+    // Disabled trusted_proxy with [REDACTED] shared_secret.
+    let mut bad = configured();
+    let proxy = bad.admin.trusted_proxy.as_mut().unwrap();
+    proxy.enabled = false;
+    proxy.shared_secret = Some(REDACTED_SENTINEL.into());
+    assert!(bad.validate().is_err());
+    assert!(bad.admin.validate_auth_settings().is_err());
+    // Disabled admin.oidc with [REDACTED] secrets.
+    let mut bad = configured();
+    bad.admin.oidc = Some(crate::config::OidcConfig {
+        enabled: false,
+        cookie_secret: REDACTED_SENTINEL.into(),
+        ..crate::config::OidcConfig::default()
+    });
+    assert!(bad.validate().is_err());
+    assert!(bad.admin.validate_auth_settings().is_err());
+    let mut bad2 = bad.clone();
+    bad2.admin.oidc.as_mut().unwrap().cookie_secret = "0123456789abcdef0123456789abcdef".into();
+    bad2.admin.oidc.as_mut().unwrap().client_secret = Some(REDACTED_SENTINEL.into());
+    assert!(bad2.validate().is_err());
+    assert!(bad2.admin.validate_auth_settings().is_err());
+}
+
+#[test]
 fn restores_all_admin_secrets_by_case_insensitive_username() {
     let live = configured();
     let json = live.redacted_json();

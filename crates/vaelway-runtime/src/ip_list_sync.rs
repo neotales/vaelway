@@ -22,7 +22,7 @@ use vaelway_core::error::VaelwayError;
 use vaelway_core::ip_lists::{
     ApiBanFile, ApiIpEntry, IpListRegistry, IpListSourceKind, IpListStatus, LkgFeedFile,
 };
-use vaelway_core::ip_matcher::{normalize_ip_net, parse_ip_list_text};
+use vaelway_core::ip_matcher::{is_catch_all_net, normalize_ip_net, parse_ip_list_text};
 use vaelway_core::ipnet::IpNet;
 use vaelway_core::types::{ConfigByteSize, ConfigDuration, SecretString};
 use vaelway_tls::http_client::{BoundedFetchResponse, OutboundPolicy, SafeOutboundClient};
@@ -378,6 +378,9 @@ impl IpListController {
             .clone();
         if url_changed {
             *meta.lock().await = HttpSyncMeta::default();
+            // Clear stale CIDRs from the old URL immediately; LKG for the old
+            // URL is ignored by load_lkg_into_registry below.
+            let _ = self.registry.update_compiled(name, &[], None, now_unix());
         }
         let max_stale_secs = duration_to_i64(max_stale.as_duration());
         load_lkg_into_registry(
@@ -803,12 +806,7 @@ async fn load_lkg_into_registry(
         tracing::warn!(list = %name, "ignoring LKG IP list exceeding max_entries");
         return;
     }
-    if !allow_catch_all
-        && lkg
-            .cidrs
-            .iter()
-            .any(|net| normalize_ip_net(*net).prefix_len() == 0)
-    {
+    if !allow_catch_all && lkg.cidrs.iter().any(|net| is_catch_all_net(*net)) {
         tracing::warn!(list = %name, "ignoring LKG IP list containing /0 catch-all");
         return;
     }
@@ -846,7 +844,7 @@ async fn refresh_http_once(
             set_list_metrics(&spec.name, count, false);
         }
         Err(err) => {
-            tracing::warn!(list = %spec.name, url = %spec.url, error = %err, "HTTP IP list refresh failed");
+            tracing::warn!(list = %spec.name, url = %redact_url_for_display(&spec.url), error = %err, "HTTP IP list refresh failed");
             let fetched_at = meta.lock().await.fetched_at;
             let stale = fetched_at.is_none_or(|t| now.saturating_sub(t) > spec.max_stale_secs);
             registry.mark_error(&spec.name, err, now, stale);
@@ -1074,6 +1072,30 @@ fn set_list_metrics(name: &str, entries: usize, stale: bool) {
     });
 }
 
+/// Strips userinfo, query, and fragment from `raw` for display/logging.
+pub(crate) fn redact_url_for_display(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return "[invalid url]".to_owned();
+    };
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return "[invalid url]".to_owned();
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    if host.is_empty() {
+        return "[invalid url]".to_owned();
+    }
+    format!("{scheme}://{host}{path}")
+}
+
 fn now_unix() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
@@ -1158,6 +1180,126 @@ mod tests {
         assert_eq!(meta_guard.etag, None);
         assert_eq!(meta_guard.last_modified, None);
         assert_eq!(meta_guard.fetched_at, None);
+    }
+
+    #[test]
+    fn redact_url_strips_userinfo_query_and_fragment() {
+        assert_eq!(
+            redact_url_for_display("https://user:pass@127.0.0.1:8443/list?token=supersecret#frag"),
+            "https://127.0.0.1:8443/list"
+        );
+        assert_eq!(redact_url_for_display("not a url"), "[invalid url]");
+        assert!(
+            !redact_url_for_display("https://user:pass@example.com/x?token=supersecret")
+                .contains("supersecret")
+        );
+    }
+
+    #[tokio::test]
+    async fn http_refresh_error_does_not_leak_url_secrets_into_status() {
+        let registry = IpListRegistry::new();
+        registry.upsert_list("feed", IpListSourceKind::Http, 100, false);
+        let dir = tempfile::tempdir().unwrap();
+        let spec = build_http_spec(
+            "feed",
+            "http://user:pass@127.0.0.1:1/list?token=supersecret",
+            Duration::from_millis(200),
+            &BTreeMap::new(),
+            true,
+            true,
+            ConfigByteSize::from_bytes(1024 * 1024),
+            100,
+            0,
+            3600,
+            false,
+            dir.path().join("feed.lkg.json"),
+        );
+        let lock = Mutex::new(());
+        let meta = Mutex::new(HttpSyncMeta::default());
+        refresh_http_once(&spec, &registry, &lock, &meta).await;
+        let status = registry.status("feed").unwrap();
+        let err = status.last_error.unwrap_or_default();
+        assert!(!err.contains("supersecret"), "{err}");
+        assert!(!err.contains("pass"), "{err}");
+        assert!(!err.contains("user"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn changing_http_url_clears_old_cidrs_immediately() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        // Plain HTTP server serving one CIDR list.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = "192.0.2.0/24\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let controller = IpListController::new(dir.path());
+        let make_cfg = |url: String| {
+            let mut cfg = VaelwayConfig::default();
+            cfg.ip_lists.insert(
+                "feed".into(),
+                IpListConfig::Http {
+                    url,
+                    interval: ConfigDuration::from_secs(3600),
+                    timeout: ConfigDuration::from_secs(3),
+                    headers: BTreeMap::new(),
+                    allow_insecure_http: true,
+                    allow_private_ips: true,
+                    max_bytes: ConfigByteSize::from_bytes(1024 * 1024),
+                    max_entries: 100,
+                    min_entries: 0,
+                    max_stale: ConfigDuration::from_secs(3600),
+                    allow_catch_all: false,
+                },
+            );
+            cfg
+        };
+        controller
+            .sync_config(&make_cfg(format!("http://127.0.0.1:{port}/list.txt")))
+            .await
+            .unwrap();
+        // Wait for initial worker fetch.
+        for _ in 0..50 {
+            if controller
+                .registry()
+                .status("feed")
+                .is_some_and(|s| s.entries == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(controller.registry().status("feed").unwrap().entries, 1);
+        // Change to an unreachable URL: old CIDRs must clear at sync time.
+        controller
+            .sync_config(&make_cfg("http://127.0.0.1:1/other.txt".into()))
+            .await
+            .unwrap();
+        let status = controller.registry().status("feed").unwrap();
+        assert_eq!(status.entries, 0, "{status:?}");
+        assert!(
+            !controller
+                .registry()
+                .contains_in_list("feed", "192.0.2.5".parse().unwrap())
+        );
+        controller.shutdown().await;
+        server.abort();
     }
 
     #[tokio::test]

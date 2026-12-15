@@ -46,6 +46,9 @@ pub(crate) async fn run(args: &Cli, request: &Explain) -> Result<Value> {
             }
         }
         config.admin.bearer_tokens.clear();
+        config.admin.users.clear();
+        config.admin.session_secret = None;
+        config.admin.trusted_proxy = None;
         config.acme.eab_hmac_key = None;
         // Redacted DNS credentials (httpreq headers/token/password, exec env,
         // and every other provider) must not reach operational validation.

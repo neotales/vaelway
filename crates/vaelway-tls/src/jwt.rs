@@ -237,7 +237,9 @@ impl JwksCache {
                 if let Some(disk) = self.load_disk(url) {
                     *entry.cached.write().await = Some(CachedJwks {
                         json: disk.clone(),
-                        fetched_at: Instant::now(),
+                        fetched_at: Instant::now()
+                            .checked_sub(config.jwks_refresh.as_duration())
+                            .unwrap_or_else(Instant::now),
                         last_forced_refresh: None,
                         last_failed_refresh: Some(Instant::now()),
                     });
@@ -298,7 +300,9 @@ impl JwksCache {
                 if let Some(disk) = self.load_disk(url) {
                     *cached = Some(CachedJwks {
                         json: disk.clone(),
-                        fetched_at: now,
+                        fetched_at: now
+                            .checked_sub(config.jwks_refresh.as_duration())
+                            .unwrap_or(now),
                         last_forced_refresh: Some(now),
                         last_failed_refresh: Some(now),
                     });
@@ -1443,6 +1447,32 @@ mod tests {
             Arc::new(JwksCache::new(Some(dir.path().to_path_buf()))),
         );
         restarted.verify(&token).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disk_lkg_entry_is_backdated_so_refresh_retries_after_min_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = JwksCache::new(Some(dir.path().to_path_buf()));
+        let url = "http://127.0.0.1:1/jwks.json".to_owned();
+        let doc = r#"{"keys":[]}"#;
+        cache.persist_disk(&url, doc);
+        let config = JwtAuthConfig {
+            jwks_url: Some(url.clone()),
+            allow_insecure_http: true,
+            allow_private_ips: true,
+            jwks_refresh: vaelway_core::types::ConfigDuration::from_secs(3600),
+            jwks_min_refresh_interval: vaelway_core::types::ConfigDuration::from_millis(1),
+            ..JwtAuthConfig::default()
+        };
+        let got = cache.get_jwks(&config).await.unwrap();
+        assert_eq!(&*got, doc);
+        let entry = cache.entry_for(&config, &url);
+        let cached = entry.cached.read().await.clone().unwrap();
+        assert!(
+            cached.fetched_at.elapsed() >= std::time::Duration::from_secs(3599),
+            "disk LKG must be backdated by jwks_refresh, elapsed {:?}",
+            cached.fetched_at.elapsed()
+        );
     }
 
     #[tokio::test]

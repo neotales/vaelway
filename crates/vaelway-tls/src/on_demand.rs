@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -235,6 +236,34 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// RAII reservation of one pending issuance slot.
+struct PendingGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl PendingGuard {
+    fn try_reserve(
+        counter: &Arc<AtomicUsize>,
+        stored_len: usize,
+        max_certificates: usize,
+    ) -> Option<Self> {
+        let before = counter.fetch_add(1, Ordering::SeqCst);
+        if stored_len.saturating_add(before) >= max_certificates {
+            counter.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self {
+            counter: Arc::clone(counter),
+        })
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Coordinates `ask` approval and single-flight certificate issuance.
 pub struct OnDemandController {
     resolver: Arc<DynamicCertResolver>,
@@ -242,6 +271,7 @@ pub struct OnDemandController {
     active: ArcSwap<Option<Arc<ActiveOnDemand>>>,
     negative_cache: Mutex<HashMap<String, Instant>>,
     in_flight: InFlightMap,
+    pending_issuances: Arc<AtomicUsize>,
     rate: Mutex<RateState>,
 }
 
@@ -263,6 +293,7 @@ impl OnDemandController {
             active: ArcSwap::from_pointee(None),
             negative_cache: Mutex::new(HashMap::new()),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            pending_issuances: Arc::new(AtomicUsize::new(0)),
             rate: Mutex::new(RateState::default()),
         }
     }
@@ -386,6 +417,16 @@ impl OnDemandController {
         }
     }
 
+    fn is_rate_limited(&self, limit: u32) -> bool {
+        let now = Instant::now();
+        let state = lock(&self.rate);
+        match state.window_start {
+            None => false,
+            Some(start) if now.duration_since(start) >= Duration::from_secs(60) => false,
+            Some(_) => state.count >= limit,
+        }
+    }
+
     fn check_rate(&self, limit: u32) -> bool {
         let now = Instant::now();
         let mut state = lock(&self.rate);
@@ -435,12 +476,21 @@ impl OnDemandController {
             return Err(OnDemandError::Denied);
         }
 
-        // Single-flight: join an existing leader or become it.
+        // Single-flight: join an existing leader or become it. Rate-limit
+        // peek and the in-flight bound run before any store/ask work.
         let (follower_rx, leader_tx) = {
             let mut map = lock(&self.in_flight);
             if let Some(rx) = map.get(&domain) {
                 (Some(rx.clone()), None)
+            } else if self.is_rate_limited(cfg.rate_limit_per_minute) {
+                Self::record_outcome("rate_limited");
+                return Err(OnDemandError::RateLimited);
             } else {
+                let bound = cfg.max_concurrent_issuances.saturating_mul(8).max(64);
+                if map.len() >= bound {
+                    Self::record_outcome("rate_limited");
+                    return Err(OnDemandError::RateLimited);
+                }
                 let (tx, rx) = watch::channel(None);
                 map.insert(domain.clone(), rx);
                 (None, Some(tx))
@@ -486,7 +536,9 @@ impl OnDemandController {
         }
         // Acquire the issuance semaphore before scanning the store so
         // concurrent leaders cannot pile up disk listings.
-        let remaining = budget.saturating_sub(started.elapsed());
+        let remaining = budget
+            .saturating_sub(started.elapsed())
+            .min(cfg.ask_timeout.as_duration());
         let _permit =
             tokio::time::timeout(remaining, Arc::clone(&active.semaphore).acquire_owned())
                 .await
@@ -502,6 +554,13 @@ impl OnDemandController {
             Self::record_outcome("cap_reached");
             return Err(OnDemandError::CapReached);
         }
+        let Some(_pending) =
+            PendingGuard::try_reserve(&self.pending_issuances, stored.len(), cfg.max_certificates)
+        else {
+            self.negative_insert(domain, transient_ttl(cfg));
+            Self::record_outcome("cap_reached");
+            return Err(OnDemandError::CapReached);
+        };
         let remaining = budget.saturating_sub(started.elapsed());
 
         if let Some(base) = &cfg.ask_url {
@@ -1002,6 +1061,59 @@ mod tests {
         let store = Arc::new(MemoryCertificateStore::new());
         let ctrl = Arc::new(OnDemandController::new(resolver, store));
         ctrl.try_prewarm("tenant.example.com".to_owned());
+    }
+
+    #[tokio::test]
+    async fn rate_limited_cold_sni_fails_fast_without_ask_or_store_scan() {
+        // Counting store wrapper proves store.list() is not called when the
+        // pre-rate-limit peek rejects. We observe via ask counter + issuer:
+        // after exhausting the quota, a new cold SNI must fail fast with the
+        // ask counter unchanged.
+        let (url, ask_count, server) = spawn_ask(200, Duration::ZERO).await;
+        let issued = Arc::new(AtomicUsize::new(0));
+        let mut cfg = ask_cfg(url);
+        cfg.rate_limit_per_minute = 1;
+        cfg.max_certificates = 100;
+        let (ctrl, _, _) = setup(cfg, issued.clone(), Duration::ZERO);
+        assert_eq!(ctrl.ensure_cert_for_sni("a.example.com").await, Ok(()));
+        assert_eq!(ask_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ctrl.ensure_cert_for_sni("b.example.com").await,
+            Err(OnDemandError::RateLimited)
+        );
+        // Peek rejected before ask_url (and before store.list in leader path).
+        assert_eq!(ask_count.load(Ordering::SeqCst), 1);
+        assert_eq!(issued.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_leaders_cannot_exceed_max_certificates() {
+        let issued = Arc::new(AtomicUsize::new(0));
+        let cfg = OnDemandTlsConfig {
+            enabled: true,
+            allowed_domain_suffixes: vec![".example.com".into()],
+            max_certificates: 2,
+            max_concurrent_issuances: 8,
+            rate_limit_per_minute: 100,
+            ..Default::default()
+        };
+        let (ctrl, _, store) = setup(cfg, issued.clone(), Duration::from_millis(100));
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let ctrl = ctrl.clone();
+            handles.push(tokio::spawn(async move {
+                ctrl.ensure_cert_for_sni(&format!("t{i}.example.com")).await
+            }));
+        }
+        let mut ok = 0;
+        for h in handles {
+            if h.await.unwrap() == Ok(()) {
+                ok += 1;
+            }
+        }
+        assert_eq!(ok, 2, "exactly max_certificates issuances may succeed");
+        assert_eq!(store.list().await.unwrap().len(), 2);
     }
 
     #[tokio::test]

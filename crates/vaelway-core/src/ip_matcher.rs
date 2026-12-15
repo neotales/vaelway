@@ -135,6 +135,24 @@ fn coalesce_ranges<T: RangeEndpoint>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
     merged
 }
 
+/// Returns `true` for catch-all / effectively catch-all networks: `/0`, wide IPv6
+/// networks covering the entire IPv4-mapped range, and wide unspecified IPv6
+/// networks (`::/95` and wider).
+pub fn is_catch_all_net(net: IpNet) -> bool {
+    if normalize_ip_net(net).prefix_len() == 0 {
+        return true;
+    }
+    match net.trunc() {
+        IpNet::V6(v6) => {
+            let start = u128::from(v6.network());
+            let end = u128::from(v6.broadcast());
+            (start <= IPV4_MAPPED_START && end >= IPV4_MAPPED_END)
+                || (start == 0 && v6.prefix_len() <= 95)
+        }
+        IpNet::V4(_) => false,
+    }
+}
+
 /// Parses one CIDR or bare IP address and canonicalizes host bits.
 ///
 /// Rejects catch-all `/0` networks unless `allow_catch_all` is `true`.
@@ -149,7 +167,7 @@ pub fn parse_ip_entry(input: &str, allow_catch_all: bool) -> Result<IpNet, Strin
             .or_else(|_| trimmed.parse::<IpAddr>().map(IpNet::from))
             .map_err(|_| format!("invalid IP address or CIDR: {trimmed}"))?,
     );
-    if net.prefix_len() == 0 && !allow_catch_all {
+    if is_catch_all_net(net) && !allow_catch_all {
         return Err("catch-all network (/0) requires allow_catch_all = true".to_owned());
     }
     Ok(net)
@@ -298,6 +316,30 @@ mod tests {
             parse_ip_entry("::ffff:192.0.2.9/120", false).unwrap(),
             "192.0.2.0/24".parse::<IpNet>().unwrap()
         );
+    }
+
+    #[test]
+    fn wide_ipv6_catch_all_rejected_without_opt_in() {
+        for net in ["::/95", "::ffff:0:0/95", "::/1", "::/0", "0.0.0.0/0"] {
+            assert!(
+                parse_ip_entry(net, false).is_err(),
+                "{net} must be rejected"
+            );
+            assert!(
+                parse_ip_entry(net, true).is_ok(),
+                "{net} must be allowed with opt-in"
+            );
+            assert!(parse_ip_list_text(net, 10, false).is_err(), "{net} text");
+            assert!(
+                parse_ip_list_text(net, 10, true).is_ok(),
+                "{net} text opt-in"
+            );
+            assert!(is_catch_all_net(net.parse().unwrap()), "{net}");
+        }
+        // Not catch-all: mapped subnet and ordinary wide-but-not-covering nets.
+        for net in ["::ffff:192.0.2.0/120", "2001:db8::/32", "192.0.2.0/24"] {
+            assert!(!is_catch_all_net(net.parse().unwrap()), "{net}");
+        }
     }
 
     #[test]

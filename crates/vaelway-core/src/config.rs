@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::VaelwayError;
 pub use crate::error::ValidationIssue;
-use crate::ip_matcher::normalize_ip_net;
+use crate::ip_matcher::{is_catch_all_net, normalize_ip_net};
 use crate::types::{ConfigByteSize, ConfigDuration, REDACTED_SENTINEL, SecretString};
 
 #[path = "dns_config.rs"]
@@ -474,6 +474,12 @@ pub fn default_h3_max_idle_timeout() -> ConfigDuration {
     ConfigDuration::from_secs(30)
 }
 
+/// Default maximum HTTP/3 header list size (64 KiB).
+#[must_use]
+pub const fn default_h3_max_header_list_size() -> ConfigByteSize {
+    ConfigByteSize::from_bytes(65_536)
+}
+
 /// Default maximum incoming QUIC connections per HTTP/3 listener (4096).
 #[must_use]
 pub const fn default_h3_max_incoming() -> usize {
@@ -512,6 +518,9 @@ pub struct Http3Config {
     /// Maximum concurrent incoming QUIC connections (default 4096).
     #[serde(default = "default_h3_max_incoming")]
     pub max_incoming: usize,
+    /// Maximum HTTP/3 header list size in bytes (default 64 KiB, `1024..=1048576`).
+    #[serde(default = "default_h3_max_header_list_size")]
+    pub max_header_list_size: ConfigByteSize,
 }
 
 impl Default for Http3Config {
@@ -526,6 +535,7 @@ impl Default for Http3Config {
             enable_0rtt: false,
             require_retry_token: false,
             max_incoming: default_h3_max_incoming(),
+            max_header_list_size: default_h3_max_header_list_size(),
         }
     }
 }
@@ -2272,7 +2282,8 @@ pub const fn default_on_demand_rate_per_min() -> u32 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OnDemandTlsConfig {
-    /// Enable on-demand issuance for uncached SNIs (default `false`).
+    /// Enable on-demand issuance for uncached SNIs (default `true` when block present).
+    #[serde(default = "default_true")]
     pub enabled: bool,
     /// HTTPS `ask` endpoint queried as `GET {ask_url}?domain={percent-encoded SNI}`.
     pub ask_url: Option<String>,
@@ -2309,7 +2320,7 @@ pub struct OnDemandTlsConfig {
 impl Default for OnDemandTlsConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             ask_url: None,
             allowed_domain_suffixes: Vec::new(),
             allow_insecure_http: false,
@@ -2451,10 +2462,12 @@ impl AdminConfig {
     pub fn validate_auth_settings(&self) -> Result<(), Vec<ValidationIssue>> {
         let mut issues = Vec::new();
         validate_admin_sessions(self, &mut issues);
-        if let Some(oidc) = &self.oidc
-            && oidc.enabled
-        {
-            validate_oidc_config(oidc, "admin.oidc", true, &mut issues);
+        if let Some(oidc) = &self.oidc {
+            if oidc.enabled {
+                validate_oidc_config(oidc, "admin.oidc", true, &mut issues);
+            } else {
+                validate_oidc_redacted_secrets(oidc, "admin.oidc", &mut issues);
+            }
         }
         if issues.is_empty() {
             Ok(())
@@ -2954,6 +2967,12 @@ fn validate_listener_http3(
         issues.push(ValidationIssue::new(
             format!("listeners.{name}.http3.max_idle_timeout"),
             "max_idle_timeout must be greater than zero",
+        ));
+    }
+    if !(1024..=1_048_576).contains(&http3.max_header_list_size.as_u64()) {
+        issues.push(ValidationIssue::new(
+            format!("listeners.{name}.http3.max_header_list_size"),
+            "max_header_list_size must be between 1024 and 1048576 bytes",
         ));
     }
     if http3.max_incoming == 0 {
@@ -4081,6 +4100,18 @@ fn validate_admin_sessions(admin: &AdminConfig, issues: &mut Vec<ValidationIssue
         ));
     }
     if let Some(proxy) = &admin.trusted_proxy
+        && !proxy.enabled
+        && proxy
+            .shared_secret
+            .as_ref()
+            .is_some_and(|s| s.expose() == REDACTED_SENTINEL)
+    {
+        issues.push(ValidationIssue::new(
+            "admin.trusted_proxy.shared_secret",
+            "shared_secret must not be [REDACTED]",
+        ));
+    }
+    if let Some(proxy) = &admin.trusted_proxy
         && proxy.enabled
     {
         if proxy.trusted_cidrs.is_empty() && proxy.trusted_lists.is_empty() {
@@ -4305,11 +4336,7 @@ fn validate_ip_lists(ip_lists: &BTreeMap<String, IpListConfig>, issues: &mut Vec
                 cidrs,
                 allow_catch_all,
             } => {
-                if !allow_catch_all
-                    && cidrs
-                        .iter()
-                        .any(|net| normalize_ip_net(*net).prefix_len() == 0)
-                {
+                if !allow_catch_all && cidrs.iter().any(|net| is_catch_all_net(*net)) {
                     issues.push(ValidationIssue::new(
                         format!("ip_lists.{name}.cidrs"),
                         "catch-all /0 CIDR requires allow_catch_all = true",

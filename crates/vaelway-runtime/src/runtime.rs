@@ -346,6 +346,8 @@ impl RuntimeHandle {
             } else {
                 None
             };
+        // Preflight ip_lists state dir / name validation before committing ledger state.
+        self.ip_lists.sync_config(&cfg).await?;
         if let Some(kind) = kind {
             snapshot.revision_id = self
                 .deployments
@@ -359,7 +361,6 @@ impl RuntimeHandle {
         }
         self.deployments.sync_from_config(&cfg);
         set_slot_generations(&mut snapshot, &self.deployments);
-        self.ip_lists.sync_config(&cfg).await?;
         let revision = snapshot.revision_id.clone();
         self.engine.apply_snapshot(Arc::new(snapshot))?;
         Ok(revision)
@@ -450,6 +451,8 @@ impl RuntimeControl for RuntimeHandle {
             &BTreeMap::new(),
         )?))?;
         let plan = self.certificates.prepare(&cfg).await?;
+        // Preflight ip_lists dir/name check before mutating ledger state.
+        self.ip_lists.sync_config(&cfg).await?;
         let (cfg, revision) =
             self.deployments
                 .restore_from_revision(revision_id, &current.config, actor, reason)?;
@@ -461,7 +464,6 @@ impl RuntimeControl for RuntimeHandle {
         )?;
         set_slot_generations(&mut snapshot, &self.deployments);
         self.certificates.apply(plan).await;
-        self.ip_lists.sync_config(&cfg).await?;
         self.engine.apply_snapshot(Arc::new(snapshot))?;
         let mut candidate = merger.clone();
         candidate.override_config(cfg);

@@ -142,8 +142,13 @@ pub(crate) async fn serve(
                         let shutdown_conn = shutdown.clone();
                         connections.spawn(async move {
                             let _permit = permit;
-                            match connecting.await {
-                                Ok(conn) => {
+                            match tokio::time::timeout(
+                                conn_config.read_timeout,
+                                connecting,
+                            )
+                            .await
+                            {
+                                Ok(Ok(conn)) => {
                                     handle_connection(
                                         engine,
                                         conn,
@@ -153,8 +158,11 @@ pub(crate) async fn serve(
                                     )
                                     .await;
                                 }
-                                Err(error) => {
+                                Ok(Err(error)) => {
                                     tracing::debug!(%error, "HTTP/3 handshake failed");
+                                }
+                                Err(_) => {
+                                    tracing::debug!("HTTP/3 handshake timed out");
                                 }
                             }
                         });
@@ -196,7 +204,12 @@ async fn handle_connection(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let peer = conn.remote_address();
+    let max_field_section_size: u64 = config.http3.as_ref().map_or_else(
+        || vaelway_core::config::default_h3_max_header_list_size().as_u64(),
+        |h3| h3.max_header_list_size.as_u64(),
+    );
     let h3_conn = match h3::server::builder()
+        .max_field_section_size(max_field_section_size)
         .build(h3_quinn::Connection::new(conn))
         .await
     {
@@ -266,8 +279,8 @@ async fn handle_connection(
             }
         }
     }
-    let _ = h3_conn.shutdown(0).await;
     let drain = async {
+        let _ = h3_conn.shutdown(0).await;
         while let Some(joined) = requests.join_next().await {
             if let Err(error) = joined
                 && !error.is_cancelled()

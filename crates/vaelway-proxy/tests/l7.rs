@@ -3625,6 +3625,49 @@ async fn oidc_pkce_flow_and_failure_paths() {
         proxy.shutdown().await;
     }
 
+    // MED-04: route OIDC Set-Cookie Secure behind trusted TLS proxy / https redirect.
+    {
+        *mock_state.mode.lock().unwrap() = Mode::Good;
+        let set_cookie_secure = |cfg, fwd_proto: bool| {
+            let client = client.clone();
+            async move {
+                let proxy = common::Running::new(cfg).await;
+                let mut req = client
+                    .get(proxy.url("/protected"))
+                    .header("accept", "text/html");
+                if fwd_proto {
+                    req = req.header("x-forwarded-proto", "https");
+                }
+                let resp = req.send().await.unwrap();
+                assert_eq!(resp.status(), 302);
+                let secure = resp
+                    .headers()
+                    .get_all("set-cookie")
+                    .iter()
+                    .any(|v| v.to_str().unwrap_or_default().contains("; Secure"));
+                proxy.shutdown().await;
+                secure
+            }
+        };
+        // Untrusted peer + X-Forwarded-Proto https + http redirect -> no Secure.
+        let mut cfg = common::config(backend_addr);
+        cfg.routes.get_mut("app").unwrap().oidc =
+            Some(oidc_config(&issuer, vec![], OidcUnauthAction::Redirect));
+        assert!(!set_cookie_secure(cfg, true).await);
+        // Trusted proxy peer + X-Forwarded-Proto https -> Secure.
+        let mut cfg = common::config(backend_addr);
+        cfg.security.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+        cfg.routes.get_mut("app").unwrap().oidc =
+            Some(oidc_config(&issuer, vec![], OidcUnauthAction::Redirect));
+        assert!(set_cookie_secure(cfg, true).await);
+        // https redirect_url alone -> Secure even untrusted without fwd proto.
+        let mut cfg = common::config(backend_addr);
+        let mut oc = oidc_config(&issuer, vec![], OidcUnauthAction::Redirect);
+        oc.redirect_url = "https://127.0.0.1:1/__vaelway/oidc/callback".to_owned();
+        cfg.routes.get_mut("app").unwrap().oidc = Some(oc);
+        assert!(set_cookie_secure(cfg, false).await);
+    }
+
     // Wrong nonce -> 401 at callback.
     {
         *mock_state.mode.lock().unwrap() = Mode::WrongNonce;

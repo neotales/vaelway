@@ -108,7 +108,10 @@ The program is executed directly (never `sh -c` / `cmd /C`) with
 `env_clear()`: only `env_allowlist` parent variables, configured `env` secrets,
 and `VAELWAY_DNS_ACTION` (`present`|`cleanup`), `VAELWAY_DNS_FQDN`,
 `VAELWAY_DNS_DOMAIN`, `VAELWAY_DNS_VALUE`, `VAELWAY_DNS_TTL` are set (plus
-`VAELWAY_DNS_HANDLE_ID` on cleanup). Positional argv is
+`VAELWAY_DNS_HANDLE_ID` on cleanup). Prefer the `VAELWAY_DNS_*` env vars
+over positional argv: the positional `value` (`$3` after any configured static
+`args`) may legitimately start with `-` and be misparsed as a flag by hooks
+using option parsers. Positional argv is
 `[...args, action, fqdn, value]` — shell metacharacters are passed literally.
 On `present`, the trimmed first stdout line (capped at 256 bytes) becomes the
 handle ID returned on cleanup. Stdout/stderr are capped at 16 KiB and never
