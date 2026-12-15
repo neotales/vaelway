@@ -14,6 +14,7 @@ pub use config::{
     VaelwayConfig, host_matches_pattern, normalize_http_path, normalize_http_path_strict,
 };
 pub use error::{VaelwayError, ValidationIssue};
+pub use ipnet;
 pub use schema::vaelway_config_json_schema;
 pub use snapshot::RuntimeSnapshot;
 pub use types::{ConfigByteSize, ConfigDuration, REDACTED_SENTINEL, SecretString};

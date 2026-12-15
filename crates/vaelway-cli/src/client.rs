@@ -45,6 +45,10 @@ impl Client {
         self.request(Method::POST, path, &[], Some(body)).await
     }
 
+    pub(crate) async fn delete(&self, path: &[&str], query: &[(String, String)]) -> Result<Value> {
+        self.request(Method::DELETE, path, query, None).await
+    }
+
     async fn request(
         &self,
         method: Method,

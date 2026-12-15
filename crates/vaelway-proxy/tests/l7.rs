@@ -17,9 +17,10 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use vaelway_core::config::{
-    CircuitBreakerConfig, IpFilterConfig, JwtAuthConfig, PathRewriteConfig, RateLimitConfig,
-    RetryConfig, SlotConfig, SlotPinningConfig, UpstreamConfig, UpstreamProtocol,
+    CircuitBreakerConfig, IpFilterConfig, IpListConfig, JwtAuthConfig, PathRewriteConfig,
+    RateLimitConfig, RetryConfig, SlotConfig, SlotPinningConfig, UpstreamConfig, UpstreamProtocol,
 };
+use vaelway_core::ip_lists::IpListSourceKind;
 use vaelway_core::traits::ProxyStatusProvider;
 
 #[tokio::test]
@@ -849,5 +850,207 @@ async fn upgraded_tunnel_is_counted_and_cancelled_at_drain_deadline() {
         proxy.engine.snapshot_status().await.listeners[0].active_connections,
         0
     );
+    backend.abort();
+}
+
+#[tokio::test]
+async fn global_pre_tls_ip_filter_drops_before_tls_handshake() {
+    let (address, backend) = common::backend().await;
+    let mut config = common::config(address);
+    config.listeners.get_mut("test").unwrap().tls = true;
+    config.listeners.get_mut("test").unwrap().h2c = false;
+    config.ip_lists.insert(
+        "blocked".into(),
+        IpListConfig::Inline {
+            cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_catch_all: false,
+        },
+    );
+    config.security.ip_filter = Some(IpFilterConfig {
+        deny_lists: vec!["blocked".into()],
+        ..IpFilterConfig::default()
+    });
+    config.security.ip_filter_use_forwarded_ip = false;
+
+    let proxy = common::Running::new(config).await;
+    proxy
+        .engine
+        .ip_lists()
+        .upsert_list("blocked", IpListSourceKind::Inline, 10, false);
+    proxy
+        .engine
+        .ip_lists()
+        .update_compiled("blocked", &["127.0.0.1/32".parse().unwrap()], None, 1)
+        .unwrap();
+
+    // Denied peer is dropped pre-TLS before any ServerHello bytes are written.
+    let mut raw = TcpStream::connect(proxy.address).await.unwrap();
+    let _ = raw
+        .write_all(&[0x16, 0x03, 0x01, 0x00, 0x05, 1, 0, 0, 1, 0])
+        .await;
+    let mut buf = [0_u8; 64];
+    match tokio::time::timeout(Duration::from_secs(2), raw.read(&mut buf))
+        .await
+        .unwrap()
+    {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!("expected immediate pre-TLS drop, got {other:?}"),
+    }
+
+    // Removing the IP from the list allows normal TLS + HTTP traffic.
+    proxy
+        .engine
+        .ip_lists()
+        .update_compiled("blocked", &[], None, 2)
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let res = client
+        .get(format!("https://{}/", proxy.address))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn global_forwarded_ip_filter_and_trusted_proxies_lists() {
+    let (address, backend) = common::backend().await;
+    let mut config = common::config(address);
+    config.ip_lists.insert(
+        "edge_proxies".into(),
+        IpListConfig::Inline {
+            cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_catch_all: false,
+        },
+    );
+    config.ip_lists.insert(
+        "banned_clients".into(),
+        IpListConfig::Inline {
+            cidrs: vec!["198.51.100.5/32".parse().unwrap()],
+            allow_catch_all: false,
+        },
+    );
+    config.security.trusted_proxies_lists = vec!["edge_proxies".into()];
+    config.security.ip_filter = Some(IpFilterConfig {
+        deny_lists: vec!["banned_clients".into()],
+        ..IpFilterConfig::default()
+    });
+    config.security.ip_filter_use_forwarded_ip = true;
+
+    let proxy = common::Running::new(config).await;
+    let lists = proxy.engine.ip_lists();
+    lists.upsert_list("edge_proxies", IpListSourceKind::Inline, 10, false);
+    lists
+        .update_compiled("edge_proxies", &["127.0.0.1/32".parse().unwrap()], None, 1)
+        .unwrap();
+    lists.upsert_list("banned_clients", IpListSourceKind::Inline, 10, false);
+    lists
+        .update_compiled(
+            "banned_clients",
+            &["198.51.100.5/32".parse().unwrap()],
+            None,
+            1,
+        )
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    let denied = client
+        .get(proxy.url("/"))
+        .header("x-forwarded-for", "198.51.100.5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let allowed = client
+        .get(proxy.url("/"))
+        .header("x-forwarded-for", "198.51.100.6")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), StatusCode::OK);
+    let body: serde_json::Value = allowed.json().await.unwrap();
+    assert_eq!(
+        body["headers"]["x-forwarded-for"],
+        "198.51.100.6, 127.0.0.1"
+    );
+
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn route_named_allow_and_deny_lists() {
+    let (address, backend) = common::backend().await;
+    let mut config = common::config(address);
+    config.security.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    config.ip_lists.insert(
+        "partners".into(),
+        IpListConfig::Inline {
+            cidrs: vec!["198.51.100.0/24".parse().unwrap()],
+            allow_catch_all: false,
+        },
+    );
+    config.ip_lists.insert(
+        "revoked".into(),
+        IpListConfig::Inline {
+            cidrs: vec!["198.51.100.99/32".parse().unwrap()],
+            allow_catch_all: false,
+        },
+    );
+    config.routes.get_mut("app").unwrap().ip_filter = Some(IpFilterConfig {
+        allow_lists: vec!["partners".into()],
+        deny_lists: vec!["revoked".into()],
+        ..IpFilterConfig::default()
+    });
+
+    let proxy = common::Running::new(config).await;
+    let lists = proxy.engine.ip_lists();
+    lists.upsert_list("partners", IpListSourceKind::Inline, 10, false);
+    lists
+        .update_compiled("partners", &["198.51.100.0/24".parse().unwrap()], None, 1)
+        .unwrap();
+    lists.upsert_list("revoked", IpListSourceKind::Inline, 10, false);
+    lists
+        .update_compiled("revoked", &["198.51.100.99/32".parse().unwrap()], None, 1)
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    let ok = client
+        .get(proxy.url("/"))
+        .header("x-forwarded-for", "198.51.100.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    let revoked = client
+        .get(proxy.url("/"))
+        .header("x-forwarded-for", "198.51.100.99")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
+
+    let unlisted = client
+        .get(proxy.url("/"))
+        .header("x-forwarded-for", "203.0.113.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlisted.status(), StatusCode::FORBIDDEN);
+
+    proxy.shutdown().await;
     backend.abort();
 }

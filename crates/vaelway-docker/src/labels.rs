@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, warn};
 use vaelway_core::config::{
-    DockerProviderConfig, HealthCheckConfig, HttpRouteConfig, LbAlgorithm, PathRewriteConfig,
-    RateLimitConfig, RateLimitKeyBy, ServiceConfig, SlotConfig, TcpServiceConfig, TcpTlsMode,
-    UpstreamConfig, UpstreamProtocol, UpstreamTlsConfig,
+    DockerProviderConfig, HealthCheckConfig, HttpRouteConfig, IpFilterConfig, LbAlgorithm,
+    PathRewriteConfig, RateLimitConfig, RateLimitKeyBy, ServiceConfig, SlotConfig,
+    TcpServiceConfig, TcpTlsMode, UpstreamConfig, UpstreamProtocol, UpstreamTlsConfig,
+    is_valid_ip_list_name,
 };
 use vaelway_core::traits::ConfigPatch;
 use vaelway_core::types::{ConfigByteSize, ConfigDuration};
@@ -180,6 +181,8 @@ struct ParsedTcpService {
     upstream: UpstreamConfig,
     upstream_tls: UpstreamTlsConfig,
     require_tls: Option<bool>,
+    ip_filter_allow_lists: Vec<String>,
+    ip_filter_deny_lists: Vec<String>,
 }
 
 struct ServiceAccumulator {
@@ -300,6 +303,8 @@ struct TcpServiceAccumulator {
     upstreams: BTreeMap<String, UpstreamConfig>,
     upstream_tls: UpstreamTlsConfig,
     require_tls: bool,
+    ip_filter_allow_lists: BTreeSet<String>,
+    ip_filter_deny_lists: BTreeSet<String>,
 }
 
 impl TcpServiceAccumulator {
@@ -313,6 +318,8 @@ impl TcpServiceAccumulator {
             upstreams: BTreeMap::new(),
             upstream_tls: parsed.upstream_tls.clone(),
             require_tls: parsed.require_tls.unwrap_or(true),
+            ip_filter_allow_lists: parsed.ip_filter_allow_lists.iter().cloned().collect(),
+            ip_filter_deny_lists: parsed.ip_filter_deny_lists.iter().cloned().collect(),
         }
     }
 
@@ -348,9 +355,23 @@ impl TcpServiceAccumulator {
         self.upstreams
             .entry(parsed.upstream.address.clone())
             .or_insert_with(|| parsed.upstream.clone());
+        self.ip_filter_allow_lists
+            .extend(parsed.ip_filter_allow_lists.iter().cloned());
+        self.ip_filter_deny_lists
+            .extend(parsed.ip_filter_deny_lists.iter().cloned());
     }
 
     fn build(self) -> TcpServiceConfig {
+        let ip_filter =
+            if self.ip_filter_allow_lists.is_empty() && self.ip_filter_deny_lists.is_empty() {
+                None
+            } else {
+                Some(IpFilterConfig {
+                    allow_lists: self.ip_filter_allow_lists.into_iter().collect(),
+                    deny_lists: self.ip_filter_deny_lists.into_iter().collect(),
+                    ..IpFilterConfig::default()
+                })
+            };
         TcpServiceConfig {
             listener: self.listener,
             mode: self.mode,
@@ -359,6 +380,7 @@ impl TcpServiceAccumulator {
             upstreams: self.upstreams.into_values().collect(),
             upstream_tls: self.upstream_tls,
             require_tls: self.require_tls,
+            ip_filter,
             ..TcpServiceConfig::default()
         }
     }
@@ -376,6 +398,8 @@ struct RouteLabelBuilder {
     rate_limit: Option<RateLimitDraft>,
     max_body_bytes: Option<ConfigByteSize>,
     websocket: Option<bool>,
+    ip_filter_allow_lists: Vec<String>,
+    ip_filter_deny_lists: Vec<String>,
     has_any_field: bool,
 }
 
@@ -543,7 +567,7 @@ impl CollectedContainerLabels {
                 .get_or_insert_with(TcpLabelBuilder::default);
             return apply_tcp_label(builder, full_key, tcp_rest, raw_val);
         }
-        if tcp_rest.starts_with("upstream_tls.") {
+        if tcp_rest.starts_with("upstream_tls.") || tcp_rest.starts_with("ip_filter.") {
             warn!(label = %full_key, "ignoring unrecognized docker tcp label");
             return Ok(());
         }
@@ -579,6 +603,8 @@ struct TcpLabelBuilder {
     require_tls: Option<bool>,
     port: Option<u16>,
     lb: Option<LbAlgorithm>,
+    ip_filter_allow_lists: Vec<String>,
+    ip_filter_deny_lists: Vec<String>,
 }
 
 fn parse_single_container(
@@ -760,6 +786,8 @@ fn build_parsed_tcp_service(
             ..Default::default()
         },
         require_tls: builder.require_tls,
+        ip_filter_allow_lists: builder.ip_filter_allow_lists,
+        ip_filter_deny_lists: builder.ip_filter_deny_lists,
     }
 }
 
@@ -810,6 +838,23 @@ impl RouteLabelBuilder {
             .websocket
             .or_else(|| defaults.and_then(|d| d.websocket))
             .unwrap_or(true);
+        let allow_lists = if self.ip_filter_allow_lists.is_empty() {
+            defaults.map_or_default(|d| d.ip_filter_allow_lists.clone())
+        } else {
+            self.ip_filter_allow_lists
+        };
+        let deny_lists = if self.ip_filter_deny_lists.is_empty() {
+            defaults.map_or_default(|d| d.ip_filter_deny_lists.clone())
+        } else {
+            self.ip_filter_deny_lists
+        };
+        if !allow_lists.is_empty() || !deny_lists.is_empty() {
+            route.ip_filter = Some(IpFilterConfig {
+                allow_lists,
+                deny_lists,
+                ..IpFilterConfig::default()
+            });
+        }
 
         let tls = self.tls.or_else(|| defaults.and_then(|d| d.tls));
         let acme = self.acme.or_else(|| defaults.and_then(|d| d.acme));
@@ -844,6 +889,8 @@ fn is_route_field(field: &str) -> bool {
             | "ratelimit.per_day"
             | "max_body"
             | "websocket"
+            | "ip_filter.allow_lists"
+            | "ip_filter.deny_lists"
     )
 }
 
@@ -910,33 +957,11 @@ fn apply_route_label(
         "acme" => {
             builder.acme = Some(parse_bool(full_key, raw_val)?);
         }
-        "ratelimit.per_second" => {
-            let v = parse_positive_u32(full_key, raw_val)?;
-            builder
-                .rate_limit
-                .get_or_insert_with(RateLimitDraft::default)
-                .second = Some(v);
-        }
-        "ratelimit.per_minute" => {
-            let v = parse_positive_u32(full_key, raw_val)?;
-            builder
-                .rate_limit
-                .get_or_insert_with(RateLimitDraft::default)
-                .minute = Some(v);
-        }
-        "ratelimit.per_hour" => {
-            let v = parse_positive_u32(full_key, raw_val)?;
-            builder
-                .rate_limit
-                .get_or_insert_with(RateLimitDraft::default)
-                .hour = Some(v);
-        }
-        "ratelimit.per_day" => {
-            let v = parse_positive_u32(full_key, raw_val)?;
-            builder
-                .rate_limit
-                .get_or_insert_with(RateLimitDraft::default)
-                .day = Some(v);
+        "ratelimit.per_second"
+        | "ratelimit.per_minute"
+        | "ratelimit.per_hour"
+        | "ratelimit.per_day" => {
+            apply_route_ratelimit(builder, full_key, field, raw_val)?;
         }
         "max_body" => {
             builder.max_body_bytes = Some(parse_byte_size(full_key, raw_val)?);
@@ -944,9 +969,39 @@ fn apply_route_label(
         "websocket" => {
             builder.websocket = Some(parse_bool(full_key, raw_val)?);
         }
+        "ip_filter.allow_lists" => {
+            builder
+                .ip_filter_allow_lists
+                .extend(parse_ip_list_names(full_key, raw_val)?);
+        }
+        "ip_filter.deny_lists" => {
+            builder
+                .ip_filter_deny_lists
+                .extend(parse_ip_list_names(full_key, raw_val)?);
+        }
         _ => {
             debug!(label = %full_key, "ignoring unrecognized docker http route label");
         }
+    }
+    Ok(())
+}
+
+fn apply_route_ratelimit(
+    builder: &mut RouteLabelBuilder,
+    full_key: &str,
+    field: &str,
+    raw_val: &str,
+) -> Result<(), LabelParseError> {
+    let v = parse_positive_u32(full_key, raw_val)?;
+    let rl = builder
+        .rate_limit
+        .get_or_insert_with(RateLimitDraft::default);
+    match field {
+        "ratelimit.per_second" => rl.second = Some(v),
+        "ratelimit.per_minute" => rl.minute = Some(v),
+        "ratelimit.per_hour" => rl.hour = Some(v),
+        "ratelimit.per_day" => rl.day = Some(v),
+        _ => {}
     }
     Ok(())
 }
@@ -965,6 +1020,8 @@ fn is_tcp_field(field: &str) -> bool {
             | "require_tls"
             | "port"
             | "lb"
+            | "ip_filter.allow_lists"
+            | "ip_filter.deny_lists"
     )
 }
 
@@ -1016,6 +1073,16 @@ fn apply_tcp_label(
         }
         "lb" => {
             builder.lb = Some(parse_lb_algorithm(full_key, raw_val)?);
+        }
+        "ip_filter.allow_lists" => {
+            builder
+                .ip_filter_allow_lists
+                .extend(parse_ip_list_names(full_key, raw_val)?);
+        }
+        "ip_filter.deny_lists" => {
+            builder
+                .ip_filter_deny_lists
+                .extend(parse_ip_list_names(full_key, raw_val)?);
         }
         _ => {
             debug!(label = %full_key, "ignoring unrecognized docker tcp label");
@@ -1201,6 +1268,25 @@ fn normalized_prefix(raw: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+fn parse_ip_list_names(label: &str, raw: &str) -> Result<Vec<String>, LabelParseError> {
+    let lists = parse_csv(raw);
+    if lists.is_empty() {
+        return Err(LabelParseError::InvalidLabelValue {
+            label: label.to_owned(),
+            reason: "list names cannot be empty".to_owned(),
+        });
+    }
+    for name in &lists {
+        if !is_valid_ip_list_name(name) {
+            return Err(LabelParseError::InvalidLabelValue {
+                label: label.to_owned(),
+                reason: format!("invalid ip_list name '{name}'"),
+            });
+        }
+    }
+    Ok(lists)
 }
 
 fn parse_non_empty(label: &str, raw: &str) -> Result<String, LabelParseError> {
@@ -1976,5 +2062,60 @@ mod tests {
 
         cfg.validate()
             .expect("docker-synthesized config must pass VaelwayConfig::validate()");
+    }
+
+    #[test]
+    fn route_and_tcp_ip_filter_list_labels() {
+        let ctr = make_container(
+            "ipf1",
+            "ipfilter-svc",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.service", "api"),
+                ("vaelway.host", "api.example.com"),
+                ("vaelway.ip_filter.allow_lists", "partners, office"),
+                ("vaelway.ip_filter.deny_lists", "bans"),
+                ("vaelway.http.admin.path", "/admin"),
+                ("vaelway.http.admin.ip_filter.allow_lists", "corp_vpn"),
+                ("vaelway.tcp.listener", "tcp_5432"),
+                ("vaelway.tcp.mode", "postgres"),
+                ("vaelway.tcp.port", "5432"),
+                ("vaelway.tcp.ip_filter.allow_lists", "db_clients"),
+                ("vaelway.tcp.ip_filter.deny_lists", "bans"),
+            ],
+            vec![("bridge", "172.17.0.60")],
+            vec![tcp_port(8080, None)],
+        );
+
+        let patch = parse_containers(&[ctr], &DockerProviderConfig::default());
+        let admin_route = &patch.routes["api.admin"];
+        let filter = admin_route.ip_filter.as_ref().expect("route ip_filter");
+        assert_eq!(filter.allow_lists, vec!["corp_vpn"]);
+        assert_eq!(filter.deny_lists, vec!["bans"]);
+
+        let tcp = &patch.tcp_services["api"];
+        let tcp_filter = tcp.ip_filter.as_ref().expect("tcp ip_filter");
+        assert_eq!(tcp_filter.allow_lists, vec!["db_clients"]);
+        assert_eq!(tcp_filter.deny_lists, vec!["bans"]);
+
+        // Single-route container uses default route directly
+        let single = make_container(
+            "ipf2",
+            "single-svc",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.service", "single"),
+                ("vaelway.host", "single.example.com"),
+                ("vaelway.ip_filter.deny_lists", "tor_exit, bans"),
+            ],
+            vec![("bridge", "172.17.0.61")],
+            vec![tcp_port(8080, None)],
+        );
+        let single_patch = parse_containers(&[single], &DockerProviderConfig::default());
+        let single_filter = single_patch.routes["single"]
+            .ip_filter
+            .as_ref()
+            .expect("single route ip_filter");
+        assert_eq!(single_filter.deny_lists, vec!["tor_exit", "bans"]);
     }
 }

@@ -3,9 +3,11 @@
 //! See the crate README for configuration ownership and startup-only setting restrictions.
 
 mod certificates;
+pub mod ip_list_sync;
 mod merger;
 pub mod runtime;
 
+pub use ip_list_sync::IpListController;
 pub use runtime::{
     RunningVaelway, RuntimeHandle, RuntimeOptions, VaelwayRuntime, run_until_signal,
 };

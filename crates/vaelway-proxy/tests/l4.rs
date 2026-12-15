@@ -9,9 +9,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use vaelway_core::config::{
-    ListenerProtocol, TcpServiceConfig, TcpTlsMode, UpstreamConfig, UpstreamTlsConfig,
-    VaelwayConfig,
+    IpFilterConfig, IpListConfig, ListenerProtocol, TcpServiceConfig, TcpTlsMode, UpstreamConfig,
+    UpstreamTlsConfig, VaelwayConfig,
 };
+use vaelway_core::ip_lists::IpListSourceKind;
 use vaelway_proxy::PrefixedStream;
 use vaelway_tls::{DevCa, DynamicCertResolver, build_upstream_tls_config};
 
@@ -541,4 +542,124 @@ async fn mysql_auth_switch_and_fast_auth_sequence_relay() {
     backend.await.unwrap();
     drop(client);
     proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn tcp_service_direct_ip_filter_drops_before_tls_handshake() {
+    let (address, backend) = echo_backend(false, b"PONG").await;
+    let mut cfg = config(address, TcpTlsMode::RawTls);
+    cfg.ip_lists.insert(
+        "tcp_deny".into(),
+        IpListConfig::Inline {
+            cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_catch_all: false,
+        },
+    );
+    cfg.tcp_services.get_mut("db").unwrap().ip_filter = Some(IpFilterConfig {
+        deny_lists: vec!["tcp_deny".into()],
+        ..IpFilterConfig::default()
+    });
+    let proxy = common::Running::new(cfg).await;
+    proxy
+        .engine
+        .ip_lists()
+        .upsert_list("tcp_deny", IpListSourceKind::Inline, 10, false);
+    proxy
+        .engine
+        .ip_lists()
+        .update_compiled("tcp_deny", &["127.0.0.1/32".parse().unwrap()], None, 1)
+        .unwrap();
+
+    let mut raw = TcpStream::connect(proxy.address).await.unwrap();
+    let _ = raw
+        .write_all(&[0x16, 0x03, 0x01, 0x00, 0x05, 1, 0, 0, 1, 0])
+        .await;
+    let mut buf = [0_u8; 64];
+    match tokio::time::timeout(Duration::from_secs(2), raw.read(&mut buf))
+        .await
+        .unwrap()
+    {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!("expected immediate pre-TLS drop, got {other:?}"),
+    }
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn tcp_service_sni_ip_filter_drops_before_tls_handshake() {
+    let (addr_a, backend_a) = echo_backend(false, b"PONGA").await;
+    let (addr_b, backend_b) = echo_backend(false, b"PONGB").await;
+    let mut cfg = config(addr_a, TcpTlsMode::RawTls);
+    cfg.ip_lists.insert(
+        "tcp_deny".into(),
+        IpListConfig::Inline {
+            cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_catch_all: false,
+        },
+    );
+    let svc_a = cfg.tcp_services.get_mut("db").unwrap();
+    svc_a.sni = vec!["a.db.local".into()];
+    svc_a.ip_filter = Some(IpFilterConfig {
+        deny_lists: vec!["tcp_deny".into()],
+        ..IpFilterConfig::default()
+    });
+    cfg.tcp_services.insert(
+        "db_b".into(),
+        TcpServiceConfig {
+            listener: "test".into(),
+            mode: TcpTlsMode::RawTls,
+            sni: vec!["b.db.local".into()],
+            upstreams: vec![UpstreamConfig {
+                address: addr_b.to_string(),
+                ..UpstreamConfig::default()
+            }],
+            ..TcpServiceConfig::default()
+        },
+    );
+    let proxy = common::Running::new(cfg).await;
+    proxy
+        .engine
+        .ip_lists()
+        .upsert_list("tcp_deny", IpListSourceKind::Inline, 10, false);
+    proxy
+        .engine
+        .ip_lists()
+        .update_compiled("tcp_deny", &["127.0.0.1/32".parse().unwrap()], None, 1)
+        .unwrap();
+
+    let connector = TlsConnector::from(
+        build_upstream_tls_config(&UpstreamTlsConfig {
+            insecure_skip_verify: true,
+            ..UpstreamTlsConfig::default()
+        })
+        .unwrap(),
+    );
+    let denied = connector
+        .connect(
+            ServerName::try_from("a.db.local".to_owned()).unwrap(),
+            TcpStream::connect(proxy.address).await.unwrap(),
+        )
+        .await;
+    assert!(
+        denied.is_err(),
+        "denied SNI service must drop before TLS ServerHello"
+    );
+
+    let mut allowed = tls(
+        TcpStream::connect(proxy.address).await.unwrap(),
+        "b.db.local",
+    )
+    .await;
+    ping(&mut allowed, b"PONGB").await;
+
+    drop(allowed);
+    proxy.shutdown().await;
+    backend_a.abort();
+    backend_b.abort();
 }

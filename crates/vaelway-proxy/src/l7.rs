@@ -28,6 +28,7 @@ use vaelway_core::config::{
     UpstreamProtocol, host_matches_pattern, normalize_http_path_strict,
 };
 use vaelway_core::error::VaelwayError;
+use vaelway_core::ip_lists::IpListRegistry;
 use vaelway_core::snapshot::{
     CompiledHostBucket, CompiledListener, CompiledRoute, CompiledService, RuntimeSnapshot,
 };
@@ -212,24 +213,23 @@ pub fn forwarded_headers(
     tls: bool,
     host: &str,
 ) -> IpAddr {
+    let empty = IpListRegistry::new();
+    forwarded_headers_with_lists(headers, peer, trusted, &[], &empty, tls, host)
+}
+
+/// Strips untrusted forwarding metadata and appends the socket peer, consulting both inline
+/// `trusted` CIDRs and named `trusted_lists` in [`IpListRegistry`].
+pub fn forwarded_headers_with_lists(
+    headers: &mut HeaderMap,
+    peer: IpAddr,
+    trusted: &[ipnet::IpNet],
+    trusted_lists: &[String],
+    ip_lists: &IpListRegistry,
+    tls: bool,
+    host: &str,
+) -> IpAddr {
     let peer = normalize_ip(peer);
-    let is_trusted = trusted.iter().any(|net| net.contains(&peer));
-    let chain = is_trusted
-        .then(|| header(headers, "x-forwarded-for"))
-        .flatten();
-    // Walk right-to-left to the first untrusted hop, not the attacker-controlled left edge.
-    let mut client = peer;
-    if let Some(chain) = &chain {
-        for hop in chain.split(',').rev() {
-            if !trusted.iter().any(|net| net.contains(&client)) {
-                break;
-            }
-            let Ok(ip) = hop.trim().parse::<IpAddr>() else {
-                break;
-            };
-            client = normalize_ip(ip);
-        }
-    }
+    let (client, chain) = resolve_client_ip(headers, peer, trusted, trusted_lists, ip_lists);
     headers.remove("forwarded");
     let value = chain.map_or_else(|| peer.to_string(), |chain| format!("{chain}, {peer}"));
     insert(headers, "x-forwarded-for", &value);
@@ -240,6 +240,43 @@ pub fn forwarded_headers(
     );
     insert(headers, "x-forwarded-host", host);
     client
+}
+
+fn is_trusted_hop(
+    ip: IpAddr,
+    trusted: &[ipnet::IpNet],
+    trusted_lists: &[String],
+    ip_lists: &IpListRegistry,
+) -> bool {
+    trusted.iter().any(|net| net.contains(&ip)) || ip_lists.matches_any_list(trusted_lists, ip)
+}
+
+fn resolve_client_ip(
+    headers: &HeaderMap,
+    peer: IpAddr,
+    trusted: &[ipnet::IpNet],
+    trusted_lists: &[String],
+    ip_lists: &IpListRegistry,
+) -> (IpAddr, Option<String>) {
+    let peer = normalize_ip(peer);
+    let is_trusted = is_trusted_hop(peer, trusted, trusted_lists, ip_lists);
+    let chain = is_trusted
+        .then(|| header(headers, "x-forwarded-for"))
+        .flatten();
+    // Walk right-to-left to the first untrusted hop, not the attacker-controlled left edge.
+    let mut client = peer;
+    if let Some(chain) = &chain {
+        for hop in chain.split(',').rev() {
+            if !is_trusted_hop(client, trusted, trusted_lists, ip_lists) {
+                break;
+            }
+            let Ok(ip) = hop.trim().parse::<IpAddr>() else {
+                break;
+            };
+            client = normalize_ip(ip);
+        }
+    }
+    (client, chain)
 }
 
 fn normalize_ip(ip: IpAddr) -> IpAddr {
@@ -746,14 +783,10 @@ impl Middleware {
         route: &CompiledRoute,
         headers: &mut HeaderMap,
         ip: IpAddr,
+        ip_lists: &IpListRegistry,
     ) -> Result<(), Response<ProxyBody>> {
         let ip = normalize_ip(ip);
-        if let Some(filter) = &route.ip_filter
-            && (filter.deny.iter().any(|net| net.contains(&ip))
-                || (!filter.allow.is_empty() && !filter.allow.iter().any(|net| net.contains(&ip))))
-        {
-            return Err(response(StatusCode::FORBIDDEN, "forbidden"));
-        }
+        check_route_ip_filter(route, ip, ip_lists)?;
         if let Some(limit) = &route.rate_limit {
             let partition = match &limit.key_by {
                 RateLimitKeyBy::Ip => ip.to_string(),
@@ -990,10 +1023,12 @@ pub(crate) async fn handle(
         return Ok(response(StatusCode::BAD_REQUEST, "invalid path"));
     };
     let mut headers = request.headers().clone();
-    let ip = forwarded_headers(
+    let ip = forwarded_headers_with_lists(
         &mut headers,
         peer.ip(),
         &router.snapshot.trusted_proxies,
+        &router.snapshot.trusted_proxies_lists,
+        &engine.ip_lists,
         listener.tls,
         &host,
     );
@@ -1039,7 +1074,55 @@ pub(crate) async fn handle(
                 SpanKind::Server,
             )
         });
-    let completion = Completion {
+    let completion = build_access_completion(
+        engine, &headers, ip, &method, host, path, protocol, &response, route, trace, span,
+        started, wall,
+    );
+    Ok(response.map(|inner| {
+        ObservedBody {
+            inner,
+            completion: Some(completion),
+        }
+        .boxed_unsync()
+    }))
+}
+
+fn check_route_ip_filter(
+    route: &CompiledRoute,
+    ip: IpAddr,
+    ip_lists: &IpListRegistry,
+) -> Result<(), Response<ProxyBody>> {
+    if let Some(filter) = &route.ip_filter
+        && let Some(list) = ip_lists.matches_filter(filter, ip)
+    {
+        metrics::counter!(
+            "vaelway_ip_filter_denied_total",
+            "scope" => "route",
+            "list" => list
+        )
+        .increment(1);
+        return Err(response(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_access_completion(
+    engine: Arc<ProxyEngine>,
+    headers: &HeaderMap,
+    ip: IpAddr,
+    method: &Method,
+    host: String,
+    path: String,
+    protocol: String,
+    response: &Response<ProxyBody>,
+    route: Option<CompiledRoute>,
+    trace: Option<TraceContext>,
+    span: Option<SpanRecord>,
+    started: Instant,
+    wall: SystemTime,
+) -> Completion {
+    Completion {
         engine,
         selected: None,
         permit: None,
@@ -1063,17 +1146,10 @@ pub(crate) async fn handle(
             upstream: None,
             trace_id: trace.map(|t| t.trace_id),
             tls_version: None,
-            user_agent: header(&headers, "user-agent"),
+            user_agent: header(headers, "user-agent"),
             protocol,
         },
-    };
-    Ok(response.map(|inner| {
-        ObservedBody {
-            inner,
-            completion: Some(completion),
-        }
-        .boxed_unsync()
-    }))
+    }
 }
 
 #[expect(
@@ -1122,6 +1198,26 @@ async fn dispatch(
             "application/octet-stream",
         );
         return Ok(res);
+    }
+    if snapshot.ip_filter_use_forwarded_ip
+        && let Some(filter) = &snapshot.global_ip_filter
+    {
+        let (client_ip, _) = resolve_client_ip(
+            request.headers(),
+            peer.ip(),
+            &snapshot.trusted_proxies,
+            &snapshot.trusted_proxies_lists,
+            &engine.ip_lists,
+        );
+        if let Some(list) = engine.ip_lists.matches_filter(filter, client_ip) {
+            metrics::counter!(
+                "vaelway_ip_filter_denied_total",
+                "scope" => "global",
+                "list" => list
+            )
+            .increment(1);
+            return Ok(response(StatusCode::FORBIDDEN, "forbidden"));
+        }
     }
     if !tls && let Some(port) = listener.redirect_https_port {
         if !snapshot.config.routes.values().any(|route| {
@@ -1198,10 +1294,12 @@ async fn dispatch(
     }
     hop_headers(request.headers_mut(), upgrade, &protected);
     request.headers_mut().remove("expect");
-    let ip = forwarded_headers(
+    let ip = forwarded_headers_with_lists(
         request.headers_mut(),
         peer.ip(),
         &snapshot.trusted_proxies,
+        &snapshot.trusted_proxies_lists,
+        &engine.ip_lists,
         tls,
         &host,
     );
@@ -1224,7 +1322,7 @@ async fn dispatch(
     }
     if let Err(res) = engine
         .middleware
-        .security(route, request.headers_mut(), ip)
+        .security(route, request.headers_mut(), ip, &engine.ip_lists)
         .await
     {
         return Ok(res);
@@ -1752,6 +1850,7 @@ mod hardening_tests {
                     &snapshot.http_hosts.fallback.routes[0],
                     &mut HeaderMap::new(),
                     "::ffff:192.0.2.1".parse().unwrap(),
+                    &IpListRegistry::new(),
                 )
                 .await;
             assert_eq!(result.is_err(), deny);

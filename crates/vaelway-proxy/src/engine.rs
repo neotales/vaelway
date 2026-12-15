@@ -15,6 +15,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 use vaelway_core::config::ListenerProtocol;
 use vaelway_core::error::VaelwayError;
+use vaelway_core::ip_lists::IpListRegistry;
 use vaelway_core::snapshot::{CompiledListener, RuntimeSnapshot};
 use vaelway_core::traits::{
     AcmeChallengeHandler, ListenerStatus, ProxyRuntimeStatus, ProxyStatusProvider,
@@ -76,6 +77,7 @@ pub struct ProxyEngine {
     pub health: Arc<HealthRegistry>,
     /// Deployment outcome recorder.
     pub outcomes: Arc<SlotOutcomeRecorder>,
+    pub(crate) ip_lists: Arc<IpListRegistry>,
     pub(crate) acme: Arc<dyn AcmeChallengeHandler>,
     pub(crate) access: Arc<AccessLogger>,
     pub(crate) exporter: Arc<OtlpSpanExporter>,
@@ -121,6 +123,7 @@ impl ProxyEngine {
             resolver,
             health,
             outcomes,
+            ip_lists: Arc::new(IpListRegistry::new()),
             acme,
             access,
             exporter,
@@ -133,6 +136,18 @@ impl ProxyEngine {
             shutdown: Mutex::new(None),
             apply_lock: Mutex::new(()),
         })
+    }
+
+    /// Replaces the shared [`IpListRegistry`] before starting listeners.
+    #[must_use]
+    pub fn with_ip_lists(mut self, ip_lists: Arc<IpListRegistry>) -> Self {
+        self.ip_lists = ip_lists;
+        self
+    }
+
+    /// Returns the shared [`IpListRegistry`].
+    pub fn ip_lists(&self) -> Arc<IpListRegistry> {
+        self.ip_lists.clone()
     }
 
     /// Compiles before publishing, so a rejected reload leaves live routes intact.
@@ -243,78 +258,138 @@ impl ProxyEngine {
                         }
                     };
                     let _ = stream.set_nodelay(true);
+                    if self.pre_tls_denied(peer) {
+                        drop(stream);
+                        continue;
+                    }
                     if state.config.max_connections.is_some_and(|max| state.active.load(Ordering::Relaxed) >= max as u64) { continue; }
                     state.active.fetch_add(1, Ordering::Relaxed);
                     metrics::gauge!("vaelway_active_connections", "listener" => state.config.name.clone()).increment(1.0);
                     let state = state.clone();
                     let engine = self.clone();
                     let shutdown = shutdown.clone();
-                    connections.spawn(async move {
-                        let guard = ConnectionGuard(state.clone());
-                        let config = state.config.clone();
-                        let generation = engine.active.load_full();
-                        let snapshot = generation.snapshot.clone();
-                        if config.protocol == ListenerProtocol::Tcp {
-                            if let Err(error) = crate::l4::serve(stream, peer, &config.name, generation.clone(), engine.resolver.clone()).await {
-                                tracing::debug!(listener = %config.name, bind = %state.bind, %peer, %error, "TCP connection closed");
-                            }
-                            return;
-                        }
-                        let io: crate::l4::BoxIo = if config.tls {
-                            let cell = if config.http2 { &generation.l7_h2_tls } else { &generation.l7_tls };
-                            let tls = match cell.get_or_try_init(|| async { server_tls(&engine.resolver, &snapshot, &config).map(TlsAcceptor::from) }).await {
-                                Ok(tls) => tls,
-                                Err(error) => {
-                                    tracing::error!(listener = %config.name, bind = %state.bind, %error, "listener TLS configuration failed");
-                                    return;
-                                }
-                            };
-                            match tokio::time::timeout(config.read_timeout, tls.accept(stream)).await {
-                                Ok(Ok(stream)) => Box::new(stream),
-                                error => {
-                                    tracing::debug!(listener = %config.name, bind = %state.bind, %peer, ?error, "TLS handshake failed");
-                                    return;
-                                }
-                            }
-                        } else { Box::new(stream) };
-                        let io = Box::new(crate::l4::IdleStream::with_timeouts(
-                            io, config.idle_timeout, config.read_timeout, config.write_timeout,
-                        ));
-                        let io = ConnectionIo { inner: io, _guard: guard };
-                        let upgraded = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                        let io = crate::framing::FramingStream::new(io, upgraded.clone());
-                        let service = service_fn(move |request| {
-                            let engine = engine.clone();
-                            let config = config.clone();
-                            let upgraded = upgraded.clone();
-                            async move {
-                                let response = crate::l7::handle(engine, request, peer, config).await?;
-                                if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
-                                    upgraded.store(true, Ordering::Release);
-                                }
-                                Ok::<_, std::convert::Infallible>(response)
-                            }
-                        });
-                        let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-                        if !state.config.http2 || (!state.config.tls && !state.config.h2c) { builder = builder.http1_only(); }
-                        builder.http1().header_read_timeout(state.config.read_timeout).timer(hyper_util::rt::TokioTimer::new());
-                        let connection = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
-                        tokio::pin!(connection);
-                        let mut shutdown = shutdown;
-                        tokio::select! {
-                            _ = &mut connection => {}
-                            _ = shutdown.changed() => {
-                                connection.as_mut().graceful_shutdown();
-                                let _ = tokio::time::timeout(state.config.drain_timeout, &mut connection).await;
-                            }
-                        }
-                    });
+                    connections.spawn(engine.serve_connection(stream, peer, state, shutdown));
                 }
             }
         }
         state.listening.store(false, Ordering::Relaxed);
         drop(listener);
         drain_connections(connections, &state).await;
+    }
+
+    async fn serve_connection(
+        self: Arc<Self>,
+        stream: tokio::net::TcpStream,
+        peer: std::net::SocketAddr,
+        state: Arc<ListenerState>,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        let guard = ConnectionGuard(state.clone());
+        let config = state.config.clone();
+        let generation = self.active.load_full();
+        let snapshot = generation.snapshot.clone();
+        if config.protocol == ListenerProtocol::Tcp {
+            if let Err(error) = crate::l4::serve(
+                stream,
+                peer,
+                &config.name,
+                generation.clone(),
+                self.resolver.clone(),
+                self.ip_lists.clone(),
+            )
+            .await
+            {
+                tracing::debug!(listener = %config.name, bind = %state.bind, %peer, %error, "TCP connection closed");
+            }
+            return;
+        }
+        let io: crate::l4::BoxIo = if config.tls {
+            let cell = if config.http2 {
+                &generation.l7_h2_tls
+            } else {
+                &generation.l7_tls
+            };
+            let tls = match cell
+                .get_or_try_init(|| async {
+                    server_tls(&self.resolver, &snapshot, &config).map(TlsAcceptor::from)
+                })
+                .await
+            {
+                Ok(tls) => tls,
+                Err(error) => {
+                    tracing::error!(listener = %config.name, bind = %state.bind, %error, "listener TLS configuration failed");
+                    return;
+                }
+            };
+            match tokio::time::timeout(config.read_timeout, tls.accept(stream)).await {
+                Ok(Ok(stream)) => Box::new(stream),
+                error => {
+                    tracing::debug!(listener = %config.name, bind = %state.bind, %peer, ?error, "TLS handshake failed");
+                    return;
+                }
+            }
+        } else {
+            Box::new(stream)
+        };
+        let io = Box::new(crate::l4::IdleStream::with_timeouts(
+            io,
+            config.idle_timeout,
+            config.read_timeout,
+            config.write_timeout,
+        ));
+        let io = ConnectionIo {
+            inner: io,
+            _guard: guard,
+        };
+        let upgraded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let io = crate::framing::FramingStream::new(io, upgraded.clone());
+        let engine = self;
+        let service = service_fn(move |request| {
+            let engine = engine.clone();
+            let config = config.clone();
+            let upgraded = upgraded.clone();
+            async move {
+                let response = crate::l7::handle(engine, request, peer, config).await?;
+                if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
+                    upgraded.store(true, Ordering::Release);
+                }
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+        let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+        if !state.config.http2 || (!state.config.tls && !state.config.h2c) {
+            builder = builder.http1_only();
+        }
+        builder
+            .http1()
+            .header_read_timeout(state.config.read_timeout)
+            .timer(hyper_util::rt::TokioTimer::new());
+        let connection = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
+        tokio::pin!(connection);
+        tokio::select! {
+            _ = &mut connection => {}
+            _ = shutdown.changed() => {
+                connection.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(state.config.drain_timeout, &mut connection).await;
+            }
+        }
+    }
+
+    fn pre_tls_denied(&self, peer: std::net::SocketAddr) -> bool {
+        let active = self.active.load();
+        if !active.snapshot.ip_filter_use_forwarded_ip
+            && let Some(filter) = &active.snapshot.global_ip_filter
+            && let Some(list) = self.ip_lists.matches_filter(filter, peer.ip())
+        {
+            metrics::counter!(
+                "vaelway_ip_filter_denied_total",
+                "scope" => "global",
+                "list" => list
+            )
+            .increment(1);
+            return true;
+        }
+        false
     }
 
     /// Waits for accept loops and their graceful drain after signalling shutdown.

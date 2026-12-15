@@ -69,6 +69,14 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         )
         .route("/api/v1/services", get(list_services))
         .route("/api/v1/tcp-services", get(list_tcp_services))
+        .route("/api/v1/ip-lists", get(list_ip_lists))
+        .route(
+            "/api/v1/ip-lists/{name}/entries",
+            get(list_ip_list_entries)
+                .post(add_ip_list_entry)
+                .delete(delete_ip_list_entry),
+        )
+        .route("/api/v1/ip-lists/{name}/refresh", post(refresh_ip_list))
         .route("/api/v1/deployments", get(list_deployments))
         .route("/api/v1/deployments/{service}/stage", post(stage_slot))
         .route("/api/v1/deployments/{service}/shift", post(shift_weights))
@@ -359,6 +367,153 @@ async fn list_tcp_services(
         services.push(value);
     }
     Ok(Json(services))
+}
+
+#[allow(clippy::unused_async)]
+async fn list_ip_lists(
+    State(state): State<Arc<AdminState>>,
+) -> Json<Vec<vaelway_core::ip_lists::IpListStatus>> {
+    Json(state.ip_lists.statuses())
+}
+
+#[allow(clippy::unused_async)]
+async fn list_ip_list_entries(
+    State(state): State<Arc<AdminState>>,
+    Path(name): Path<String>,
+    Query(query): Query<IpListEntriesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(100).min(1000);
+    let status = state
+        .ip_lists
+        .status(&name)
+        .ok_or_else(|| ApiError::not_found(format!("ip_list '{name}'")))?;
+    let (total, entries) = state
+        .ip_lists
+        .entries(&name, offset, limit)
+        .ok_or_else(|| ApiError::not_found(format!("ip_list '{name}'")))?;
+    Ok(Json(json!({
+        "name": name,
+        "source": status.source,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "entries": entries,
+    })))
+}
+
+async fn add_ip_list_entry(
+    State(state): State<Arc<AdminState>>,
+    Extension(meta): Extension<RequestMeta>,
+    Path(name): Path<String>,
+    Json(body): Json<IpListBanBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let path = format!("/api/v1/ip-lists/{name}/entries");
+    let mut audit_meta = json!({ "list": name, "cidr": body.cidr });
+    let result = async {
+        if body
+            .ttl
+            .is_some_and(|duration| duration.as_duration().is_zero())
+        {
+            return Err(ApiError::bad_request("ttl must be greater than 0"));
+        }
+        let cidr = vaelway_core::ip_matcher::parse_ip_entry(&body.cidr, true)
+            .map_err(ApiError::bad_request)?;
+        let ttl = match body.ttl {
+            Some(ttl) => Some(ttl),
+            None => match state.runtime.current_config().await.ip_lists.get(&name) {
+                Some(vaelway_core::config::IpListConfig::Api { default_ttl, .. }) => *default_ttl,
+                _ => None,
+            },
+        };
+        audit_meta["cidr"] = json!(cidr.to_string());
+        if let Some(ttl) = ttl {
+            audit_meta["ttl"] = json!(ttl);
+        }
+        if let Some(reason) = &body.reason {
+            audit_meta["reason"] = json!(reason);
+        }
+        let entry = state
+            .ip_list_ops
+            .add_entry(&name, cidr, ttl, body.reason)
+            .await?;
+        serde_json::to_value(entry)
+            .map_err(|err| ApiError::from(VaelwayError::Internal(err.to_string())))
+    }
+    .await;
+    finish_mutation(
+        &state,
+        &meta,
+        "admin.ip_list.ban",
+        "POST",
+        &path,
+        audit_meta,
+        result,
+    )
+    .await
+    .map(|body| (StatusCode::CREATED, body))
+}
+
+async fn delete_ip_list_entry(
+    State(state): State<Arc<AdminState>>,
+    Extension(meta): Extension<RequestMeta>,
+    Path(name): Path<String>,
+    Query(query): Query<IpListUnbanQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let path = format!("/api/v1/ip-lists/{name}/entries");
+    let mut audit_meta = json!({ "list": name, "cidr": query.cidr });
+    let result = async {
+        let cidr = vaelway_core::ip_matcher::parse_ip_entry(&query.cidr, true)
+            .map_err(ApiError::bad_request)?;
+        let canonical = vaelway_core::ip_matcher::normalize_ip_net(cidr);
+        audit_meta["cidr"] = json!(canonical.to_string());
+        let removed = state.ip_list_ops.remove_entry(&name, canonical).await?;
+        if !removed {
+            return Err(ApiError::not_found(format!(
+                "entry '{canonical}' not found in ip_list '{name}'"
+            )));
+        }
+        Ok(json!({
+            "ok": true,
+            "name": name,
+            "cidr": canonical,
+        }))
+    }
+    .await;
+    finish_mutation(
+        &state,
+        &meta,
+        "admin.ip_list.unban",
+        "DELETE",
+        &path,
+        audit_meta,
+        result,
+    )
+    .await
+}
+
+async fn refresh_ip_list(
+    State(state): State<Arc<AdminState>>,
+    Extension(meta): Extension<RequestMeta>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let path = format!("/api/v1/ip-lists/{name}/refresh");
+    let result = async {
+        let status = state.ip_list_ops.refresh(&name).await?;
+        serde_json::to_value(status)
+            .map_err(|err| ApiError::from(VaelwayError::Internal(err.to_string())))
+    }
+    .await;
+    finish_mutation(
+        &state,
+        &meta,
+        "admin.ip_list.refresh",
+        "POST",
+        &path,
+        json!({ "list": name }),
+        result,
+    )
+    .await
 }
 
 async fn list_deployments(
@@ -733,6 +888,28 @@ fn audit_offset(params: &AuditParams) -> Result<u64, ApiError> {
 #[allow(clippy::unused_async)]
 async fn not_found() -> ApiError {
     ApiError::not_found("route not found")
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct IpListEntriesQuery {
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IpListBanBody {
+    cidr: String,
+    #[serde(default)]
+    ttl: Option<vaelway_core::types::ConfigDuration>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IpListUnbanQuery {
+    cidr: String,
 }
 
 #[derive(Debug, Default, Deserialize)]

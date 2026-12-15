@@ -8,7 +8,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use vaelway_config::ConfigLoader;
-use vaelway_core::config::VaelwayConfig;
+use vaelway_core::config::{IpListConfig, VaelwayConfig};
+use vaelway_core::ip_lists::LkgFeedFile;
+use vaelway_core::ip_matcher::parse_ip_list_text;
 use vaelway_tls::FileCertificateStore;
 
 use crate::cli::Source;
@@ -176,6 +178,9 @@ async fn inspect(config: &VaelwayConfig, upstreams: bool, checks: &mut Vec<Value
         };
         checks.push(check("docker", if reachable { "pass" } else { "warn" }, format!("{endpoint}: {}", if reachable { "reachable" } else { "unreachable" }), if reachable { "" } else { "Start Docker and grant socket access, or correct docker.endpoint; static routes still work." }));
     }
+    if !config.ip_lists.is_empty() {
+        inspect_ip_lists(config, checks);
+    }
     if upstreams {
         let mut addresses = std::collections::BTreeSet::new();
         for service in config.services.values() {
@@ -235,6 +240,100 @@ fn writable(path: &Path) -> std::io::Result<()> {
         .open(&probe)?;
     drop(file);
     fs::remove_file(probe)
+}
+
+fn inspect_ip_lists(config: &VaelwayConfig, checks: &mut Vec<Value>) {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let dir = config.state_dir.join("ip_lists");
+    for (name, list_cfg) in &config.ip_lists {
+        match list_cfg {
+            IpListConfig::Inline { .. } | IpListConfig::Api { .. } => {}
+            IpListConfig::File {
+                path,
+                max_entries,
+                min_entries,
+                allow_catch_all,
+                ..
+            } => match fs::read_to_string(path) {
+                Err(error) => checks.push(check(
+                    &format!("ip_list.{name}"),
+                    "fail",
+                    format!("cannot read {}: {error}", path.display()),
+                    "Create the IP list file and grant Vaelway read permission.",
+                )),
+                Ok(text) => match parse_ip_list_text(&text, *max_entries, *allow_catch_all) {
+                    Err(error) => checks.push(check(
+                        &format!("ip_list.{name}"),
+                        "fail",
+                        error,
+                        "Fix invalid entries, max_entries, or /0 catch-all rules in the IP list file.",
+                    )),
+                    Ok(cidrs) if cidrs.len() < *min_entries => checks.push(check(
+                        &format!("ip_list.{name}"),
+                        "fail",
+                        format!("{} entries below min_entries ({min_entries})", cidrs.len()),
+                        "Ensure the IP list file satisfies min_entries.",
+                    )),
+                    Ok(cidrs) => checks.push(check(
+                        &format!("ip_list.{name}"),
+                        "pass",
+                        format!("{} ({} entries)", path.display(), cidrs.len()),
+                        "",
+                    )),
+                },
+            },
+            IpListConfig::Http { max_stale, .. } => {
+                let lkg_path = dir.join(format!("{name}.lkg.json"));
+                match fs::read(&lkg_path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => checks.push(check(
+                        &format!("ip_list.{name}"),
+                        "warn",
+                        format!("no last-known-good cache at {}", lkg_path.display()),
+                        "Start Vaelway or run vaelway ip-list refresh to populate the LKG cache.",
+                    )),
+                    Err(error) => checks.push(check(
+                        &format!("ip_list.{name}"),
+                        "warn",
+                        format!("cannot read LKG cache {}: {error}", lkg_path.display()),
+                        "Check permissions on the ip_lists state directory.",
+                    )),
+                    Ok(bytes) => match serde_json::from_slice::<LkgFeedFile>(&bytes) {
+                        Err(error) => checks.push(check(
+                            &format!("ip_list.{name}"),
+                            "warn",
+                            format!("corrupt LKG cache {}: {error}", lkg_path.display()),
+                            "Remove or refresh the corrupted LKG cache file.",
+                        )),
+                        Ok(lkg) => {
+                            let max_stale_secs =
+                                i64::try_from(max_stale.as_duration().as_secs()).unwrap_or(i64::MAX);
+                            let age = now.saturating_sub(lkg.fetched_at);
+                            if age > max_stale_secs {
+                                checks.push(check(
+                                    &format!("ip_list.{name}"),
+                                    "warn",
+                                    format!(
+                                        "LKG cache stale ({} entries, age {}s > max_stale {}s)",
+                                        lkg.cidrs.len(),
+                                        age,
+                                        max_stale_secs
+                                    ),
+                                    "Check outbound HTTP connectivity or run vaelway ip-list refresh.",
+                                ));
+                            } else {
+                                checks.push(check(
+                                    &format!("ip_list.{name}"),
+                                    "pass",
+                                    format!("LKG cache fresh ({} entries)", lkg.cidrs.len()),
+                                    "",
+                                ));
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn print_table(report: &Value) {

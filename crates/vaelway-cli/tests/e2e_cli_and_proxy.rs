@@ -1062,3 +1062,284 @@ async fn combined_acme_https_postgres_mysql_redis_logs_and_metrics() {
     http_task.abort();
     echo_task.abort();
 }
+
+fn write_ip_list_cli_fixture(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let state_dir = dir.join("state");
+    let ip_lists_dir = state_dir.join("ip_lists");
+    fs::create_dir_all(&ip_lists_dir).unwrap();
+
+    let allow_file = dir.join("allow.txt");
+    fs::write(&allow_file, "198.51.100.0/24\n").unwrap();
+
+    let stale_lkg = serde_json::json!({
+        "version": 1,
+        "etag": "\"v1\"",
+        "last_modified": null,
+        "fetched_at": 100,
+        "cidrs": ["203.0.113.5/32"]
+    });
+    fs::write(
+        ip_lists_dir.join("remote_bans.lkg.json"),
+        serde_json::to_vec(&stale_lkg).unwrap(),
+    )
+    .unwrap();
+
+    let api_bans = serde_json::json!({
+        "version": 1,
+        "entries": [{
+            "cidr": "198.51.100.99/32",
+            "added_at": 100,
+            "expires_at": null,
+            "reason": "abuse"
+        }]
+    });
+    fs::write(
+        ip_lists_dir.join("api_bans.api.json"),
+        serde_json::to_vec(&api_bans).unwrap(),
+    )
+    .unwrap();
+
+    let cfg_path = dir.join("vaelway.json");
+    let cfg = serde_json::json!({
+        "state_dir": state_dir,
+        "listeners": { "http": { "bind": "127.0.0.1:0", "protocol": "http" } },
+        "ip_lists": {
+            "static_allow": { "source": "inline", "cidrs": ["10.0.0.0/8"] },
+            "file_allow": { "source": "file", "path": allow_file },
+            "remote_bans": {
+                "source": "http",
+                "url": "https://lists.example.org/bans.txt",
+                "max_stale": "1h"
+            },
+            "api_bans": { "source": "api" }
+        },
+        "security": {
+            "ip_filter": { "deny_lists": ["remote_bans", "api_bans"] }
+        },
+        "services": {
+            "app": { "upstreams": [{ "address": "127.0.0.1:9000" }] }
+        },
+        "routes": {
+            "app": {
+                "hosts": ["app.example.com"],
+                "paths": ["/", "/{*rest}"],
+                "service": "app",
+                "ip_filter": { "allow_lists": ["static_allow", "file_allow"] }
+            }
+        }
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    (cfg_path, allow_file)
+}
+
+#[test]
+fn cli_explain_client_ip_evaluates_all_list_sources() {
+    let dir = TempDir::new().unwrap();
+    let (cfg_path, _) = write_ip_list_cli_fixture(dir.path());
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    let ok = parsed(
+        &cli(
+            dir.path(),
+            &[
+                "explain",
+                "-c",
+                cfg_arg,
+                "--host",
+                "app.example.com",
+                "--client-ip",
+                "198.51.100.42",
+                "--json",
+            ],
+        ),
+        0,
+    );
+    assert_eq!(ok["ip_filter"]["global"]["allowed"], true);
+    assert_eq!(ok["ip_filter"]["route"]["allowed"], true);
+
+    let denied_lkg = parsed(
+        &cli(
+            dir.path(),
+            &[
+                "explain",
+                "-c",
+                cfg_arg,
+                "--host",
+                "app.example.com",
+                "--client-ip",
+                "203.0.113.5",
+                "--json",
+            ],
+        ),
+        0,
+    );
+    assert_eq!(denied_lkg["ip_filter"]["global"]["allowed"], false);
+    assert_eq!(
+        denied_lkg["ip_filter"]["global"]["denied_by"],
+        "remote_bans"
+    );
+
+    let denied_api = parsed(
+        &cli(
+            dir.path(),
+            &[
+                "explain",
+                "-c",
+                cfg_arg,
+                "--host",
+                "app.example.com",
+                "--client-ip",
+                "198.51.100.99",
+                "--json",
+            ],
+        ),
+        0,
+    );
+    assert_eq!(denied_api["ip_filter"]["global"]["allowed"], false);
+    assert_eq!(denied_api["ip_filter"]["global"]["denied_by"], "api_bans");
+
+    let human = cli(
+        dir.path(),
+        &[
+            "explain",
+            "-c",
+            cfg_arg,
+            "--host",
+            "app.example.com",
+            "--client-ip",
+            "198.51.100.42",
+        ],
+    );
+    assert!(human.status.success());
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("ip_filter:"), "{stdout}");
+}
+
+#[test]
+fn cli_doctor_checks_file_and_lkg_ip_lists() {
+    let dir = TempDir::new().unwrap();
+    let (cfg_path, allow_file) = write_ip_list_cli_fixture(dir.path());
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    let doctor_ok = parsed(&cli(dir.path(), &["doctor", "-c", cfg_arg, "--json"]), 0);
+    let checks = doctor_ok["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["check"] == "ip_list.file_allow" && c["status"] == "pass"),
+        "{checks:?}"
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["check"] == "ip_list.remote_bans" && c["status"] == "warn"),
+        "{checks:?}"
+    );
+
+    fs::remove_file(&allow_file).unwrap();
+    let doctor_fail = parsed(&cli(dir.path(), &["doctor", "-c", cfg_arg, "--json"]), 1);
+    let fail_checks = doctor_fail["checks"].as_array().unwrap();
+    assert!(
+        fail_checks
+            .iter()
+            .any(|c| c["check"] == "ip_list.file_allow" && c["status"] == "fail"),
+        "{fail_checks:?}"
+    );
+}
+
+#[tokio::test]
+async fn cli_ip_list_subcommands_against_live_runtime() {
+    let dir = TempDir::new().unwrap();
+    let list_file = dir.path().join("feed.txt");
+    fs::write(&list_file, "198.51.100.1/32\n").unwrap();
+
+    let mut cfg = VaelwayConfig {
+        state_dir: dir.path().join("state"),
+        ..Default::default()
+    };
+    cfg.tls.store = CertStoreConfig::Memory;
+    cfg.listeners.insert(
+        "http".into(),
+        ListenerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        },
+    );
+    cfg.admin.enabled = true;
+    cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
+    cfg.admin
+        .bearer_tokens
+        .push(vaelway_core::types::SecretString::new(TOKEN));
+    cfg.ip_lists.insert(
+        "bans".into(),
+        vaelway_core::config::IpListConfig::Api {
+            max_entries: 100,
+            default_ttl: None,
+            allow_catch_all: false,
+        },
+    );
+    cfg.ip_lists.insert(
+        "file_feed".into(),
+        vaelway_core::config::IpListConfig::File {
+            path: list_file.clone(),
+            poll_interval: vaelway_core::types::ConfigDuration::from_secs(60),
+            max_entries: 100,
+            min_entries: 1,
+            allow_catch_all: false,
+        },
+    );
+
+    let running = VaelwayRuntime::start(RuntimeOptions {
+        initial_config: Some(cfg),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let base = format!("http://{}", running.admin_addr().unwrap());
+
+    let lists = remote(dir.path(), &base, &["ip-list", "list"]).await;
+    assert_eq!(lists.as_array().unwrap().len(), 2);
+
+    let banned = remote(
+        dir.path(),
+        &base,
+        &[
+            "ip-list",
+            "ban",
+            "bans",
+            "203.0.113.10",
+            "--ttl",
+            "10m",
+            "--reason",
+            "cli-test",
+        ],
+    )
+    .await;
+    assert_eq!(banned["cidr"], "203.0.113.10/32");
+    assert_eq!(banned["reason"], "cli-test");
+
+    let entries = remote(
+        dir.path(),
+        &base,
+        &[
+            "ip-list", "entries", "bans", "--offset", "0", "--limit", "10",
+        ],
+    )
+    .await;
+    assert_eq!(entries["total"], 1);
+    assert_eq!(entries["entries"][0]["cidr"], "203.0.113.10/32");
+
+    fs::write(&list_file, "198.51.100.1/32\n198.51.100.2/32\n").unwrap();
+    let refreshed = remote(dir.path(), &base, &["ip-list", "refresh", "file_feed"]).await;
+    assert_eq!(refreshed["entries"], 2);
+
+    let unbanned = remote(
+        dir.path(),
+        &base,
+        &["ip-list", "unban", "bans", "203.0.113.10/32"],
+    )
+    .await;
+    assert_eq!(unbanned["ok"], true);
+
+    running.shutdown().await.unwrap();
+}

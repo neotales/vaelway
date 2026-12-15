@@ -14,7 +14,7 @@ pub mod state;
 pub use auth::{AdminActor, AuthMaterial, AuthMode, RequestMeta};
 pub use openapi::{DOCUMENTED_PATHS, build_openapi_spec};
 pub use server::{AdminServer, build_router};
-pub use state::{AdminDependencies, AdminState};
+pub use state::{AdminDependencies, AdminState, IpListAdminOps};
 
 /// Crate version reported by `GET /api/v1/status`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

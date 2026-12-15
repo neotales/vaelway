@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse as _;
 use axum::routing::get;
 use axum::{Json, Router};
 use reqwest::Client;
@@ -18,13 +19,14 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use vaelway_core::VaelwayError;
 use vaelway_core::config::{
-    AutoRollbackConfig, CertStoreConfig, HttpRouteConfig, ListenerConfig, ListenerProtocol,
-    ServiceConfig, SlotConfig, StaticCertEntry, TcpServiceConfig, UpstreamConfig, VaelwayConfig,
+    AutoRollbackConfig, CertStoreConfig, HttpRouteConfig, IpFilterConfig, IpListConfig,
+    ListenerConfig, ListenerProtocol, ServiceConfig, SlotConfig, StaticCertEntry, TcpServiceConfig,
+    UpstreamConfig, VaelwayConfig,
 };
 use vaelway_core::traits::{
     CertificateStore, ConfigPatch, ConfigProvider, ProviderHealth, RevisionKind,
 };
-use vaelway_core::types::{ConfigDuration, SecretString};
+use vaelway_core::types::{ConfigByteSize, ConfigDuration, SecretString};
 use vaelway_runtime::{RunningVaelway, RuntimeOptions, VaelwayRuntime};
 use vaelway_tls::{DevCa, MemoryCertificateStore};
 
@@ -1186,4 +1188,385 @@ async fn immediate_shutdown_stops_file_watchers_without_startup_races() {
             .unwrap()
             .unwrap();
     }
+}
+
+async fn mock_feed_server(mode: Arc<std::sync::atomic::AtomicU8>) -> Server {
+    serve(Router::new().route(
+        "/feed.txt",
+        get(move |headers: HeaderMap| {
+            let mode = mode.clone();
+            async move {
+                match mode.load(Ordering::Relaxed) {
+                    0 => (
+                        StatusCode::OK,
+                        [(header::ETAG, "\"v1\"")],
+                        "198.51.100.10/32\n",
+                    )
+                        .into_response(),
+                    1 => {
+                        if headers
+                            .get(header::IF_NONE_MATCH)
+                            .and_then(|v| v.to_str().ok())
+                            == Some("\"v1\"")
+                        {
+                            (StatusCode::NOT_MODIFIED, [(header::ETAG, "\"v1\"")], "")
+                                .into_response()
+                        } else {
+                            (StatusCode::BAD_REQUEST, "missing if-none-match").into_response()
+                        }
+                    }
+                    2 => (StatusCode::INTERNAL_SERVER_ERROR, "upstream error").into_response(),
+                    _ => (StatusCode::OK, "<html>captive portal</html>").into_response(),
+                }
+            }
+        }),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn ip_lists_http_pull_etag_304_lkg_retention_and_restart() {
+    let a = backend("ok", StatusCode::OK).await;
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let feed_server = mock_feed_server(mode.clone()).await;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = config(&dir, a.addr);
+    cfg.security.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    cfg.security.ip_filter = Some(IpFilterConfig {
+        deny_lists: vec!["feed".into()],
+        ..Default::default()
+    });
+    cfg.security.ip_filter_use_forwarded_ip = true;
+    cfg.ip_lists.insert(
+        "feed".into(),
+        IpListConfig::Http {
+            url: format!("http://{}/feed.txt", feed_server.addr),
+            interval: ConfigDuration::from_secs(3600),
+            timeout: ConfigDuration::from_secs(5),
+            headers: std::collections::BTreeMap::new(),
+            allow_insecure_http: true,
+            allow_private_ips: true,
+            max_bytes: ConfigByteSize::from_bytes(1024 * 1024),
+            max_entries: 1000,
+            min_entries: 1,
+            max_stale: ConfigDuration::from_secs(3600),
+            allow_catch_all: false,
+        },
+    );
+
+    let running = VaelwayRuntime::start(options(cfg.clone())).await.unwrap();
+    let http = client();
+    let proxy_url = proxy(&running);
+    let admin_url = admin(&running);
+
+    until(|| async {
+        http.get(&proxy_url)
+            .header("x-forwarded-for", "198.51.100.10")
+            .send()
+            .await
+            .is_ok_and(|res| res.status() == StatusCode::FORBIDDEN)
+    })
+    .await;
+    assert_eq!(
+        http.get(&proxy_url)
+            .header("x-forwarded-for", "198.51.100.11")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    for (next_mode, expect_err) in [(1_u8, false), (2_u8, true), (3_u8, true)] {
+        mode.store(next_mode, Ordering::Relaxed);
+        let status: Value = http
+            .post(format!("{admin_url}/api/v1/ip-lists/feed/refresh"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["entries"], 1);
+        assert_eq!(status["etag"], "\"v1\"");
+        assert_eq!(status["last_error"].is_string(), expect_err);
+        if !expect_err {
+            assert_eq!(status["stale"], false);
+        }
+    }
+
+    running.shutdown().await.unwrap();
+
+    // Restart while remote feed is returning 500: LKG disk cache must protect immediately.
+    mode.store(2, Ordering::Relaxed);
+    let restarted = VaelwayRuntime::start(options(cfg)).await.unwrap();
+    assert_eq!(
+        http.get(proxy(&restarted))
+            .header("x-forwarded-for", "198.51.100.10")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ip_lists_file_hot_reload_keeps_lkg_on_error() {
+    let a = backend("ok", StatusCode::OK).await;
+    let dir = TempDir::new().unwrap();
+    let list_file = dir.path().join("block.txt");
+    tokio::fs::write(&list_file, "198.51.100.1/32\n")
+        .await
+        .unwrap();
+
+    let mut cfg = config(&dir, a.addr);
+    cfg.security.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    cfg.security.ip_filter = Some(IpFilterConfig {
+        deny_lists: vec!["file_feed".into()],
+        ..Default::default()
+    });
+    cfg.security.ip_filter_use_forwarded_ip = true;
+    cfg.ip_lists.insert(
+        "file_feed".into(),
+        IpListConfig::File {
+            path: list_file.clone(),
+            poll_interval: ConfigDuration::from_secs(1),
+            max_entries: 1000,
+            min_entries: 1,
+            allow_catch_all: false,
+        },
+    );
+
+    let running = VaelwayRuntime::start(options(cfg)).await.unwrap();
+    let http = client();
+    let proxy_url = proxy(&running);
+    let admin_url = admin(&running);
+
+    assert_eq!(
+        http.get(&proxy_url)
+            .header("x-forwarded-for", "198.51.100.1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.get(&proxy_url)
+            .header("x-forwarded-for", "203.0.113.5")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    tokio::fs::write(&list_file, "198.51.100.1/32\n203.0.113.5/32\n")
+        .await
+        .unwrap();
+    until(|| async {
+        http.get(&proxy_url)
+            .header("x-forwarded-for", "203.0.113.5")
+            .send()
+            .await
+            .is_ok_and(|res| res.status() == StatusCode::FORBIDDEN)
+    })
+    .await;
+
+    tokio::fs::write(&list_file, "<html>not valid</html>")
+        .await
+        .unwrap();
+    let file_status: Value = http
+        .post(format!("{admin_url}/api/v1/ip-lists/file_feed/refresh"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(file_status["entries"], 2);
+    assert!(file_status["last_error"].as_str().is_some());
+    assert_eq!(
+        http.get(&proxy_url)
+            .header("x-forwarded-for", "203.0.113.5")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    running.shutdown().await.unwrap();
+}
+
+async fn proxy_status_for(http: &Client, url: &str, xff: &str) -> StatusCode {
+    http.get(url)
+        .header("x-forwarded-for", xff)
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+fn api_ban_config(dir: &TempDir, addr: SocketAddr) -> VaelwayConfig {
+    let mut cfg = config(dir, addr);
+    cfg.security.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    cfg.security.ip_filter = Some(IpFilterConfig {
+        deny_lists: vec!["bans".into()],
+        ..Default::default()
+    });
+    cfg.security.ip_filter_use_forwarded_ip = true;
+    cfg.ip_lists.insert(
+        "bans".into(),
+        IpListConfig::Api {
+            max_entries: 100,
+            default_ttl: None,
+            allow_catch_all: false,
+        },
+    );
+    cfg
+}
+
+#[tokio::test]
+async fn ip_lists_api_ttl_reaper_expires_bans() {
+    let a = backend("ok", StatusCode::OK).await;
+    let dir = TempDir::new().unwrap();
+    let cfg = api_ban_config(&dir, a.addr);
+    let running = VaelwayRuntime::start(options(cfg.clone())).await.unwrap();
+    let http = client();
+    let proxy_url = proxy(&running);
+    let admin_url = admin(&running);
+
+    assert_eq!(
+        http.post(format!("{admin_url}/api/v1/ip-lists/bans/entries"))
+            .bearer_auth(TOKEN)
+            .json(&json!({"cidr": "203.0.113.99", "ttl": "1s", "reason": "burst"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        proxy_status_for(&http, &proxy_url, "203.0.113.99").await,
+        StatusCode::FORBIDDEN
+    );
+    until(|| async {
+        http.get(&proxy_url)
+            .header("x-forwarded-for", "203.0.113.99")
+            .send()
+            .await
+            .is_ok_and(|res| res.status() == StatusCode::OK)
+    })
+    .await;
+
+    let mut bad_admin = cfg;
+    bad_admin.admin.ip_filter = Some(IpFilterConfig {
+        allow: vec!["127.0.0.1/32".parse().unwrap()],
+        ..Default::default()
+    });
+    assert!(
+        running
+            .runtime_control()
+            .apply_config_patch("test", "startup-only", bad_admin)
+            .await
+            .is_err()
+    );
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ip_lists_api_persistence_restart_and_audit() {
+    let a = backend("ok", StatusCode::OK).await;
+    let dir = TempDir::new().unwrap();
+    let cfg = api_ban_config(&dir, a.addr);
+    let running = VaelwayRuntime::start(options(cfg.clone())).await.unwrap();
+    let http = client();
+    let admin_url = admin(&running);
+
+    assert_eq!(
+        http.post(format!("{admin_url}/api/v1/ip-lists/bans/entries"))
+            .bearer_auth(TOKEN)
+            .json(&json!({"cidr": "203.0.113.88/32", "reason": "manual"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let entries_page: Value = http
+        .get(format!(
+            "{admin_url}/api/v1/ip-lists/bans/entries?offset=0&limit=10"
+        ))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(entries_page["total"], 1);
+    assert_eq!(entries_page["entries"][0]["cidr"], "203.0.113.88/32");
+    running.shutdown().await.unwrap();
+
+    let restarted = VaelwayRuntime::start(options(cfg)).await.unwrap();
+    let restarted_proxy = proxy(&restarted);
+    let restarted_admin = admin(&restarted);
+    assert_eq!(
+        proxy_status_for(&http, &restarted_proxy, "203.0.113.88").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.delete(format!(
+            "{restarted_admin}/api/v1/ip-lists/bans/entries?cidr=203.0.113.88/32"
+        ))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        proxy_status_for(&http, &restarted_proxy, "203.0.113.88").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.delete(format!(
+            "{restarted_admin}/api/v1/ip-lists/bans/entries?cidr=203.0.113.88/32"
+        ))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let audit: Value = http
+        .get(format!(
+            "{restarted_admin}/api/v1/audit?name_prefix=admin.ip_list"
+        ))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit["chain_valid"], true);
+    let actions: Vec<&str> = audit["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    assert!(actions.contains(&"admin.ip_list.ban"), "{actions:?}");
+    assert!(actions.contains(&"admin.ip_list.unban"), "{actions:?}");
+    restarted.shutdown().await.unwrap();
 }

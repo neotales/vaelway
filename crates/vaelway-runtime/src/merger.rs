@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use vaelway_core::VaelwayError;
-use vaelway_core::config::{SlotConfig, VaelwayConfig};
+use vaelway_core::config::{IpListConfig, SlotConfig, VaelwayConfig};
 use vaelway_core::traits::ConfigPatch;
 use vaelway_deploy::DeploymentManager;
 
@@ -42,6 +42,18 @@ impl ConfigMerger {
                 return Err(VaelwayError::Config(
                     "provider fragment must be an object".into(),
                 ));
+            }
+            if let Some(patch_lists) = patch.fragment.get("ip_lists").and_then(Value::as_object)
+                && let Some(target_lists) = value.get_mut("ip_lists").and_then(Value::as_object_mut)
+            {
+                for (name, entry) in patch_lists {
+                    if let Some(new_source) = entry.get("source")
+                        && let Some(existing) = target_lists.get(name)
+                        && existing.get("source") != Some(new_source)
+                    {
+                        target_lists.remove(name);
+                    }
+                }
             }
             deep_merge(&mut value, patch.fragment.clone());
             // Typed entries are complete definitions, not recursive partial fragments.
@@ -161,6 +173,14 @@ fn private_json(config: &VaelwayConfig) -> Result<Value, VaelwayError> {
         .eab_hmac_key
         .as_ref()
         .map_or(Value::Null, |key| Value::String(key.expose().to_owned()));
+    for (list_name, list_cfg) in &config.ip_lists {
+        if let IpListConfig::Http { headers, .. } = list_cfg {
+            for (header_name, secret) in headers {
+                value["ip_lists"][list_name]["headers"][header_name] =
+                    Value::String(secret.expose().to_owned());
+            }
+        }
+    }
     Ok(value)
 }
 
@@ -232,5 +252,52 @@ mod tests {
             .weight = 0;
         overlay_deployments(&mut cfg, &manager);
         assert_eq!(cfg.services["api"].slots["blue"].weight, 100);
+    }
+
+    #[test]
+    fn preserves_ip_list_http_secrets_and_replaces_changed_source_variants() {
+        let mut base = VaelwayConfig::default();
+        base.ip_lists.insert(
+            "feed".into(),
+            IpListConfig::Http {
+                url: "https://lists.example.org/feed.txt".into(),
+                interval: vaelway_core::types::ConfigDuration::from_secs(900),
+                timeout: vaelway_core::types::ConfigDuration::from_secs(30),
+                headers: BTreeMap::from([(
+                    "Authorization".into(),
+                    SecretString::new("Bearer super-secret"),
+                )]),
+                allow_insecure_http: false,
+                allow_private_ips: false,
+                max_bytes: vaelway_core::types::ConfigByteSize::from_bytes(1024 * 1024),
+                max_entries: 1000,
+                min_entries: 0,
+                max_stale: vaelway_core::types::ConfigDuration::from_secs(3600),
+                allow_catch_all: false,
+            },
+        );
+        let mut merger = ConfigMerger::new(base);
+        let initial = merger.merge().unwrap();
+        let IpListConfig::Http { headers, .. } = &initial.ip_lists["feed"] else {
+            panic!("expected http list");
+        };
+        assert_eq!(headers["Authorization"].expose(), "Bearer super-secret");
+
+        // Higher-priority provider changing `source` from http to inline cleanly replaces variant.
+        let mut override_patch = ConfigPatch::empty("override", 200);
+        override_patch.fragment = serde_json::json!({
+            "ip_lists": {
+                "feed": {
+                    "source": "inline",
+                    "cidrs": ["192.0.2.0/24"]
+                }
+            }
+        });
+        merger.update(override_patch);
+        let replaced = merger.merge().unwrap();
+        assert!(matches!(
+            replaced.ip_lists["feed"],
+            IpListConfig::Inline { .. }
+        ));
     }
 }

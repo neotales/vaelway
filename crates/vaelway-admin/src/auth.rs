@@ -14,6 +14,7 @@ use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 use vaelway_core::config::{AdminConfig, JwtAuthConfig};
 use vaelway_core::error::VaelwayError;
+use vaelway_core::ip_matcher::ip_matches_net;
 use vaelway_observability::TraceContext;
 use vaelx_audit_core::AuditOutcome;
 use vaelx_auth_verify::TokenVerifier;
@@ -190,6 +191,21 @@ pub(crate) async fn enforce(
     if !vaelway_core::config::normalize_http_path_strict(&path).is_ok_and(|p| p == path) {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     }
+    if let Some(filter) = &state.config.ip_filter {
+        let denied_by = match peer_addr(&request) {
+            Some(peer) => state.ip_lists.matches_filter(filter, peer),
+            None => Some("missing_peer".to_owned()),
+        };
+        if let Some(list) = denied_by {
+            metrics::counter!(
+                "vaelway_ip_filter_denied_total",
+                "scope" => "admin",
+                "list" => list
+            )
+            .increment(1);
+            return ApiError::forbidden("forbidden").into_response();
+        }
+    }
     if is_metrics_path(&state, &path)
         && !state
             .runtime
@@ -337,7 +353,13 @@ pub(crate) fn authenticate_request(
     }
     if let Some(proxy) = &state.config.trusted_proxy
         && proxy.enabled
-        && peer.is_some_and(|ip| proxy.trusted_cidrs.iter().any(|net| net.contains(&ip)))
+        && peer.is_some_and(|ip| {
+            proxy
+                .trusted_cidrs
+                .iter()
+                .any(|net| ip_matches_net(net, ip))
+                || state.ip_lists.matches_any_list(&proxy.trusted_lists, ip)
+        })
     {
         if let Some(name) = &proxy.shared_secret_header {
             let supplied = headers

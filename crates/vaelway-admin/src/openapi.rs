@@ -27,6 +27,9 @@ pub const DOCUMENTED_PATHS: &[&str] = &[
     "/api/v1/certs/{id}",
     "/api/v1/services",
     "/api/v1/tcp-services",
+    "/api/v1/ip-lists",
+    "/api/v1/ip-lists/{name}/entries",
+    "/api/v1/ip-lists/{name}/refresh",
     "/api/v1/deployments",
     "/api/v1/deployments/{service}/stage",
     "/api/v1/deployments/{service}/shift",
@@ -53,6 +56,7 @@ pub fn build_openapi_spec() -> Value {
     insert_config_paths(&mut paths);
     insert_deployment_paths(&mut paths);
     insert_cert_and_audit_paths(&mut paths);
+    insert_ip_list_paths(&mut paths);
     insert_resource_paths(&mut paths);
     insert_auth_paths(&mut paths);
 
@@ -73,6 +77,7 @@ pub fn build_openapi_spec() -> Value {
             { "name": "config" },
             { "name": "deployments" },
             { "name": "certificates" },
+            { "name": "ip_lists" },
             { "name": "audit" }
         ],
         "paths": paths,
@@ -472,6 +477,82 @@ fn insert_cert_and_audit_paths(paths: &mut Map<String, Value>) {
     );
 }
 
+fn insert_ip_list_paths(paths: &mut Map<String, Value>) {
+    paths.insert(
+        "/api/v1/ip-lists".to_owned(),
+        json!({
+            "get": {
+                "operationId": "listIpLists",
+                "tags": ["ip_lists"],
+                "summary": "List configured named IP lists and sync status.",
+                "security": security(),
+                "responses": ok_only("IP list status summaries.", json!({"type": "array", "items": {"$ref": "#/components/schemas/IpListStatus"}}))
+            }
+        }),
+    );
+    paths.insert(
+        "/api/v1/ip-lists/{name}/entries".to_owned(),
+        json!({
+            "get": {
+                "operationId": "listIpListEntries",
+                "tags": ["ip_lists"],
+                "summary": "Inspect paginated active entries in a named IP list.",
+                "security": security(),
+                "parameters": [
+                    { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "default": 0 } },
+                    { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 100 } }
+                ],
+                "responses": ok_only("Paginated IP list entries.", json!({"$ref": "#/components/schemas/IpListEntriesResponse"}))
+            },
+            "post": {
+                "operationId": "addIpListEntry",
+                "tags": ["ip_lists"],
+                "summary": "Add or replace a dynamic ban entry in an api IP list.",
+                "security": security(),
+                "parameters": [
+                    { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": { "schema": { "$ref": "#/components/schemas/IpListBanRequest" } }
+                    }
+                },
+                "responses": with_errors(json!({
+                    "201": response_object("Entry created.", json!({"$ref": "#/components/schemas/ApiIpEntry"}))
+                }))
+            },
+            "delete": {
+                "operationId": "deleteIpListEntry",
+                "tags": ["ip_lists"],
+                "summary": "Remove an entry from an api IP list.",
+                "security": security(),
+                "parameters": [
+                    { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "cidr", "in": "query", "required": true, "schema": { "type": "string" } }
+                ],
+                "responses": ok_only("Entry removed.", json!({"$ref": "#/components/schemas/IpListUnbanResult"}))
+            }
+        }),
+    );
+    paths.insert(
+        "/api/v1/ip-lists/{name}/refresh".to_owned(),
+        json!({
+            "post": {
+                "operationId": "refreshIpList",
+                "tags": ["ip_lists"],
+                "summary": "Trigger an immediate refresh of a file or http IP list.",
+                "security": security(),
+                "parameters": [
+                    { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }
+                ],
+                "responses": ok_only("Updated IP list status.", json!({"$ref": "#/components/schemas/IpListStatus"}))
+            }
+        }),
+    );
+}
+
 fn components() -> Value {
     let mut schemas = schema_objects();
     let mut config = vaelway_config_json_schema();
@@ -841,6 +922,76 @@ fn deployment_and_cert_schemas() -> Map<String, Value> {
                 "chain_valid": { "type": "boolean" },
                 "records": { "type": "array", "items": { "type": "object" } },
                 "next_cursor": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    schemas.insert(
+        "IpListStatus".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["name", "source", "entries", "coalesced_ranges", "stale"],
+            "properties": {
+                "name": { "type": "string" },
+                "source": { "type": "string", "enum": ["inline", "file", "http", "api"] },
+                "entries": { "type": "integer" },
+                "coalesced_ranges": { "type": "integer" },
+                "stale": { "type": "boolean" },
+                "last_checked_at": { "type": ["integer", "null"] },
+                "last_updated_at": { "type": ["integer", "null"] },
+                "etag": { "type": ["string", "null"] },
+                "last_error": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    schemas.insert(
+        "ApiIpEntry".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["cidr", "added_at"],
+            "properties": {
+                "cidr": { "type": "string" },
+                "added_at": { "type": "integer" },
+                "expires_at": { "type": ["integer", "null"] },
+                "reason": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    schemas.insert(
+        "IpListEntriesResponse".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["name", "source", "total", "offset", "limit", "entries"],
+            "properties": {
+                "name": { "type": "string" },
+                "source": { "type": "string", "enum": ["inline", "file", "http", "api"] },
+                "total": { "type": "integer" },
+                "offset": { "type": "integer" },
+                "limit": { "type": "integer" },
+                "entries": { "type": "array", "items": { "$ref": "#/components/schemas/ApiIpEntry" } }
+            }
+        }),
+    );
+    schemas.insert(
+        "IpListBanRequest".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["cidr"],
+            "properties": {
+                "cidr": { "type": "string" },
+                "ttl": { "type": ["string", "integer", "null"] },
+                "reason": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    schemas.insert(
+        "IpListUnbanResult".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["ok", "name", "cidr"],
+            "properties": {
+                "ok": { "type": "boolean" },
+                "name": { "type": "string" },
+                "cidr": { "type": "string" }
             }
         }),
     );

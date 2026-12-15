@@ -12,6 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use vaelway_core::config::TcpTlsMode;
+use vaelway_core::ip_lists::IpListRegistry;
 use vaelway_core::snapshot::CompiledTcpService;
 #[cfg(test)]
 use vaelway_core::snapshot::RuntimeSnapshot;
@@ -666,6 +667,7 @@ pub(crate) async fn serve(
     listener: &str,
     generation: Arc<crate::engine::ActiveGeneration>,
     resolver: Arc<DynamicCertResolver>,
+    ip_lists: Arc<IpListRegistry>,
 ) -> io::Result<()> {
     let snapshot = &generation.snapshot;
     let health = &generation.health;
@@ -676,19 +678,24 @@ pub(crate) async fn serve(
         .filter(|s| s.listener == listener)
         .collect();
     let first = *services.first().ok_or_else(|| invalid("no TCP service"))?;
+    let is_sni =
+        first.mode == TcpTlsMode::SniPassthrough || services.iter().any(|s| !s.sni.is_empty());
+    if !is_sni && tcp_ip_filter_denied(first, peer, &ip_lists) {
+        return Ok(());
+    }
     let mut stream = IdleStream::new(stream, first.idle_timeout);
-    let (service, prefix) =
-        if first.mode == TcpTlsMode::SniPassthrough || services.iter().any(|s| !s.sni.is_empty()) {
-            let prefix = hello(&mut stream).await?;
-            let sni = parse_client_hello_sni(&prefix)?;
-            (
-                service_for(&services, sni.as_deref())
-                    .ok_or_else(|| invalid("no matching SNI service"))?,
-                prefix,
-            )
-        } else {
-            (first, Vec::new())
-        };
+    let (service, prefix) = if is_sni {
+        let prefix = hello(&mut stream).await?;
+        let sni = parse_client_hello_sni(&prefix)?;
+        let matched = service_for(&services, sni.as_deref())
+            .ok_or_else(|| invalid("no matching SNI service"))?;
+        if tcp_ip_filter_denied(matched, peer, &ip_lists) {
+            return Ok(());
+        }
+        (matched, prefix)
+    } else {
+        (first, Vec::new())
+    };
     let selected = health
         .select_tcp(&service.name, service.lb, peer.ip())
         .ok_or_else(|| invalid("no healthy TCP upstream"))?;
@@ -755,6 +762,25 @@ pub(crate) async fn serve(
         }
     }
     result.map(|_| ())
+}
+
+fn tcp_ip_filter_denied(
+    service: &CompiledTcpService,
+    peer: SocketAddr,
+    ip_lists: &IpListRegistry,
+) -> bool {
+    if let Some(filter) = &service.ip_filter
+        && let Some(list) = ip_lists.matches_filter(filter, peer.ip())
+    {
+        metrics::counter!(
+            "vaelway_ip_filter_denied_total",
+            "scope" => "tcp",
+            "list" => list
+        )
+        .increment(1);
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]

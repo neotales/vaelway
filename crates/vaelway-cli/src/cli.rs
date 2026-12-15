@@ -151,6 +151,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: Config,
     },
+    /// Inspect and manage named IP allow/deny lists via the Admin API.
+    IpList {
+        #[command(subcommand)]
+        command: IpListCommand,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -167,6 +172,8 @@ pub(crate) struct Explain {
     pub header: Vec<(String, String)>,
     #[arg(long)]
     pub slot_pin: Option<String>,
+    #[arg(long)]
+    pub client_ip: Option<std::net::IpAddr>,
 }
 
 /// Construct the Windows machine path, also testable on Unix.
@@ -404,4 +411,31 @@ pub(crate) enum Config {
         #[arg(long)]
         reason: Option<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum IpListCommand {
+    /// List configured named IP lists and their sync/staleness status.
+    List,
+    /// Inspect active entries in a named IP list.
+    Entries {
+        name: String,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        limit: u16,
+    },
+    /// Add or update a dynamic ban entry in an `api` IP list.
+    Ban {
+        name: String,
+        cidr: String,
+        #[arg(long)]
+        ttl: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Remove an entry from an `api` IP list.
+    Unban { name: String, cidr: String },
+    /// Trigger an immediate refresh of a `file` or `http` IP list.
+    Refresh { name: String },
 }

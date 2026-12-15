@@ -6,9 +6,11 @@ use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use vaelway_config::{ConfigLoader, LoadOptions};
 use vaelway_core::config::{
-    HeaderMatch, PathRewriteConfig, VaelwayConfig, host_matches_pattern, normalize_http_path,
-    normalize_http_path_strict,
+    HeaderMatch, IpFilterConfig, IpListConfig, PathRewriteConfig, VaelwayConfig,
+    host_matches_pattern, normalize_http_path, normalize_http_path_strict,
 };
+use vaelway_core::ip_lists::{ApiBanFile, IpListRegistry, IpListSourceKind, LkgFeedFile};
+use vaelway_core::ip_matcher::parse_ip_list_text;
 use vaelway_core::snapshot::{CompiledService, RuntimeSnapshot};
 
 use crate::cli::{Cli, Explain};
@@ -166,7 +168,177 @@ fn explain(config: VaelwayConfig, request: &Explain, origin: &str) -> Result<Val
             report["selection_note"] = json!("Edge-local action; no upstream selected.");
         }
     }
+    if let Some(client_ip) = request.client_ip {
+        let (registry, warnings) = build_offline_registry(&snapshot.config);
+        let global = eval_filter(&registry, snapshot.global_ip_filter.as_ref(), client_ip);
+        let route_eval =
+            winner.map(|route| eval_filter(&registry, route.ip_filter.as_ref(), client_ip));
+        report["ip_filter"] = json!({
+            "client_ip": client_ip.to_string(),
+            "ip_filter_use_forwarded_ip": snapshot.ip_filter_use_forwarded_ip,
+            "global": global,
+            "route": route_eval,
+            "warnings": warnings,
+        });
+    }
     Ok(report)
+}
+
+fn eval_filter(
+    registry: &IpListRegistry,
+    filter: Option<&IpFilterConfig>,
+    client_ip: std::net::IpAddr,
+) -> Value {
+    match filter {
+        None => json!({ "configured": false, "allowed": true, "denied_by": Value::Null }),
+        Some(filter) => {
+            let denied_by = registry.matches_filter(filter, client_ip);
+            json!({
+                "configured": true,
+                "allowed": denied_by.is_none(),
+                "denied_by": denied_by,
+            })
+        }
+    }
+}
+
+fn build_offline_registry(config: &VaelwayConfig) -> (IpListRegistry, Vec<String>) {
+    let registry = IpListRegistry::new();
+    let mut warnings = Vec::new();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let dir = config.state_dir.join("ip_lists");
+
+    for (name, list_cfg) in &config.ip_lists {
+        load_offline_list_entry(&registry, &dir, name, list_cfg, now, &mut warnings);
+    }
+
+    (registry, warnings)
+}
+
+fn load_offline_list_entry(
+    registry: &IpListRegistry,
+    dir: &std::path::Path,
+    name: &str,
+    list_cfg: &IpListConfig,
+    now: i64,
+    warnings: &mut Vec<String>,
+) {
+    match list_cfg {
+        IpListConfig::Inline {
+            cidrs,
+            allow_catch_all,
+        } => {
+            registry.upsert_list(
+                name,
+                IpListSourceKind::Inline,
+                cidrs.len().max(1),
+                *allow_catch_all,
+            );
+            if let Err(err) = registry.update_compiled(name, cidrs, None, now) {
+                warnings.push(format!("ip_lists.{name}: {err}"));
+            }
+        }
+        IpListConfig::File {
+            path,
+            max_entries,
+            min_entries,
+            allow_catch_all,
+            ..
+        } => {
+            registry.upsert_list(name, IpListSourceKind::File, *max_entries, *allow_catch_all);
+            match std::fs::read_to_string(path) {
+                Ok(text) => match parse_ip_list_text(&text, *max_entries, *allow_catch_all) {
+                    Ok(cidrs) => {
+                        if cidrs.len() < *min_entries {
+                            warnings.push(format!(
+                                "ip_lists.{name}: {} entries below min_entries ({min_entries})",
+                                cidrs.len()
+                            ));
+                        } else if let Err(err) = registry.update_compiled(name, &cidrs, None, now) {
+                            warnings.push(format!("ip_lists.{name}: {err}"));
+                        }
+                    }
+                    Err(err) => warnings.push(format!("ip_lists.{name}: {err}")),
+                },
+                Err(err) => {
+                    warnings.push(format!(
+                        "ip_lists.{name}: cannot read {}: {err}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        IpListConfig::Http {
+            max_entries,
+            allow_catch_all,
+            ..
+        } => {
+            registry.upsert_list(name, IpListSourceKind::Http, *max_entries, *allow_catch_all);
+            let lkg_path = dir.join(format!("{name}.lkg.json"));
+            match std::fs::read(&lkg_path) {
+                Ok(bytes) => match serde_json::from_slice::<LkgFeedFile>(&bytes) {
+                    Ok(lkg) => {
+                        if let Err(err) =
+                            registry.update_compiled(name, &lkg.cidrs, lkg.etag, lkg.fetched_at)
+                        {
+                            warnings.push(format!("ip_lists.{name}: {err}"));
+                        }
+                    }
+                    Err(err) => warnings.push(format!(
+                        "ip_lists.{name}: invalid LKG {}: {err}",
+                        lkg_path.display()
+                    )),
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => warnings.push(format!(
+                    "ip_lists.{name}: cannot read LKG {}: {err}",
+                    lkg_path.display()
+                )),
+            }
+        }
+        IpListConfig::Api {
+            max_entries,
+            allow_catch_all,
+            ..
+        } => {
+            registry.upsert_list(name, IpListSourceKind::Api, *max_entries, *allow_catch_all);
+            load_offline_api_snapshot(registry, dir, name, now, warnings);
+        }
+    }
+}
+
+fn load_offline_api_snapshot(
+    registry: &IpListRegistry,
+    dir: &std::path::Path,
+    name: &str,
+    now: i64,
+    warnings: &mut Vec<String>,
+) {
+    let api_path = dir.join(format!("{name}.api.json"));
+    match std::fs::read(&api_path) {
+        Ok(bytes) => match serde_json::from_slice::<ApiBanFile>(&bytes) {
+            Ok(file) => {
+                for entry in file.entries {
+                    if entry.expires_at.is_some_and(|exp| exp <= now) {
+                        continue;
+                    }
+                    if let Err(err) = registry.add_api_entry(name, entry) {
+                        warnings.push(format!("ip_lists.{name}: {err}"));
+                        break;
+                    }
+                }
+            }
+            Err(err) => warnings.push(format!(
+                "ip_lists.{name}: invalid API snapshot {}: {err}",
+                api_path.display()
+            )),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => warnings.push(format!(
+            "ip_lists.{name}: cannot read API snapshot {}: {err}",
+            api_path.display()
+        )),
+    }
 }
 
 fn explain_slots(

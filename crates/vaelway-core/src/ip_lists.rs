@@ -63,6 +63,30 @@ pub struct ApiIpEntry {
     pub reason: Option<String>,
 }
 
+/// On-disk last-known-good snapshot persisted for `http` IP lists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LkgFeedFile {
+    /// Schema format version (`1`).
+    pub version: u32,
+    /// Optional HTTP `ETag` validator from the last successful fetch.
+    pub etag: Option<String>,
+    /// Optional HTTP `Last-Modified` header from the last successful fetch.
+    pub last_modified: Option<String>,
+    /// Unix epoch seconds when the feed was last fetched or confirmed `304 Not Modified`.
+    pub fetched_at: i64,
+    /// Validated CIDR entries.
+    pub cidrs: Vec<IpNet>,
+}
+
+/// On-disk persistent snapshot for `api` dynamic ban IP lists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiBanFile {
+    /// Schema format version (`1`).
+    pub version: u32,
+    /// Persisted dynamic entries (including optional expiry timestamps).
+    pub entries: Vec<ApiIpEntry>,
+}
+
 #[derive(Clone, Debug)]
 struct IpListMeta {
     source: IpListSourceKind,
@@ -393,6 +417,18 @@ impl IpListRegistry {
             if etag.is_some() {
                 meta.etag = etag;
             }
+        }
+    }
+
+    /// Updates only the `stale` flag for `name` without altering `last_error` or timestamps.
+    pub fn set_stale(&self, name: &str, stale: bool) {
+        let map = self.lists.load();
+        if let Some(handle) = map.get(name) {
+            let mut meta = handle
+                .meta
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            meta.stale = stale;
         }
     }
 

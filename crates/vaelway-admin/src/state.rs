@@ -1,15 +1,21 @@
 //! Shared admin server state.
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use time::OffsetDateTime;
 use vaelway_core::config::{AdminConfig, DashboardConfig};
 use vaelway_core::error::VaelwayError;
+use vaelway_core::ip_lists::{ApiIpEntry, IpListRegistry, IpListSourceKind, IpListStatus};
+use vaelway_core::ip_matcher::normalize_ip_net;
+use vaelway_core::ipnet::IpNet;
 use vaelway_core::traits::{
     AcmeAdminController, CertificateStore, ProxyStatusProvider, RuntimeControl, SlotHealthChecker,
 };
+use vaelway_core::types::ConfigDuration;
 use vaelway_deploy::DeploymentManager;
 use vaelway_observability::{PrometheusHandle, VaelwayAuditLog};
 
@@ -49,6 +55,90 @@ impl fmt::Debug for AdminDependencies {
     }
 }
 
+/// Control-plane operations for dynamic API IP lists and on-demand feed refreshes.
+pub trait IpListAdminOps: Send + Sync {
+    /// Adds or replaces an entry in an `api` IP list.
+    fn add_entry<'a>(
+        &'a self,
+        name: &'a str,
+        cidr: IpNet,
+        ttl: Option<ConfigDuration>,
+        reason: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<ApiIpEntry, VaelwayError>> + Send + 'a>>;
+
+    /// Removes an entry from an `api` IP list, returning `true` if it existed.
+    fn remove_entry<'a>(
+        &'a self,
+        name: &'a str,
+        cidr: IpNet,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, VaelwayError>> + Send + 'a>>;
+
+    /// Triggers an immediate refresh of a `file` or `http` IP list.
+    fn refresh<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<IpListStatus, VaelwayError>> + Send + 'a>>;
+}
+
+struct InMemoryIpListAdminOps {
+    registry: Arc<IpListRegistry>,
+}
+
+impl IpListAdminOps for InMemoryIpListAdminOps {
+    fn add_entry<'a>(
+        &'a self,
+        name: &'a str,
+        cidr: IpNet,
+        ttl: Option<ConfigDuration>,
+        reason: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<ApiIpEntry, VaelwayError>> + Send + 'a>> {
+        Box::pin(async move {
+            let now = OffsetDateTime::now_utc().unix_timestamp();
+            let expires_at = ttl.map(|d| {
+                now.saturating_add(i64::try_from(d.as_duration().as_secs()).unwrap_or(i64::MAX))
+            });
+            let entry = ApiIpEntry {
+                cidr: normalize_ip_net(cidr),
+                added_at: now,
+                expires_at,
+                reason,
+            };
+            self.registry.add_api_entry(name, entry.clone())?;
+            Ok(entry)
+        })
+    }
+
+    fn remove_entry<'a>(
+        &'a self,
+        name: &'a str,
+        cidr: IpNet,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, VaelwayError>> + Send + 'a>> {
+        Box::pin(async move { self.registry.remove_api_entry(name, cidr) })
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<IpListStatus, VaelwayError>> + Send + 'a>> {
+        Box::pin(async move {
+            let status = self
+                .registry
+                .status(name)
+                .ok_or_else(|| VaelwayError::NotFound(format!("ip_list '{name}'")))?;
+            if matches!(
+                status.source,
+                IpListSourceKind::Inline | IpListSourceKind::Api
+            ) {
+                return Err(VaelwayError::Conflict(format!(
+                    "ip_list '{name}' with source {:?} does not support refresh",
+                    status.source
+                )));
+            }
+            Ok(status)
+        })
+    }
+}
+
 /// Shared state for the admin REST API and embedded dashboard.
 pub struct AdminState {
     /// Serializes admin read/modify/apply operations and conditional writes.
@@ -77,6 +167,10 @@ pub struct AdminState {
     pub ready: Arc<AtomicBool>,
     /// Process start timestamp.
     pub started_at: OffsetDateTime,
+    /// Shared named IP allow/deny list registry.
+    pub ip_lists: Arc<IpListRegistry>,
+    /// Operations for dynamic API bans and on-demand list refreshes.
+    pub ip_list_ops: Arc<dyn IpListAdminOps>,
     auth: AuthMaterial,
     pub(crate) sessions: crate::session::Sessions,
 }
@@ -108,6 +202,10 @@ impl AdminState {
     ) -> Result<Self, VaelwayError> {
         let auth = validate_admin_auth(&config)?;
         validate_dashboard(&dashboard, &config)?;
+        let ip_lists = Arc::new(IpListRegistry::new());
+        let ip_list_ops: Arc<dyn IpListAdminOps> = Arc::new(InMemoryIpListAdminOps {
+            registry: ip_lists.clone(),
+        });
         Ok(Self {
             sessions: crate::session::Sessions::new(&config)?,
             config_mutation: tokio::sync::Mutex::new(()),
@@ -123,8 +221,39 @@ impl AdminState {
             audit: deps.audit,
             ready: deps.ready,
             started_at: deps.started_at,
+            ip_lists,
+            ip_list_ops,
             auth,
         })
+    }
+
+    /// Replaces the shared [`IpListRegistry`] and sets an in-memory [`IpListAdminOps`] adapter.
+    #[must_use]
+    pub fn with_ip_lists(mut self, ip_lists: Arc<IpListRegistry>) -> Self {
+        self.ip_list_ops = Arc::new(InMemoryIpListAdminOps {
+            registry: ip_lists.clone(),
+        });
+        self.ip_lists = ip_lists;
+        self
+    }
+
+    /// Replaces the [`IpListAdminOps`] controller used by `/api/v1/ip-lists/*` mutations.
+    #[must_use]
+    pub fn with_ip_list_ops(mut self, ops: Arc<dyn IpListAdminOps>) -> Self {
+        self.ip_list_ops = ops;
+        self
+    }
+
+    /// Wires both the shared [`IpListRegistry`] and persistent [`IpListAdminOps`] controller.
+    #[must_use]
+    pub fn with_ip_lists_and_ops(
+        mut self,
+        ip_lists: Arc<IpListRegistry>,
+        ops: Arc<dyn IpListAdminOps>,
+    ) -> Self {
+        self.ip_lists = ip_lists;
+        self.ip_list_ops = ops;
+        self
     }
 
     pub(crate) const fn auth(&self) -> &AuthMaterial {

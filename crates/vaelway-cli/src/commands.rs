@@ -14,7 +14,7 @@ use vaelway_core::traits::CertificateStore;
 use vaelway_runtime::{RuntimeOptions, VaelwayRuntime, run_until_signal};
 use vaelway_tls::{DevCa, FileCertificateStore};
 
-use crate::cli::{Cert, Cli, Command, Config, Deploy, Format, SchemaKind, Source};
+use crate::cli::{Cert, Cli, Command, Config, Deploy, Format, IpListCommand, SchemaKind, Source};
 use crate::client::Client;
 use crate::output;
 
@@ -319,6 +319,7 @@ async fn remote(args: &Cli, client: &Client) -> Result<Value> {
                     .await
             }
         },
+        Command::IpList { command } => ip_list(client, command).await,
         _ => unreachable!("offline command dispatched before remote command"),
     }
 }
@@ -347,5 +348,58 @@ async fn deploy(client: &Client, command: &Deploy) -> Result<Value> {
         }
         Deploy::Promote { service, slot, force, reason } => client.post(&["deployments", service, "promote"], json!({"slot": slot, "force": force, "reason": reason})).await,
         Deploy::Rollback { service, revision, reason } => client.post(&["deployments", service, "rollback"], json!({"revision_id": revision, "reason": reason})).await,
+    }
+}
+
+async fn ip_list(client: &Client, command: &IpListCommand) -> Result<Value> {
+    match command {
+        IpListCommand::List => client.get(&["ip-lists"], &[]).await,
+        IpListCommand::Entries {
+            name,
+            offset,
+            limit,
+        } => {
+            client
+                .get(
+                    &["ip-lists", name, "entries"],
+                    &[
+                        ("offset".into(), offset.to_string()),
+                        ("limit".into(), limit.to_string()),
+                    ],
+                )
+                .await
+        }
+        IpListCommand::Ban {
+            name,
+            cidr,
+            ttl,
+            reason,
+        } => {
+            let parsed = vaelway_core::ip_matcher::parse_ip_entry(cidr, true)
+                .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+            let mut body = json!({ "cidr": parsed.to_string() });
+            if let Some(ttl) = ttl {
+                let _: vaelway_core::types::ConfigDuration =
+                    serde_json::from_value(json!(ttl)).context("invalid --ttl duration")?;
+                body["ttl"] = json!(ttl);
+            }
+            if let Some(reason) = reason {
+                body["reason"] = json!(reason);
+            }
+            client.post(&["ip-lists", name, "entries"], body).await
+        }
+        IpListCommand::Unban { name, cidr } => {
+            let parsed = vaelway_core::ip_matcher::parse_ip_entry(cidr, true)
+                .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+            client
+                .delete(
+                    &["ip-lists", name, "entries"],
+                    &[("cidr".into(), parsed.to_string())],
+                )
+                .await
+        }
+        IpListCommand::Refresh { name } => {
+            client.post(&["ip-lists", name, "refresh"], json!({})).await
+        }
     }
 }

@@ -17,6 +17,7 @@ use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use vaelway_admin::{AdminDependencies, AdminServer, AdminState};
 use vaelway_config::{ConfigLoader, FileConfigProvider, LoadOptions};
+use vaelway_core::ip_lists::IpListRegistry;
 use vaelway_core::traits::{
     CertificateStore, ConfigPatch, ConfigProvider, ListenerStatus, ProviderHealth, RevisionKind,
     RuntimeControl,
@@ -33,6 +34,7 @@ use vaelway_tls::{AcmeChallengeRegistry, open_certificate_store};
 use vaelx_audit_core::AuditOutcome;
 
 use crate::certificates::Certificates;
+use crate::ip_list_sync::IpListController;
 use crate::merger::{ConfigMerger, overlay_deployments};
 
 /// Inputs for a standalone server or an embedded/test runtime.
@@ -92,6 +94,7 @@ pub struct RuntimeHandle {
     engine: Arc<ProxyEngine>,
     deployments: Arc<DeploymentManager>,
     certificates: Arc<Certificates>,
+    ip_lists: Arc<IpListController>,
     providers: Vec<Arc<dyn ConfigProvider>>,
     file_options: Option<LoadOptions>,
     rejected: Mutex<BTreeMap<String, String>>,
@@ -232,15 +235,20 @@ impl VaelwayRuntime {
             OtlpSpanExporter::new(&cfg.observability.otel)
                 .map_err(|error| observability_error(&error))?,
         );
-        let engine = Arc::new(ProxyEngine::new(
-            snapshot,
-            certificates.resolver.clone(),
-            health,
-            Arc::new(deployments.recorder().clone()),
-            challenges,
-            access,
-            exporter.clone(),
-        )?);
+        let ip_lists = Arc::new(IpListController::new(&cfg.state_dir));
+        ip_lists.sync_config(&cfg).await?;
+        let engine = Arc::new(
+            ProxyEngine::new(
+                snapshot,
+                certificates.resolver.clone(),
+                health,
+                Arc::new(deployments.recorder().clone()),
+                challenges,
+                access,
+                exporter.clone(),
+            )?
+            .with_ip_lists(ip_lists.registry()),
+        );
         let (shutdown, shutdown_rx) = watch::channel(false);
         let ready = Arc::new(AtomicBool::new(false));
         let handle = Arc::new(RuntimeHandle {
@@ -248,6 +256,7 @@ impl VaelwayRuntime {
             engine,
             deployments,
             certificates,
+            ip_lists,
             providers,
             file_options,
             rejected: Mutex::new(BTreeMap::new()),
@@ -289,6 +298,11 @@ impl VaelwayRuntime {
 }
 
 impl RuntimeHandle {
+    /// Returns the shared lock-free named IP list registry.
+    pub fn ip_lists(&self) -> Arc<IpListRegistry> {
+        self.ip_lists.registry()
+    }
+
     fn check_running(&self) -> Result<(), VaelwayError> {
         if *self.shutdown.borrow() {
             Err(VaelwayError::Runtime("runtime is shutting down".into()))
@@ -338,6 +352,7 @@ impl RuntimeHandle {
         }
         self.deployments.sync_from_config(&cfg);
         set_slot_generations(&mut snapshot, &self.deployments);
+        self.ip_lists.sync_config(&cfg).await?;
         let revision = snapshot.revision_id.clone();
         self.engine.apply_snapshot(Arc::new(snapshot))?;
         Ok(revision)
@@ -439,6 +454,7 @@ impl RuntimeControl for RuntimeHandle {
         )?;
         set_slot_generations(&mut snapshot, &self.deployments);
         self.certificates.apply(plan).await;
+        self.ip_lists.sync_config(&cfg).await?;
         self.engine.apply_snapshot(Arc::new(snapshot))?;
         let mut candidate = merger.clone();
         candidate.override_config(cfg);
@@ -516,6 +532,10 @@ impl RunningVaelway {
     pub fn metrics(&self) -> PrometheusHandle {
         self.metrics.clone()
     }
+    /// Shared named IP allow/deny list registry.
+    pub fn ip_lists(&self) -> Arc<IpListRegistry> {
+        self.handle.ip_lists()
+    }
 
     async fn bind(
         &mut self,
@@ -524,22 +544,25 @@ impl RunningVaelway {
     ) -> Result<(), VaelwayError> {
         self.listeners = self.handle.engine.start_listeners(shutdown.clone()).await?;
         if cfg.admin.enabled {
-            let state = Arc::new(AdminState::try_new(
-                cfg.admin.clone(),
-                cfg.dashboard.clone(),
-                AdminDependencies {
-                    runtime: self.handle.clone(),
-                    proxy_status: self.handle.engine.clone(),
-                    deployments: self.handle.deployments.clone(),
-                    health_checker: self.handle.engine.health.clone(),
-                    cert_store: self.cert_store(),
-                    acme: self.handle.certificates.clone(),
-                    metrics: self.metrics.clone(),
-                    audit: self.audit.clone(),
-                    ready: self.ready.clone(),
-                    started_at: OffsetDateTime::now_utc(),
-                },
-            )?);
+            let state = Arc::new(
+                AdminState::try_new(
+                    cfg.admin.clone(),
+                    cfg.dashboard.clone(),
+                    AdminDependencies {
+                        runtime: self.handle.clone(),
+                        proxy_status: self.handle.engine.clone(),
+                        deployments: self.handle.deployments.clone(),
+                        health_checker: self.handle.engine.health.clone(),
+                        cert_store: self.cert_store(),
+                        acme: self.handle.certificates.clone(),
+                        metrics: self.metrics.clone(),
+                        audit: self.audit.clone(),
+                        ready: self.ready.clone(),
+                        started_at: OffsetDateTime::now_utc(),
+                    },
+                )?
+                .with_ip_lists_and_ops(self.handle.ip_lists(), self.handle.ip_lists.clone()),
+            );
             let (addr, task) = AdminServer::start(state, shutdown).await?;
             self.admin_addr = Some(addr);
             self.admin_task = Some(task);
@@ -688,6 +711,7 @@ impl RunningVaelway {
         if let Err(err) = self.handle.engine.wait_for_shutdown().await {
             error.get_or_insert(err);
         }
+        self.handle.ip_lists.shutdown().await;
         if let Some(mut task) = self.admin_task.take() {
             match tokio::time::timeout(Duration::from_secs(15), &mut task).await {
                 Ok(Ok(Ok(()))) => {}

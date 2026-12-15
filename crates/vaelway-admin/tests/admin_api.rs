@@ -1969,3 +1969,130 @@ impl FakeAcme {
         meta
     }
 }
+
+async fn send_proxy_req(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    peer: &str,
+    csrf: bool,
+    body: &str,
+) -> u16 {
+    use std::net::SocketAddr;
+
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt as _;
+
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("X-Forwarded-User", "alice")
+        .header("X-Forwarded-Groups", "admins")
+        .header("X-Proxy-Secret", "proxy-secret")
+        .header("content-type", "application/json");
+    if csrf {
+        req = req.header("X-Vaelway-Requested-With", "dashboard");
+    }
+    let mut req = req.body(Body::from(body.to_owned())).unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+    router.clone().oneshot(req).await.unwrap().status().as_u16()
+}
+
+#[tokio::test]
+async fn admin_ip_filter_and_trusted_proxy_lists_and_ip_list_endpoints() {
+    use vaelway_admin::external::vaelway_core::config::IpFilterConfig;
+    use vaelway_admin::external::vaelway_core::ip_lists::IpListSourceKind;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut admin = proxy_admin();
+    let proxy = admin.trusted_proxy.as_mut().unwrap();
+    proxy.trusted_cidrs.clear();
+    proxy.trusted_lists = vec!["proxies".to_owned()];
+    admin.ip_filter = Some(IpFilterConfig {
+        allow_lists: vec!["admins".to_owned()],
+        deny_lists: vec!["bans".to_owned()],
+        ..IpFilterConfig::default()
+    });
+
+    let harness = Harness::start(false, admin, DashboardConfig::default()).await;
+    for (name, cidr) in [("proxies", "10.10.0.0/16"), ("admins", "10.10.0.0/16")] {
+        harness
+            .state
+            .ip_lists
+            .upsert_list(name, IpListSourceKind::Inline, 10, false);
+        harness
+            .state
+            .ip_lists
+            .update_compiled(name, &[cidr.parse().unwrap()], None, 1)
+            .unwrap();
+    }
+    harness
+        .state
+        .ip_lists
+        .upsert_list("bans", IpListSourceKind::Api, 10, false);
+
+    let router = vaelway_admin::build_router(harness.state.clone());
+    assert_eq!(
+        send_proxy_req(
+            &router,
+            "GET",
+            "/api/v1/ip-lists",
+            "10.10.1.5:5000",
+            false,
+            ""
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        send_proxy_req(
+            &router,
+            "GET",
+            "/api/v1/ip-lists",
+            "198.51.100.20:5000",
+            false,
+            ""
+        )
+        .await,
+        403
+    );
+    assert_eq!(
+        send_proxy_req(
+            &router,
+            "POST",
+            "/api/v1/ip-lists/bans/entries",
+            "10.10.1.5:5000",
+            false,
+            r#"{"cidr":"192.0.2.99/32"}"#,
+        )
+        .await,
+        403
+    );
+    assert_eq!(
+        send_proxy_req(
+            &router,
+            "POST",
+            "/api/v1/ip-lists/bans/entries",
+            "10.10.1.5:5000",
+            true,
+            r#"{"cidr":"192.0.2.99/32"}"#,
+        )
+        .await,
+        201
+    );
+    assert_eq!(
+        send_proxy_req(
+            &router,
+            "POST",
+            "/api/v1/ip-lists/admins/refresh",
+            "10.10.1.5:5000",
+            true,
+            "",
+        )
+        .await,
+        409
+    );
+
+    harness.shutdown().await;
+}
