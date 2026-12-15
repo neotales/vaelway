@@ -2278,3 +2278,230 @@ async fn login_sets_secure_cookie_via_trusted_proxy_lists() {
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+#[expect(clippy::too_many_lines, reason = "mock IdP plus full admin OIDC flow")]
+#[expect(
+    clippy::if_not_else,
+    reason = "mock token error branch kept first for readability"
+)]
+async fn oidc_admin_login_flow_issues_session_and_audits() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::Mutex as StdMutex;
+    use vaelway_core::config::OidcConfig;
+    use vaelway_tls::oidc::pkce_challenge_s256;
+
+    fn b64(data: &[u8]) -> String {
+        URL_SAFE_NO_PAD.encode(data)
+    }
+    fn form_get(body: &str, key: &str) -> String {
+        body.split('&')
+            .find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                (k == key).then(|| v.to_string())
+            })
+            .unwrap_or_default()
+    }
+    fn query_get(target: &str, key: &str) -> String {
+        let query = target.split('?').nth(1).unwrap_or_default();
+        form_get(query, key)
+    }
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Raw-TCP mock OIDC IdP (admin test crate has no axum dev-dependency).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{mock_addr}");
+    let signing_key = SigningKey::from_bytes(&[3_u8; 32]);
+    let jwk = json!({"kty":"OKP","crv":"Ed25519","kid":"test-key","alg":"EdDSA","use":"sig","x": b64(&signing_key.verifying_key().to_bytes())});
+    let challenge_slot: Arc<StdMutex<String>> = Arc::new(StdMutex::new(String::new()));
+    let nonce_slot: Arc<StdMutex<String>> = Arc::new(StdMutex::new(String::new()));
+    let key_clone = signing_key.clone();
+    let issuer_clone = issuer.clone();
+    let challenge_clone = challenge_slot.clone();
+    let nonce_clone = nonce_slot.clone();
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = vec![0_u8; 16384];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let mut parts = text.splitn(2, "\r\n\r\n");
+            let head = parts.next().unwrap_or_default();
+            let body = parts.next().unwrap_or_default();
+            let request_line = head.lines().next().unwrap_or_default();
+            let target = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned();
+            let path = target.split('?').next().unwrap_or_default().to_owned();
+            let (status, payload): (&str, String) = match path.as_str() {
+                "/.well-known/openid-configuration" => (
+                    "200 OK",
+                    json!({
+                        "issuer": issuer_clone,
+                        "authorization_endpoint": format!("{issuer_clone}/authorize"),
+                        "token_endpoint": format!("{issuer_clone}/token"),
+                        "jwks_uri": format!("{issuer_clone}/jwks.json"),
+                    })
+                    .to_string(),
+                ),
+                "/jwks.json" => ("200 OK", json!({"keys":[jwk]}).to_string()),
+                "/authorize" => {
+                    *challenge_clone.lock().unwrap() = query_get(&target, "code_challenge");
+                    *nonce_clone.lock().unwrap() = query_get(&target, "nonce");
+                    (
+                        "200 OK",
+                        json!({"code":"test-code","state": query_get(&target, "state")})
+                            .to_string(),
+                    )
+                }
+                "/token" => {
+                    let verifier = form_get(body, "code_verifier");
+                    if pkce_challenge_s256(&verifier) != *challenge_clone.lock().unwrap() {
+                        ("400 Bad Request", "{}".to_owned())
+                    } else {
+                        let now = OffsetDateTime::now_utc().unix_timestamp();
+                        let header = b64(json!({"alg":"EdDSA","typ":"JWT","kid":"test-key"})
+                            .to_string()
+                            .as_bytes());
+                        let payload = b64(json!({
+                            "iss": issuer_clone, "aud":"test-client", "sub":"user-123",
+                            "email":"user@example.com", "groups":["admins"],
+                            "nonce": nonce_clone.lock().unwrap().clone(),
+                            "exp": now + 3600, "iat": now,
+                        })
+                        .to_string()
+                        .as_bytes());
+                        let signing_input = format!("{header}.{payload}");
+                        let sig = b64(&key_clone.sign(signing_input.as_bytes()).to_bytes());
+                        ("200 OK", json!({"access_token":"unused","id_token": format!("{signing_input}.{sig}")}).to_string())
+                    }
+                }
+                _ => ("404 Not Found", "{}".to_owned()),
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let admin = AdminConfig {
+        enabled: true,
+        oidc: Some(OidcConfig {
+            issuer: issuer.clone(),
+            client_id: "test-client".to_owned(),
+            client_secret: Some(SecretString::new("test-secret")),
+            redirect_url: "http://127.0.0.1:9090/api/v1/auth/oidc/callback".to_owned(),
+            cookie_secret: SecretString::new("0123456789abcdef0123456789abcdef"),
+            allow_insecure_http: true,
+            allow_private_ips: true,
+            ..OidcConfig::default()
+        }),
+        ..AdminConfig::default()
+    };
+    let harness = Harness::start(
+        false,
+        admin,
+        DashboardConfig {
+            enabled: false,
+            ..DashboardConfig::default()
+        },
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let me = harness.get("/api/v1/auth/me").await;
+    assert_eq!(me.status, 200);
+    assert_eq!(me.json["oidc"], json!(true), "{}", me.json);
+
+    // Login starts PKCE redirect with tx cookie.
+    let login = client
+        .get(format!("{}/api/v1/auth/oidc/login", harness.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 302);
+    let location = login.headers()["location"]
+        .to_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        location.starts_with(&format!("{issuer}/authorize")),
+        "{location}"
+    );
+    let tx_cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    assert!(tx_cookie.starts_with("vaelway_oidc_tx="), "{tx_cookie}");
+
+    let auth_json: Value = client
+        .get(&location)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let state = auth_json["state"].as_str().unwrap();
+
+    let callback = client
+        .get(format!(
+            "{}/api/v1/auth/oidc/callback?code=test-code&state={state}",
+            harness.base
+        ))
+        .header("cookie", &tx_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(callback.status(), 302, "callback status");
+    assert_eq!(
+        callback.headers()["location"].to_str().unwrap_or_default(),
+        "/ui"
+    );
+    let mut session_cookie = String::new();
+    for value in callback.headers().get_all("set-cookie") {
+        let text = value.to_str().unwrap_or_default();
+        if text.starts_with("vaelway_session=") {
+            session_cookie = text.split(';').next().unwrap_or_default().trim().to_owned();
+        }
+    }
+    assert!(
+        session_cookie.starts_with("vaelway_session="),
+        "{session_cookie}"
+    );
+
+    // Session cookie works on protected endpoints.
+    let status = client
+        .get(format!("{}/api/v1/status", harness.base))
+        .header("cookie", &session_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status.status(), 200);
+
+    // Audit log contains auth.login_oidc.
+    let audit = client
+        .get(format!("{}/api/v1/audit?limit=50", harness.base))
+        .header("cookie", &session_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(audit.status(), 200);
+    let audit_text = audit.text().await.unwrap();
+    assert!(audit_text.contains("auth.login_oidc"), "{audit_text}");
+
+    harness.shutdown().await;
+    drop(server);
+}

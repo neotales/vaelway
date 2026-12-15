@@ -234,6 +234,7 @@ fn schema_defs_routes() -> Value {
                 "retry": { "oneOf": [{ "$ref": "#/$defs/RetryConfig" }, { "type": "null" }], "default": null },
                 "rate_limit": { "oneOf": [{ "$ref": "#/$defs/RateLimitConfig" }, { "type": "null" }], "default": null },
                 "jwt_auth": { "oneOf": [{ "$ref": "#/$defs/JwtAuthConfig" }, { "type": "null" }], "default": null },
+                "oidc": { "oneOf": [{ "$ref": "#/$defs/OidcConfig" }, { "type": "null" }], "default": null },
                 "ip_filter": { "oneOf": [{ "$ref": "#/$defs/IpFilterConfig" }, { "type": "null" }], "default": null },
                 "max_body_bytes": { "oneOf": [{ "$ref": "#/$defs/ConfigByteSize" }, { "type": "null" }], "default": null, "description": "Zero means unlimited streaming; null inherits security.default_max_body_bytes (10mb)." },
                 "security_headers": { "oneOf": [{ "$ref": "#/$defs/SecurityHeadersConfig" }, { "type": "null" }], "default": null },
@@ -488,6 +489,32 @@ fn schema_defs_resilience_and_security() -> Value {
                 "required_scopes": { "type": "array", "items": { "type": "string" }, "default": [] },
                 "clock_skew": { "$ref": "#/$defs/ConfigDuration", "default": "30s" },
                 "forward_claims_headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} }
+            }
+        },
+        "OidcUnauthAction": {
+            "type": "string", "enum": ["redirect", "unauthorized401"], "default": "redirect",
+            "description": "Unauthenticated action for an OIDC-protected route."
+        },
+        "OidcConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["issuer", "client_id", "redirect_url", "cookie_secret"],
+            "properties": {
+                "enabled": { "type": "boolean", "default": true },
+                "issuer": { "type": "string", "pattern": "^https?://[^/\\s]+", "description": "IdP issuer URL (https unless allow_insecure_http)." },
+                "client_id": { "type": "string", "minLength": 1 },
+                "client_secret": { "type": ["string", "null"], "format": "password", "writeOnly": true, "default": null },
+                "redirect_url": { "type": "string", "pattern": "^https?://[^/\\s]+/", "description": "Absolute OIDC callback URL registered with the IdP." },
+                "scopes": { "type": "array", "items": { "type": "string" }, "default": ["openid", "profile", "email"] },
+                "cookie_name": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$", "default": "vaelway_oidc" },
+                "cookie_secret": { "type": "string", "format": "password", "writeOnly": true, "minLength": 32 },
+                "session_ttl": { "$ref": "#/$defs/ConfigDuration", "default": "8h" },
+                "unauthenticated_action": { "$ref": "#/$defs/OidcUnauthAction", "default": "redirect" },
+                "forward_claims_headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
+                "required_groups": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "groups_claim": { "type": "string", "minLength": 1, "default": "groups" },
+                "allow_insecure_http": { "type": "boolean", "default": false },
+                "allow_private_ips": { "type": "boolean", "default": false }
             }
         },
         "IpFilterConfig": {
@@ -903,6 +930,7 @@ fn schema_defs_admin_and_observability() -> Value {
                 "bind": { "type": "string", "default": "127.0.0.1:9090" },
                 "bearer_tokens": { "type": "array", "items": { "type": "string", "format": "password" }, "default": [] },
                 "jwt": { "oneOf": [{ "$ref": "#/$defs/JwtAuthConfig" }, { "type": "null" }], "default": null },
+                "oidc": { "oneOf": [{ "$ref": "#/$defs/OidcConfig" }, { "type": "null" }], "default": null },
                 "ip_filter": { "oneOf": [{ "$ref": "#/$defs/IpFilterConfig" }, { "type": "null" }], "default": null },
                 "allow_insecure_no_auth": { "type": "boolean", "default": false },
                 "metrics_path": { "type": "string", "default": "/metrics" },

@@ -31,10 +31,12 @@ pub(crate) async fn me(
     Json(json!({
         "authenticated": actor.is_some(),
         "actor": actor,
+        "oidc": state.config.oidc.as_ref().is_some_and(|o| o.enabled),
         "methods": {
             "password": !state.config.users.is_empty(),
             "bearer": !state.config.bearer_tokens.is_empty(),
             "jwt": state.config.jwt.is_some(),
+            "oidc": state.config.oidc.as_ref().is_some_and(|o| o.enabled),
             "trusted_proxy": state.config.trusted_proxy.as_ref().is_some_and(|p| p.enabled),
             "no_auth": auth::permits_no_auth(&state.config),
         }
@@ -124,6 +126,172 @@ pub(crate) async fn login(
         .ok()
         .and_then(|t| t.format(&Rfc3339).ok());
     Ok(([(header::SET_COOKIE, cookie)], Json(json!({"ok": true, "actor": {"id": format!("user:{}", user.username), "auth_kind": "session"}, "expires_at": expires}))).into_response())
+}
+
+fn named_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get_all(header::COOKIE).iter().find_map(|value| {
+        value.to_str().ok().and_then(|raw| {
+            raw.split(';').find_map(|part| {
+                let (key, val) = part.trim().split_once('=')?;
+                (key == name).then(|| val.trim().to_owned())
+            })
+        })
+    })
+}
+
+fn oidc_query_param(query: Option<&str>, name: &str) -> Option<String> {
+    fn decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'%' if i + 2 < bytes.len() => {
+                    let hex = std::str::from_utf8(&bytes[i + 1..=i + 2]).unwrap_or_default();
+                    if let Ok(b) = u8::from_str_radix(hex, 16) {
+                        out.push(b);
+                        i += 3;
+                        continue;
+                    }
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+                b'+' => {
+                    out.push(b' ');
+                    i += 1;
+                }
+                b => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    query.and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (decode(k) == name).then(|| decode(v))
+        })
+    })
+}
+
+fn oidc_secure(headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
+    uri.scheme_str() == Some("https")
+        || headers
+            .get("x-forwarded-proto")
+            .is_some_and(|h| h == "https")
+}
+
+fn oidc_redirect(location: &str) -> Response {
+    let mut res = StatusCode::FOUND.into_response();
+    if let Ok(value) = axum::http::HeaderValue::try_from(location) {
+        res.headers_mut().insert(header::LOCATION, value);
+    }
+    res
+}
+
+/// `GET /api/v1/auth/oidc/login`: start the PKCE flow (404 when disabled).
+pub(crate) async fn oidc_login(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    let Some(config) = state.config.oidc.as_ref().filter(|o| o.enabled) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let config = config.clone();
+    match state.oidc_client.start_login(&config, "/ui").await {
+        Ok(start) => {
+            let mut res = oidc_redirect(&start.authorization_url);
+            let cookie = state.oidc_client.build_set_cookie_header(
+                &config,
+                "tx",
+                &start.tx_cookie_value,
+                oidc_secure(&headers, &uri),
+                u64::try_from(vaelway_tls::oidc::TX_TTL_SECS).unwrap_or(300),
+            );
+            if let Ok(value) = axum::http::HeaderValue::try_from(cookie) {
+                res.headers_mut().append(header::SET_COOKIE, value);
+            }
+            res
+        }
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// `GET /api/v1/auth/oidc/callback`: finish PKCE, issue `vaelway_session`, audit, redirect.
+pub(crate) async fn oidc_callback(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    peer: Option<axum::extract::Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    let peer_ip = peer.map(|p| p.0.0.ip());
+    let Some(config) = state.config.oidc.as_ref().filter(|o| o.enabled).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let tx_name = vaelway_tls::oidc::cookie_name_for(&config, "tx");
+    let Some(tx_value) = named_cookie(&headers, &tx_name) else {
+        audit(&state, "auth.login_oidc", None, peer_ip, false).await;
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let code = oidc_query_param(uri.query(), "code").unwrap_or_default();
+    let query_state = oidc_query_param(uri.query(), "state").unwrap_or_default();
+    let outcome = match state
+        .oidc_client
+        .complete_callback(&config, &tx_value, &code, &query_state)
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            audit(&state, "auth.login_oidc", None, peer_ip, false).await;
+            let status = err.status_code();
+            return StatusCode::from_u16(status)
+                .unwrap_or(StatusCode::UNAUTHORIZED)
+                .into_response();
+        }
+    };
+    let subject = outcome
+        .email
+        .clone()
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| outcome.session.sub.clone());
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let ttl = (outcome.session.exp - now).clamp(60, 30 * 86_400);
+    let Ok((token, _claims)) =
+        state
+            .sessions
+            .issue_oidc(subject.clone(), outcome.groups.clone(), ttl)
+    else {
+        audit(&state, "auth.login_oidc", None, peer_ip, false).await;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    audit(
+        &state,
+        "auth.login_oidc",
+        Some(format!("user:{subject}")),
+        peer_ip,
+        true,
+    )
+    .await;
+    let secure = oidc_secure(&headers, &uri);
+    let session_cookie = format!(
+        "{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl}{}",
+        session::COOKIE,
+        if secure { "; Secure" } else { "" }
+    );
+    let mut res = oidc_redirect(&outcome.return_to);
+    if let Ok(value) = axum::http::HeaderValue::try_from(session_cookie) {
+        res.headers_mut().append(header::SET_COOKIE, value);
+    }
+    let clear = state
+        .oidc_client
+        .build_clear_cookie_header(&config, "tx", secure);
+    if let Ok(value) = axum::http::HeaderValue::try_from(clear) {
+        res.headers_mut().append(header::SET_COOKIE, value);
+    }
+    res
 }
 
 pub(crate) async fn logout(

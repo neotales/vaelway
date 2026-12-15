@@ -842,7 +842,9 @@ fn require_same_startup_settings(
     current: &VaelwayConfig,
     next: &VaelwayConfig,
 ) -> Result<(), VaelwayError> {
+    // `admin.oidc` is startup-only (included in the whole-admin comparison below).
     if current.listeners != next.listeners
+        || current.admin.oidc != next.admin.oidc
         || current.admin != next.admin
         || current.dashboard != next.dashboard
         || current.docker != next.docker

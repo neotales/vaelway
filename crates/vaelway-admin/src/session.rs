@@ -16,6 +16,10 @@ use zeroize::Zeroizing;
 const CAPACITY: usize = 4096;
 pub(crate) const COOKIE: &str = "vaelway_session";
 
+fn default_auth_source() -> String {
+    "local".to_owned()
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Claims {
     pub sub: String,
@@ -24,6 +28,12 @@ pub(crate) struct Claims {
     pub exp: i64,
     pub jti: String,
     pub cred: String,
+    /// Session origin: `"local"` (admin.users password) or `"oidc"` (SSO).
+    /// OIDC sessions carry a distinct credential tag and never require a
+    /// matching `admin.users` entry, keeping local password-change
+    /// invalidation intact for password sessions.
+    #[serde(default = "default_auth_source")]
+    pub auth_source: String,
 }
 
 pub(crate) struct Sessions {
@@ -58,6 +68,28 @@ impl Sessions {
         ttl: i64,
         password_hash: &str,
     ) -> Result<(String, Claims), VaelwayError> {
+        self.issue_with_source(sub, roles, ttl, password_hash, "local")
+    }
+
+    /// Issues an OIDC-backed session tagged `auth_source = "oidc"` with a
+    /// distinct credential binding derived from the `oidc` marker.
+    pub(crate) fn issue_oidc(
+        &self,
+        sub: String,
+        roles: Vec<String>,
+        ttl: i64,
+    ) -> Result<(String, Claims), VaelwayError> {
+        self.issue_with_source(sub, roles, ttl, "oidc", "oidc")
+    }
+
+    fn issue_with_source(
+        &self,
+        sub: String,
+        roles: Vec<String>,
+        ttl: i64,
+        password_hash: &str,
+        auth_source: &str,
+    ) -> Result<(String, Claims), VaelwayError> {
         let mut random = [0_u8; 16];
         getrandom::fill(&mut random).map_err(|e| VaelwayError::Auth(e.to_string()))?;
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -72,6 +104,7 @@ impl Sessions {
             exp: now + ttl,
             jti,
             cred: self.credential_binding(password_hash),
+            auth_source: auth_source.to_owned(),
         };
         let json = serde_json::to_vec(&claims).map_err(|e| VaelwayError::Auth(e.to_string()))?;
         let payload = URL_SAFE_NO_PAD.encode(json);

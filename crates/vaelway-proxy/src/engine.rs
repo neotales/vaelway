@@ -85,6 +85,8 @@ pub struct ProxyEngine {
     pub(crate) access: Arc<AccessLogger>,
     pub(crate) exporter: Arc<OtlpSpanExporter>,
     pub(crate) middleware: Middleware,
+    /// Shared OIDC client (same JWKS cache as route JWT verification).
+    pub oidc: Arc<vaelway_tls::oidc::OidcClient>,
     started_at: OffsetDateTime,
     started: Instant,
     listeners: Mutex<Vec<Arc<ListenerState>>>,
@@ -117,6 +119,7 @@ impl ProxyEngine {
     ) -> Result<Self, VaelwayError> {
         crate::install_ring();
         let router = CompiledRouter::new(snapshot.clone())?;
+        let oidc = Arc::new(vaelway_tls::oidc::OidcClient::default());
         Ok(Self {
             active: ArcSwap::from_pointee(ActiveGeneration::new(
                 snapshot.clone(),
@@ -130,7 +133,11 @@ impl ProxyEngine {
             acme,
             access,
             exporter,
-            middleware: Middleware::default(),
+            middleware: Middleware::new_with_oidc(
+                Arc::new(vaelway_tls::jwt::JwksCache::new(None)),
+                oidc.clone(),
+            ),
+            oidc,
             started_at: OffsetDateTime::now_utc(),
             started: Instant::now(),
             listeners: Mutex::new(Vec::new()),
@@ -152,8 +159,15 @@ impl ProxyEngine {
     /// [`Self::new`] remains backward-compatible with an in-memory cache.
     #[must_use]
     pub fn with_jwks_cache(mut self, cache: Arc<vaelway_tls::jwt::JwksCache>) -> Self {
-        self.middleware = Middleware::new(cache);
+        self.oidc = Arc::new(vaelway_tls::oidc::OidcClient::new(cache.clone()));
+        self.middleware = Middleware::new_with_oidc(cache, self.oidc.clone());
         self
+    }
+
+    /// Returns the shared OIDC client.
+    #[must_use]
+    pub fn oidc_client(&self) -> Arc<vaelway_tls::oidc::OidcClient> {
+        self.oidc.clone()
     }
 
     /// Returns the shared [`IpListRegistry`].
@@ -294,6 +308,10 @@ impl ProxyEngine {
         drain_connections(connections, &state).await;
     }
 
+    #[expect(
+        clippy::large_futures,
+        reason = "ordered request pipeline future retained by connection worker"
+    )]
     async fn serve_connection(
         self: Arc<Self>,
         stream: tokio::net::TcpStream,

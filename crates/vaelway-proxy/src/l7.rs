@@ -35,6 +35,7 @@ use vaelway_core::snapshot::{
 };
 use vaelway_observability::{AccessLogEntry, SpanKind, SpanRecord, SpanStatusCode, TraceContext};
 use vaelway_tls::jwt::{JwksCache, JwtVerifier, JwtVerifyError};
+use vaelway_tls::oidc::{OidcClient, OidcError};
 
 use crate::engine::{ActiveGeneration, ProxyEngine};
 use crate::health::SelectedUpstream;
@@ -685,6 +686,7 @@ pub(crate) struct Middleware {
     clients: Mutex<BTreeMap<(u64, String), PooledClient>>,
     limiter: GcraRateLimiter<BoundedRateLimitStore>,
     jwks_cache: Arc<JwksCache>,
+    pub(crate) oidc: Arc<OidcClient>,
 }
 impl Default for Middleware {
     fn default() -> Self {
@@ -694,10 +696,15 @@ impl Default for Middleware {
 
 impl Middleware {
     pub(crate) fn new(jwks_cache: Arc<JwksCache>) -> Self {
+        let oidc = Arc::new(OidcClient::new(jwks_cache.clone()));
+        Self::new_with_oidc(jwks_cache, oidc)
+    }
+    pub(crate) fn new_with_oidc(jwks_cache: Arc<JwksCache>, oidc: Arc<OidcClient>) -> Self {
         Self {
             clients: Mutex::new(BTreeMap::new()),
             limiter: GcraRateLimiter::new(BoundedRateLimitStore::default()),
             jwks_cache,
+            oidc,
         }
     }
 }
@@ -1292,6 +1299,13 @@ async fn dispatch(
                 .filter_map(|name| name.parse().ok()),
         );
     }
+    if let Some(oidc) = &route.oidc {
+        protected.extend(
+            oidc.forward_claims_headers
+                .values()
+                .filter_map(|name| name.parse().ok()),
+        );
+    }
     hop_headers(request.headers_mut(), upgrade, &protected);
     request.headers_mut().remove("expect");
     let ip = forwarded_headers_with_lists(
@@ -1378,6 +1392,12 @@ async fn dispatch_post_cors(
         .middleware
         .security_after_ip_filter(route, request.headers_mut(), normalize_ip(ip))
         .await
+    {
+        return Ok(res);
+    }
+    // Step 4i: OIDC (after jwt_auth inside security_after_ip_filter, before forward_auth).
+    if route.oidc.as_ref().is_some_and(|c| c.enabled)
+        && let Some(res) = oidc_step(&engine.middleware, route, &mut request, &path, tls).await
     {
         return Ok(res);
     }
@@ -1760,6 +1780,208 @@ fn is_timeout(mut error: &(dyn std::error::Error + 'static)) -> bool {
         };
         error = source;
     }
+}
+
+fn oidc_redirect_path(redirect_url: &str) -> String {
+    let Some(rest) = redirect_url.split_once("://").map(|(_, r)| r) else {
+        return String::new();
+    };
+    let Some(start) = rest.find('/') else {
+        return String::new();
+    };
+    rest[start..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get_all("cookie").iter().find_map(|value| {
+        value.to_str().ok().and_then(|raw| {
+            raw.split(';').find_map(|part| {
+                let (key, val) = part.trim().split_once('=')?;
+                (key == name).then(|| val.trim().to_owned())
+            })
+        })
+    })
+}
+
+fn append_set_cookie(res: &mut Response<ProxyBody>, value: &str) {
+    if let Ok(value) = HeaderValue::try_from(value) {
+        res.headers_mut().append("set-cookie", value);
+    }
+}
+
+fn oidc_redirect(location: &str) -> Response<ProxyBody> {
+    let mut res = response(StatusCode::FOUND, "");
+    insert(res.headers_mut(), "location", location);
+    res
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..=i + 2]).unwrap_or_default();
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    query.and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (percent_decode(k) == name).then(|| percent_decode(v))
+        })
+    })
+}
+
+fn oidc_accepts_browser_redirect(request: &Request<Incoming>) -> bool {
+    if !matches!(request.method(), &Method::GET | &Method::HEAD) {
+        return false;
+    }
+    let has_bearer = header(request.headers(), "authorization")
+        .is_some_and(|v| v.to_ascii_lowercase().starts_with("bearer "));
+    if has_bearer {
+        return false;
+    }
+    match header(request.headers(), "accept") {
+        None => true,
+        Some(accept) => {
+            let accept = accept.to_ascii_lowercase();
+            accept.contains("text/html") || accept.contains("*/*")
+        }
+    }
+}
+
+/// Step 4i: OIDC Authorization Code + PKCE for a route. Returns `Some(response)`
+/// to short-circuit (login redirect, callback, 401/403) or `None` to proceed.
+async fn oidc_step(
+    middleware: &Middleware,
+    route: &CompiledRoute,
+    request: &mut Request<Incoming>,
+    path: &str,
+    tls: bool,
+) -> Option<Response<ProxyBody>> {
+    let config = route.oidc.as_ref().filter(|c| c.enabled)?;
+    // Unconditionally strip spoofable forwarded identity headers first.
+    for name in config.forward_claims_headers.values() {
+        request.headers_mut().remove(name.as_str());
+    }
+    let client = &middleware.oidc;
+    let callback_path = oidc_redirect_path(&config.redirect_url);
+    if request.method() == Method::GET && !callback_path.is_empty() && path == callback_path {
+        let query = request.uri().query().map(str::to_owned);
+        let code = query_param(query.as_deref(), "code").unwrap_or_default();
+        let state = query_param(query.as_deref(), "state").unwrap_or_default();
+        let tx_name = vaelway_tls::oidc::cookie_name_for(config, "tx");
+        let Some(tx_value) = cookie_value(request.headers(), &tx_name) else {
+            return Some(response(StatusCode::UNAUTHORIZED, "unauthorized"));
+        };
+        return Some(
+            match client
+                .complete_callback(config, &tx_value, &code, &state)
+                .await
+            {
+                Ok(outcome) => {
+                    let max_age = u64::try_from((outcome.session.exp - outcome.session.iat).max(0))
+                        .unwrap_or(0);
+                    let mut res = oidc_redirect(&outcome.return_to);
+                    append_set_cookie(
+                        &mut res,
+                        &client.build_set_cookie_header(
+                            config,
+                            "session",
+                            &outcome.session_cookie_value,
+                            tls,
+                            max_age,
+                        ),
+                    );
+                    append_set_cookie(
+                        &mut res,
+                        &client.build_clear_cookie_header(config, "tx", tls),
+                    );
+                    res
+                }
+                Err(OidcError::Forbidden(_)) => response(StatusCode::FORBIDDEN, "forbidden"),
+                Err(OidcError::Unavailable(_)) => response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "identity provider unavailable",
+                ),
+                Err(OidcError::Unauthorized(_)) => {
+                    response(StatusCode::UNAUTHORIZED, "unauthorized")
+                }
+            },
+        );
+    }
+    if let Some(cookie) = cookie_value(request.headers(), &config.cookie_name.clone())
+        && let Ok(session) = client.verify_session_cookie(config, &cookie)
+    {
+        for (claim, header_name) in &config.forward_claims_headers {
+            let value = if claim == "sub" {
+                Some(session.sub.clone())
+            } else {
+                session.claims.get(claim).cloned()
+            };
+            if let Some(value) = value
+                && !value.contains(['\r', '\n'])
+            {
+                insert(request.headers_mut(), header_name, &value);
+            }
+        }
+        return None;
+    }
+    if config.unauthenticated_action == vaelway_core::config::OidcUnauthAction::Redirect
+        && oidc_accepts_browser_redirect(request)
+    {
+        let return_to = match request.uri().query() {
+            Some(query) => format!("{path}?{query}"),
+            None => path.to_owned(),
+        };
+        return Some(match client.start_login(config, &return_to).await {
+            Ok(start) => {
+                let mut res = oidc_redirect(&start.authorization_url);
+                append_set_cookie(
+                    &mut res,
+                    &client.build_set_cookie_header(
+                        config,
+                        "tx",
+                        &start.tx_cookie_value,
+                        tls,
+                        u64::try_from(vaelway_tls::oidc::TX_TTL_SECS).unwrap_or(300),
+                    ),
+                );
+                res
+            }
+            Err(OidcError::Forbidden(_)) => response(StatusCode::FORBIDDEN, "forbidden"),
+            Err(_) => response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "identity provider unavailable",
+            ),
+        });
+    }
+    Some(response(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
 
 #[expect(

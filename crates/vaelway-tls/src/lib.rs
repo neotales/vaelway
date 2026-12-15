@@ -5,6 +5,7 @@ pub mod dev_ca;
 pub mod dns;
 pub mod http_client;
 pub mod jwt;
+pub mod oidc;
 pub mod resolver;
 pub mod store;
 

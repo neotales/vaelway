@@ -31,9 +31,10 @@ mod tests {
         AcmeConfig, AdminConfig, AutoRollbackConfig, CompressionAlgorithm, CompressionConfig,
         CorsConfig, DashboardConfig, DockerProviderConfig, FileServerConfig, GlobalSecurityConfig,
         HttpRouteConfig, IpFilterConfig, IpListConfig, JwtAuthConfig, ListenerConfig,
-        ListenerProtocol, ObservabilityConfig, ServiceConfig, SlotConfig, StaticRedirectConfig,
-        StaticResponseConfig, TcpServiceConfig, TlsConfig, TrafficMirrorConfig,
-        TrustedProxyAuthConfig, UpstreamConfig, VaelwayConfig, normalize_http_path,
+        ListenerProtocol, ObservabilityConfig, OidcConfig, ServiceConfig, SlotConfig,
+        StaticRedirectConfig, StaticResponseConfig, TcpServiceConfig, TlsConfig,
+        TrafficMirrorConfig, TrustedProxyAuthConfig, UpstreamConfig, VaelwayConfig,
+        normalize_http_path,
     };
     use crate::error::VaelwayError;
     use crate::schema::vaelway_config_json_schema;
@@ -172,6 +173,114 @@ mod tests {
         let issues = bad.validate().expect_err("should fail validation");
         assert!(issues.iter().any(|i| i.path == "version"));
         assert!(issues.iter().any(|i| i.path == "routes.api_route.service"));
+    }
+
+    #[test]
+    fn oidc_validation_and_secret_lifecycle() {
+        fn oidc() -> OidcConfig {
+            OidcConfig {
+                issuer: "https://idp.example.com".to_owned(),
+                client_id: "app".to_owned(),
+                client_secret: Some(SecretString::new("client-secret")),
+                redirect_url: "https://app.example.com/__vaelway/oidc/callback".to_owned(),
+                cookie_secret: SecretString::new("0123456789abcdef0123456789abcdef"),
+                ..OidcConfig::default()
+            }
+        }
+        let mut cfg = minimal_valid_config();
+        cfg.routes.get_mut("api_route").unwrap().oidc = Some(oidc());
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+
+        // Short cookie secret, HTTP issuer without opt-in, missing openid scope.
+        let mut bad = cfg.clone();
+        let o = bad
+            .routes
+            .get_mut("api_route")
+            .unwrap()
+            .oidc
+            .as_mut()
+            .unwrap();
+        o.cookie_secret = SecretString::new("short");
+        o.issuer = "http://idp.example.com".to_owned();
+        o.scopes = vec!["profile".to_owned()];
+        let issues = bad.validate().unwrap_err();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path.ends_with("oidc.cookie_secret")),
+            "{issues:?}"
+        );
+        assert!(
+            issues.iter().any(|i| i.path.ends_with("oidc.issuer")),
+            "{issues:?}"
+        );
+        assert!(
+            issues.iter().any(|i| i.path.ends_with("oidc.scopes")),
+            "{issues:?}"
+        );
+
+        // [REDACTED] rejected as a credential.
+        let mut bad2 = cfg.clone();
+        bad2.routes
+            .get_mut("api_route")
+            .unwrap()
+            .oidc
+            .as_mut()
+            .unwrap()
+            .client_secret = Some(SecretString::new("[REDACTED]"));
+        assert!(
+            bad2.validate()
+                .unwrap_err()
+                .iter()
+                .any(|i| i.path.ends_with("oidc.client_secret"))
+        );
+
+        // Env resolution + redacted preserve roundtrip.
+        let mut env_cfg = cfg.clone();
+        env_cfg
+            .routes
+            .get_mut("api_route")
+            .unwrap()
+            .oidc
+            .as_mut()
+            .unwrap()
+            .client_secret = Some(SecretString::new("${OIDC_CLIENT_SECRET}"));
+        env_cfg
+            .resolve_secret_env_vars(|k| (k == "OIDC_CLIENT_SECRET").then(|| "resolved".to_owned()))
+            .unwrap();
+        assert_eq!(
+            env_cfg.routes["api_route"]
+                .oidc
+                .as_ref()
+                .unwrap()
+                .client_secret
+                .as_ref()
+                .unwrap()
+                .expose(),
+            "resolved"
+        );
+        let mut restored: VaelwayConfig = serde_json::from_value(cfg.redacted_json()).unwrap();
+        assert!(restored.validate().is_err());
+        restored.preserve_redacted_secrets_from(&cfg);
+        assert!(restored.validate().is_ok(), "{:?}", restored.validate());
+
+        // Admin OIDC satisfies non-loopback auth; wrong redirect path rejected.
+        let mut admin_cfg = minimal_valid_config();
+        admin_cfg.admin.enabled = true;
+        admin_cfg.admin.bind = "0.0.0.0:9090".parse().unwrap();
+        let mut admin_oidc = oidc();
+        admin_oidc.redirect_url = "https://admin.example.com/api/v1/auth/oidc/callback".to_owned();
+        admin_cfg.admin.oidc = Some(admin_oidc);
+        assert!(admin_cfg.validate().is_ok(), "{:?}", admin_cfg.validate());
+        admin_cfg.admin.oidc.as_mut().unwrap().redirect_url =
+            "https://admin.example.com/api/v1/status".to_owned();
+        assert!(
+            admin_cfg
+                .validate()
+                .unwrap_err()
+                .iter()
+                .any(|i| i.path == "admin.oidc.redirect_url")
+        );
     }
 
     #[test]
@@ -531,6 +640,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "declarative schema field enumeration"
+    )]
     fn json_schema_covers_all_config_fields() {
         let schema = vaelway_config_json_schema();
         assert_eq!(
@@ -549,7 +662,7 @@ mod tests {
         }
 
         let defs = schema["$defs"].as_object().unwrap();
-        let struct_checks: [(&str, serde_json::Value); 18] = [
+        let struct_checks: [(&str, serde_json::Value); 19] = [
             (
                 "ListenerConfig",
                 serde_json::to_value(ListenerConfig::default()).unwrap(),
@@ -621,6 +734,10 @@ mod tests {
             (
                 "JwtAuthConfig",
                 serde_json::to_value(JwtAuthConfig::default()).unwrap(),
+            ),
+            (
+                "OidcConfig",
+                serde_json::to_value(OidcConfig::default()).unwrap(),
             ),
         ];
 

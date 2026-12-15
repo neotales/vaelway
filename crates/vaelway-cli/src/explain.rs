@@ -33,6 +33,18 @@ pub(crate) async fn run(args: &Cli, request: &Explain) -> Result<Value> {
         // This is a read-only routing projection, not an operational config. Public
         // redaction markers must never be passed through operational validation.
         config.admin.enabled = false;
+        if let Some(oidc) = &mut config.admin.oidc {
+            oidc.client_secret = None;
+            oidc.cookie_secret = vaelway_core::types::SecretString::new("x".repeat(32));
+            oidc.enabled = false;
+        }
+        for route in config.routes.values_mut() {
+            if let Some(oidc) = &mut route.oidc {
+                oidc.client_secret = None;
+                oidc.cookie_secret = vaelway_core::types::SecretString::new("x".repeat(32));
+                oidc.enabled = false;
+            }
+        }
         config.admin.bearer_tokens.clear();
         config.acme.eab_hmac_key = None;
         // Redacted DNS credentials (httpreq headers/token/password, exec env,

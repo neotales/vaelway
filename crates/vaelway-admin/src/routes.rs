@@ -40,6 +40,14 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/v1/auth/me", get(crate::auth_routes::me))
         .route("/api/v1/auth/login", post(crate::auth_routes::login))
         .route("/api/v1/auth/logout", post(crate::auth_routes::logout))
+        .route(
+            "/api/v1/auth/oidc/login",
+            get(crate::auth_routes::oidc_login),
+        )
+        .route(
+            "/api/v1/auth/oidc/callback",
+            get(crate::auth_routes::oidc_callback),
+        )
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/api/v1/openapi.json", get(openapi))

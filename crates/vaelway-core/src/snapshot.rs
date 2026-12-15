@@ -167,6 +167,8 @@ pub struct CompiledRoute {
     pub rate_limit: Option<RateLimitConfig>,
     /// Optional Ed25519 JWT/JWKS verification policy.
     pub jwt_auth: Option<JwtAuthConfig>,
+    /// Optional OIDC Authorization Code + PKCE policy (hot-reloadable).
+    pub oidc: Option<crate::config::OidcConfig>,
     /// Optional client CIDR allow/deny filter.
     pub ip_filter: Option<IpFilterConfig>,
     /// Resolved maximum request body size in bytes.
@@ -446,6 +448,7 @@ fn compile_http_hosts(config: &VaelwayConfig) -> Result<CompiledHttpHosts, Vaelw
             retry: route.retry.clone(),
             rate_limit: route.rate_limit.clone(),
             jwt_auth: route.jwt_auth.clone(),
+            oidc: route.oidc.clone(),
             ip_filter: route.ip_filter.clone(),
             max_body_bytes: route
                 .max_body_bytes

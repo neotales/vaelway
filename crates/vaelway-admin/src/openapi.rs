@@ -10,6 +10,8 @@ pub const DOCUMENTED_PATHS: &[&str] = &[
     "/api/v1/auth/me",
     "/api/v1/auth/login",
     "/api/v1/auth/logout",
+    "/api/v1/auth/oidc/login",
+    "/api/v1/auth/oidc/callback",
     "/healthz",
     "/readyz",
     "/metrics",
@@ -101,8 +103,10 @@ fn insert_auth_paths(paths: &mut Map<String, Value>) {
             "Current identity (null when unauthenticated).",
             json!({"type": "object", "required": ["authenticated", "actor", "methods"], "properties": {
                 "authenticated": {"type": "boolean"}, "actor": {"oneOf": [actor, {"type": "null"}]},
+                "oidc": {"type": "boolean"},
                 "methods": {"type": "object", "properties": {
                     "password": {"type": "boolean"}, "bearer": {"type": "boolean"}, "jwt": {"type": "boolean"},
+                    "oidc": {"type": "boolean"},
                     "trusted_proxy": {"type": "boolean"}, "no_auth": {"type": "boolean"}
                 }}
             }}),
@@ -154,6 +158,31 @@ fn insert_auth_paths(paths: &mut Map<String, Value>) {
     logout["responses"]["200"]["headers"] = json!({"Set-Cookie": {"schema": {"type": "string"}, "description": "Clears vaelway_session."}});
     logout["tags"] = json!(["auth"]);
     paths.insert("/api/v1/auth/logout".into(), json!({"post": logout}));
+    let mut oidc_login = public_op(
+        "authOidcLogin",
+        "Start OIDC Authorization Code + PKCE login; redirects to the IdP authorization endpoint.",
+        json!({"302": {"description": "Redirect to IdP authorization endpoint; sets tx cookie.", "headers": {"Set-Cookie": {"description": "OIDC transaction cookie.", "schema": {"type": "string"}}, "Location": {"description": "IdP authorization URL.", "schema": {"type": "string"}}}}}),
+    );
+    oidc_login["responses"]["404"] = error_response("OIDC is not configured.");
+    oidc_login["tags"] = json!(["auth"]);
+    paths.insert("/api/v1/auth/oidc/login".into(), json!({"get": oidc_login}));
+    let mut oidc_callback = public_op(
+        "authOidcCallback",
+        "OIDC callback: verify PKCE/state/nonce, issue vaelway_session cookie, redirect to /ui.",
+        json!({"302": {"description": "Redirect to /ui with vaelway_session cookie.", "headers": {"Set-Cookie": {"description": "vaelway_session; clears tx cookie.", "schema": {"type": "string"}}, "Location": {"description": "Dashboard path.", "schema": {"type": "string"}}}}}),
+    );
+    oidc_callback["parameters"] = json!([
+        {"name": "code", "in": "query", "required": true, "schema": {"type": "string"}},
+        {"name": "state", "in": "query", "required": true, "schema": {"type": "string"}}
+    ]);
+    oidc_callback["responses"]["401"] = error_response("Invalid OIDC callback.");
+    oidc_callback["responses"]["403"] = error_response("Missing required group.");
+    oidc_callback["responses"]["404"] = error_response("OIDC is not configured.");
+    oidc_callback["tags"] = json!(["auth"]);
+    paths.insert(
+        "/api/v1/auth/oidc/callback".into(),
+        json!({"get": oidc_callback}),
+    );
 }
 
 fn insert_resource_paths(paths: &mut Map<String, Value>) {

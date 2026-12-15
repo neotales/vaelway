@@ -154,7 +154,8 @@ document.addEventListener("DOMContentLoaded", () => {
           document.querySelector("#token-button").hidden = !(
             authMethods.password ||
             authMethods.bearer ||
-            authMethods.jwt
+            authMethods.jwt ||
+            authMethods.oidc
           );
           openSignIn();
         }
@@ -192,6 +193,20 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!tokenDialog.open) tokenDialog.showModal();
   }
 
+  function ensureSsoLink() {
+    let link = document.querySelector("#oidc-signin");
+    if (link) return link;
+    link = document.createElement("a");
+    link.id = "oidc-signin";
+    link.href = "/api/v1/auth/oidc/login";
+    link.textContent = "Sign in with SSO";
+    link.className = "primary";
+    const form = document.querySelector("#login-form");
+    if (form) form.append(link);
+    else document.querySelector("#main")?.append(link);
+    return link;
+  }
+
   function openSignIn() {
     if (tokenDialog.open || loginDialog.open || authenticated) return;
     for (const dialog of [
@@ -202,7 +217,10 @@ document.addEventListener("DOMContentLoaded", () => {
     ])
       dialog.close();
     if (authMethods.password) loginDialog.showModal();
-    else if (authMethods.bearer || authMethods.jwt) openTokenDialog();
+    else if (authMethods.oidc && !authMethods.bearer && !authMethods.jwt) {
+      ensureSsoLink().hidden = false;
+      showFlash("Sign in with SSO to continue.");
+    } else if (authMethods.bearer || authMethods.jwt) openTokenDialog();
     else
       showFlash(
         "Access is not authorized. Check the trusted proxy identity or contact your administrator.",
@@ -227,7 +245,14 @@ document.addEventListener("DOMContentLoaded", () => {
     const tokenButton = document.querySelector("#token-button");
     tokenButton.hidden =
       authenticated ||
-      !(authMethods.password || authMethods.bearer || authMethods.jwt);
+      !(
+        authMethods.password ||
+        authMethods.bearer ||
+        authMethods.jwt ||
+        authMethods.oidc
+      );
+    const ssoLink = ensureSsoLink();
+    ssoLink.hidden = !((info.oidc ?? authMethods.oidc) && !authenticated);
     tokenButton.textContent = authMethods.password ? "Sign in" : "API token";
     document.querySelector("#login-token").hidden = !(
       authMethods.bearer || authMethods.jwt

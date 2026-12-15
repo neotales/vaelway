@@ -174,6 +174,7 @@ pub struct AdminState {
     /// Operations for dynamic API bans and on-demand list refreshes.
     pub ip_list_ops: Arc<dyn IpListAdminOps>,
     auth: AuthMaterial,
+    pub(crate) oidc_client: Arc<vaelway_tls::oidc::OidcClient>,
     jwks_cache: Arc<JwksCache>,
     pub(crate) sessions: crate::session::Sessions,
 }
@@ -204,6 +205,7 @@ impl AdminState {
         deps: AdminDependencies,
     ) -> Result<Self, VaelwayError> {
         let jwks_cache = Arc::new(JwksCache::new(None));
+        let oidc_client = Arc::new(vaelway_tls::oidc::OidcClient::new(jwks_cache.clone()));
         let auth = validate_admin_auth_with_cache(&config, jwks_cache.clone())?;
         validate_dashboard(&dashboard, &config)?;
         let ip_lists = Arc::new(IpListRegistry::new());
@@ -228,6 +230,7 @@ impl AdminState {
             ip_lists,
             ip_list_ops,
             auth,
+            oidc_client,
             jwks_cache,
         })
     }
@@ -242,6 +245,7 @@ impl AdminState {
         match validate_admin_auth_with_cache(&self.config, cache.clone()) {
             Ok(auth) => {
                 self.auth = auth;
+                self.oidc_client = Arc::new(vaelway_tls::oidc::OidcClient::new(cache.clone()));
                 self.jwks_cache = cache;
             }
             Err(err) => {
@@ -249,6 +253,19 @@ impl AdminState {
             }
         }
         self
+    }
+
+    /// Replaces the shared OIDC client (e.g. one sharing the runtime JWKS cache).
+    #[must_use]
+    pub fn with_oidc_client(mut self, client: Arc<vaelway_tls::oidc::OidcClient>) -> Self {
+        self.oidc_client = client;
+        self
+    }
+
+    /// Returns the shared OIDC client.
+    #[must_use]
+    pub fn oidc_client(&self) -> Arc<vaelway_tls::oidc::OidcClient> {
+        self.oidc_client.clone()
     }
 
     /// Returns the shared JWKS cache.

@@ -106,6 +106,7 @@ impl From<JwtVerifyError> for AuthFailure {
 pub fn permits_no_auth(config: &AdminConfig) -> bool {
     config.bearer_tokens.is_empty()
         && config.jwt.is_none()
+        && !config.oidc.as_ref().is_some_and(|o| o.enabled)
         && config.users.is_empty()
         && !config.trusted_proxy.as_ref().is_some_and(|p| p.enabled)
         && (config.bind.ip().is_loopback() || config.allow_insecure_no_auth)
@@ -168,11 +169,12 @@ pub fn validate_admin_auth_with_cache(
     };
     let has_credentials = !config.bearer_tokens.is_empty()
         || verifier.is_some()
+        || config.oidc.as_ref().is_some_and(|o| o.enabled)
         || !config.users.is_empty()
         || config.trusted_proxy.as_ref().is_some_and(|p| p.enabled);
     if !has_credentials && !permits_no_auth(config) {
         return Err(VaelwayError::Auth(
-            "admin API refuses unauthenticated non-loopback bind; configure bearer_tokens, jwt, users, or trusted_proxy, or set allow_insecure_no_auth".to_owned(),
+            "admin API refuses unauthenticated non-loopback bind; configure bearer_tokens, jwt, oidc, users, or trusted_proxy, or set allow_insecure_no_auth".to_owned(),
         ));
     }
     let mode = if has_credentials {
@@ -303,7 +305,13 @@ fn is_public_path(state: &AdminState, path: &str) -> bool {
     }
     if matches!(
         path,
-        "/healthz" | "/readyz" | "/api/v1/auth/me" | "/api/v1/auth/login" | "/api/v1/auth/logout"
+        "/healthz"
+            | "/readyz"
+            | "/api/v1/auth/me"
+            | "/api/v1/auth/login"
+            | "/api/v1/auth/logout"
+            | "/api/v1/auth/oidc/login"
+            | "/api/v1/auth/oidc/callback"
     ) {
         return true;
     }
@@ -328,6 +336,7 @@ fn is_metrics_path(state: &AdminState, path: &str) -> bool {
 fn metrics_open_on_this_bind(state: &AdminState) -> bool {
     state.config.bearer_tokens.is_empty()
         && state.config.jwt.is_none()
+        && !state.config.oidc.as_ref().is_some_and(|o| o.enabled)
         && state.config.users.is_empty()
         && !state
             .config
@@ -383,6 +392,20 @@ pub(crate) async fn authenticate_request(
             .sessions
             .verify(token)
             .ok_or(AuthFailure::Unauthorized)?;
+        if claims.auth_source == "oidc" {
+            // OIDC-backed session: no admin.users entry required, but the
+            // distinct OIDC credential tag must still match.
+            if !state.sessions.credentials_match(&claims, "oidc") {
+                return Err(AuthFailure::Unauthorized);
+            }
+            if is_mutating(method) {
+                check_csrf(headers)?;
+            }
+            return Ok(AdminActor {
+                id: format!("user:{}", claims.sub),
+                auth_kind: "session".to_owned(),
+            });
+        }
         let user = state
             .config
             .users

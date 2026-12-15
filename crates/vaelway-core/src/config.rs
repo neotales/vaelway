@@ -82,11 +82,55 @@ impl VaelwayConfig {
     ///
     /// Missing references fail for enabled features; explicit `:?` requirements always fail.
     /// Unbraced dollar signs are literal. Substituted values are never expanded again.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "secret fields enumerated for lifecycle coverage"
+    )]
     pub fn resolve_secret_env_vars(
         &mut self,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<(), Vec<ValidationIssue>> {
         let mut issues = Vec::new();
+        for (name, route) in &mut self.routes {
+            if let Some(oidc) = &mut route.oidc {
+                let required = oidc.enabled;
+                if let Some(secret) = &mut oidc.client_secret {
+                    secret_env::resolve(
+                        secret,
+                        &format!("routes.{name}.oidc.client_secret"),
+                        required,
+                        &lookup,
+                        &mut issues,
+                    );
+                }
+                secret_env::resolve(
+                    &mut oidc.cookie_secret,
+                    &format!("routes.{name}.oidc.cookie_secret"),
+                    required,
+                    &lookup,
+                    &mut issues,
+                );
+            }
+        }
+        if let Some(oidc) = &mut self.admin.oidc {
+            let required = self.admin.enabled && oidc.enabled;
+            if let Some(secret) = &mut oidc.client_secret {
+                secret_env::resolve(
+                    secret,
+                    "admin.oidc.client_secret",
+                    required,
+                    &lookup,
+                    &mut issues,
+                );
+            }
+            secret_env::resolve(
+                &mut oidc.cookie_secret,
+                "admin.oidc.cookie_secret",
+                required,
+                &lookup,
+                &mut issues,
+            );
+        }
         for (i, user) in self.admin.users.iter_mut().enumerate() {
             secret_env::resolve(
                 &mut user.password_hash,
@@ -172,7 +216,34 @@ impl VaelwayConfig {
     }
 
     /// Resolves redaction markers against live credentials, never against public snapshots.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "secret fields enumerated for lifecycle coverage"
+    )]
     pub fn preserve_redacted_secrets_from(&mut self, live: &VaelwayConfig) {
+        fn restore_oidc(current: &mut OidcConfig, original: &OidcConfig) {
+            if current.cookie_secret.expose() == REDACTED_SENTINEL {
+                current.cookie_secret.clone_from(&original.cookie_secret);
+            }
+            if current
+                .client_secret
+                .as_ref()
+                .is_some_and(|s| s.expose() == REDACTED_SENTINEL)
+            {
+                current.client_secret.clone_from(&original.client_secret);
+            }
+        }
+        for (name, route) in &mut self.routes {
+            if let (Some(oidc), Some(original)) = (
+                &mut route.oidc,
+                live.routes.get(name).and_then(|r| r.oidc.as_ref()),
+            ) {
+                restore_oidc(oidc, original);
+            }
+        }
+        if let (Some(oidc), Some(original)) = (&mut self.admin.oidc, live.admin.oidc.as_ref()) {
+            restore_oidc(oidc, original);
+        }
         for user in &mut self.admin.users {
             if user.password_hash.expose() == REDACTED_SENTINEL
                 && let Some(original) = live
@@ -472,6 +543,9 @@ pub struct HttpRouteConfig {
     pub rate_limit: Option<RateLimitConfig>,
     /// Optional stateless Ed25519 JWT/JWKS forward-auth verification.
     pub jwt_auth: Option<JwtAuthConfig>,
+    /// Optional OIDC Authorization Code + PKCE (`S256`) browser authentication (hot-reloadable).
+    #[serde(default)]
+    pub oidc: Option<OidcConfig>,
     /// Optional client CIDR allow/deny filter.
     pub ip_filter: Option<IpFilterConfig>,
     /// Optional maximum request body size override.
@@ -516,6 +590,7 @@ impl Default for HttpRouteConfig {
             retry: None,
             rate_limit: None,
             jwt_auth: None,
+            oidc: None,
             ip_filter: None,
             max_body_bytes: None,
             security_headers: None,
@@ -1154,6 +1229,116 @@ impl Default for JwtAuthConfig {
             required_scopes: Vec::new(),
             clock_skew: ConfigDuration::from_secs(30),
             forward_claims_headers: BTreeMap::new(),
+        }
+    }
+}
+
+/// Action for unauthenticated requests on an OIDC-protected route.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OidcUnauthAction {
+    /// Redirect browser navigations to the identity provider (default).
+    #[default]
+    Redirect,
+    /// Always return `401 Unauthorized` for unauthenticated requests.
+    Unauthorized401,
+}
+
+/// Default OIDC scopes: `["openid", "profile", "email"]`.
+#[must_use]
+pub fn default_oidc_scopes() -> Vec<String> {
+    vec![
+        "openid".to_owned(),
+        "profile".to_owned(),
+        "email".to_owned(),
+    ]
+}
+
+/// Default OIDC session cookie name (`"vaelway_oidc"`).
+#[must_use]
+pub fn default_oidc_cookie_name() -> String {
+    "vaelway_oidc".to_owned()
+}
+
+/// Default OIDC groups claim name (`"groups"`).
+#[must_use]
+pub fn default_oidc_groups_claim() -> String {
+    "groups".to_owned()
+}
+
+/// Default OIDC session TTL (8 hours, capped by the ID token `exp` when shorter).
+#[must_use]
+pub fn default_oidc_ttl() -> ConfigDuration {
+    ConfigDuration::from_secs(8 * 3_600)
+}
+
+/// OIDC Authorization Code + PKCE (`S256`) configuration for one route or the admin UI.
+///
+/// Mounted on [`HttpRouteConfig::oidc`] (hot-reloadable) and [`AdminConfig::oidc`]
+/// (startup-only). `cookie_secret` seals transaction and session cookies with
+/// `ring` AES-256-GCM; it must be at least 32 bytes when the block is enabled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OidcConfig {
+    /// Enable OIDC for this mount (default `true` when the block is present).
+    pub enabled: bool,
+    /// Identity provider issuer URL (validated verbatim against discovery).
+    pub issuer: String,
+    /// OAuth/OIDC client identifier.
+    pub client_id: String,
+    /// Optional confidential-client secret; absent means a public PKCE client.
+    pub client_secret: Option<SecretString>,
+    /// Absolute callback URL registered with the `IdP` (e.g. `https://app.example.com/__vaelway/oidc/callback`).
+    pub redirect_url: String,
+    /// Requested scopes (default `["openid", "profile", "email"]`; must contain `"openid"`).
+    #[serde(default = "default_oidc_scopes")]
+    pub scopes: Vec<String>,
+    /// Session cookie name (default `"vaelway_oidc"`).
+    #[serde(default = "default_oidc_cookie_name")]
+    pub cookie_name: String,
+    /// Cookie sealing secret (required, at least 32 bytes when enabled).
+    pub cookie_secret: SecretString,
+    /// Session lifetime (default 8h, capped by ID token `exp`).
+    #[serde(default = "default_oidc_ttl")]
+    pub session_ttl: ConfigDuration,
+    /// What to do with unauthenticated requests (default `Redirect`).
+    #[serde(default)]
+    pub unauthenticated_action: OidcUnauthAction,
+    /// Map from ID-token claim key to upstream request header name forwarded after login.
+    #[serde(default)]
+    pub forward_claims_headers: BTreeMap<String, String>,
+    /// Groups the user must belong to at least one of (empty allows any authenticated user).
+    #[serde(default)]
+    pub required_groups: Vec<String>,
+    /// ID-token claim carrying groups (default `"groups"`).
+    #[serde(default = "default_oidc_groups_claim")]
+    pub groups_claim: String,
+    /// Permit cleartext `http://` issuer/redirect/discovery URLs (default `false`).
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    /// Permit private/loopback `IdP` destinations (default `false`).
+    #[serde(default)]
+    pub allow_private_ips: bool,
+}
+
+impl Default for OidcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            issuer: String::new(),
+            client_id: String::new(),
+            client_secret: None,
+            redirect_url: String::new(),
+            scopes: default_oidc_scopes(),
+            cookie_name: default_oidc_cookie_name(),
+            cookie_secret: SecretString::default(),
+            session_ttl: default_oidc_ttl(),
+            unauthenticated_action: OidcUnauthAction::default(),
+            forward_claims_headers: BTreeMap::new(),
+            required_groups: Vec::new(),
+            groups_claim: default_oidc_groups_claim(),
+            allow_insecure_http: false,
+            allow_private_ips: false,
         }
     }
 }
@@ -2040,6 +2225,9 @@ pub struct AdminConfig {
     pub bearer_tokens: Vec<SecretString>,
     /// Optional Ed25519 JWT/JWKS authentication for `/api/v1/*`.
     pub jwt: Option<JwtAuthConfig>,
+    /// Optional OIDC Authorization Code + PKCE (`S256`) SSO for the dashboard (startup-only).
+    #[serde(default)]
+    pub oidc: Option<OidcConfig>,
     /// Optional client IP allow/deny filter for the Admin listener (startup-only).
     pub ip_filter: Option<IpFilterConfig>,
     /// Explicit opt-out allowing unauthenticated Admin API on non-loopback addresses.
@@ -2061,6 +2249,7 @@ impl Default for AdminConfig {
             bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090),
             bearer_tokens: Vec::new(),
             jwt: None,
+            oidc: None,
             ip_filter: None,
             allow_insecure_no_auth: false,
             metrics_path: "/metrics".to_owned(),
@@ -3016,6 +3205,11 @@ fn validate_routes(
         if let Some(jwt) = &route.jwt_auth {
             validate_jwt_auth(jwt, &format!("routes.{name}.jwt_auth"), issues);
         }
+        if let Some(oidc) = &route.oidc
+            && oidc.enabled
+        {
+            validate_oidc_config(oidc, &format!("routes.{name}.oidc"), false, issues);
+        }
 
         if let Some(cors) = &route.cors
             && cors.enabled
@@ -3270,6 +3464,135 @@ fn validate_tcp_services(
     }
 }
 
+/// Returns the path component of an absolute URL string without a URL parser dependency.
+fn oidc_url_path(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map(|(_, r)| r)?;
+    let path_start = rest.find('/')?;
+    let path = rest[path_start..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default();
+    Some(path.to_owned())
+}
+
+/// Validates an [`OidcConfig`] under `base_path`, pushing any issues. `is_admin`
+/// additionally requires the redirect path to end with `/api/v1/auth/oidc/callback`.
+#[expect(clippy::too_many_lines, reason = "declarative OIDC validation rules")]
+pub fn validate_oidc_config(
+    oidc: &OidcConfig,
+    base_path: &str,
+    is_admin: bool,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let url_ok = |url: &str| {
+        !url.chars().any(|c| c.is_whitespace() || c.is_control())
+            && (url.starts_with("https://")
+                || (oidc.allow_insecure_http && url.starts_with("http://")))
+            && url.split_once("://").is_some_and(|(_, r)| {
+                !r.split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .is_empty()
+            })
+    };
+    if !url_ok(&oidc.issuer) {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.issuer"),
+            if oidc.allow_insecure_http {
+                "issuer must be a valid http:// or https:// URL without whitespace"
+            } else {
+                "issuer must be a valid https:// URL without whitespace (set allow_insecure_http = true to permit http://)"
+            },
+        ));
+    }
+    if url_ok(&oidc.redirect_url) {
+        let path = oidc_url_path(&oidc.redirect_url).unwrap_or_default();
+        if is_admin {
+            if !path.ends_with("/api/v1/auth/oidc/callback") {
+                issues.push(ValidationIssue::new(
+                    format!("{base_path}.redirect_url"),
+                    "admin oidc redirect_url path must end with /api/v1/auth/oidc/callback",
+                ));
+            }
+        } else if path.is_empty() || path == "/" {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.redirect_url"),
+                "route oidc redirect_url path must be non-empty and not '/'",
+            ));
+        }
+    } else {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.redirect_url"),
+            if oidc.allow_insecure_http {
+                "redirect_url must be a valid http:// or https:// URL without whitespace"
+            } else {
+                "redirect_url must be a valid https:// URL without whitespace (set allow_insecure_http = true to permit http://)"
+            },
+        ));
+    }
+    if oidc.client_id.trim().is_empty() {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.client_id"),
+            "client_id must not be empty",
+        ));
+    }
+    if oidc.cookie_name.is_empty()
+        || !oidc
+            .cookie_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.cookie_name"),
+            "cookie_name must be a valid HTTP cookie token ([A-Za-z0-9._-]+, non-empty)",
+        ));
+    }
+    if oidc.groups_claim.trim().is_empty() {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.groups_claim"),
+            "groups_claim must not be empty",
+        ));
+    }
+    if oidc.session_ttl.as_duration().is_zero() {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.session_ttl"),
+            "session_ttl must be > 0",
+        ));
+    }
+    if !oidc.scopes.iter().any(|s| s == "openid") {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.scopes"),
+            "scopes must contain \"openid\"",
+        ));
+    }
+    if oidc.cookie_secret.expose() == REDACTED_SENTINEL || oidc.cookie_secret.expose().len() < 32 {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.cookie_secret"),
+            "cookie_secret must be at least 32 bytes and not [REDACTED]",
+        ));
+    }
+    if oidc
+        .client_secret
+        .as_ref()
+        .is_some_and(|s| s.expose() == REDACTED_SENTINEL)
+    {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.client_secret"),
+            "redaction marker is not a credential; supply a new client_secret",
+        ));
+    }
+    for (claim, header) in &oidc.forward_claims_headers {
+        if claim.contains(|c: char| c.is_whitespace() || c.is_control())
+            || !is_valid_http_header_name(header)
+        {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.forward_claims_headers"),
+                format!("invalid forward_claims_headers entry '{claim}' -> '{header}'"),
+            ));
+        }
+    }
+}
+
 /// Validates a [`JwtAuthConfig`] under `base_path`, pushing any issues.
 pub fn validate_jwt_auth(jwt: &JwtAuthConfig, base_path: &str, issues: &mut Vec<ValidationIssue>) {
     if jwt.allowed_algorithms.is_empty() {
@@ -3387,13 +3710,14 @@ fn validate_admin_and_dashboard(
         let is_loopback = admin.bind.ip().is_loopback();
         let has_auth = !admin.bearer_tokens.is_empty()
             || admin.jwt.is_some()
+            || admin.oidc.as_ref().is_some_and(|o| o.enabled)
             || !admin.users.is_empty()
             || admin.trusted_proxy.as_ref().is_some_and(|p| p.enabled);
         if !is_loopback && !has_auth && !admin.allow_insecure_no_auth {
             issues.push(ValidationIssue::new(
                 "admin.bind",
                 format!(
-                    "refusing non-loopback admin bind '{}' without bearer_tokens, jwt, users, trusted_proxy, or allow_insecure_no_auth = true",
+                    "refusing non-loopback admin bind '{}' without bearer_tokens, jwt, oidc, users, trusted_proxy, or allow_insecure_no_auth = true",
                     admin.bind
                 ),
             ));
@@ -3408,6 +3732,11 @@ fn validate_admin_and_dashboard(
     }
     if let Some(jwt) = &admin.jwt {
         validate_jwt_auth(jwt, "admin.jwt", issues);
+    }
+    if let Some(oidc) = &admin.oidc
+        && oidc.enabled
+    {
+        validate_oidc_config(oidc, "admin.oidc", true, issues);
     }
 
     let base = dashboard.base_path.trim_end_matches('/');

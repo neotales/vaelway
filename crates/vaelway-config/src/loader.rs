@@ -420,6 +420,10 @@ fn build_env_snapshot(options: &LoadOptions) -> BTreeMap<String, String> {
     env_map
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "secret fields enumerated for lifecycle coverage"
+)]
 fn sync_secret_values(value: &mut Value, config: &mut VaelwayConfig) {
     fn set(value: &mut Value, path: &[&str], replacement: Value) {
         if let Some((key, tail)) = path.split_first() {
@@ -444,6 +448,36 @@ fn sync_secret_values(value: &mut Value, config: &mut VaelwayConfig) {
                 );
             }
         }
+    }
+    for (name, route) in &config.routes {
+        if let Some(oidc) = &route.oidc {
+            if let Some(secret) = &oidc.client_secret {
+                set(
+                    value,
+                    &["routes", name, "oidc", "client_secret"],
+                    Value::String(secret.expose().to_owned()),
+                );
+            }
+            set(
+                value,
+                &["routes", name, "oidc", "cookie_secret"],
+                Value::String(oidc.cookie_secret.expose().to_owned()),
+            );
+        }
+    }
+    if let Some(oidc) = &config.admin.oidc {
+        if let Some(secret) = &oidc.client_secret {
+            set(
+                value,
+                &["admin", "oidc", "client_secret"],
+                Value::String(secret.expose().to_owned()),
+            );
+        }
+        set(
+            value,
+            &["admin", "oidc", "cookie_secret"],
+            Value::String(oidc.cookie_secret.expose().to_owned()),
+        );
     }
     if let Some(secret) = &config.admin.session_secret {
         set(
@@ -523,6 +557,8 @@ fn expand_value_recursive(
         ["admin", "bearer_tokens" | "session_secret"]
             | ["admin", "users", "password_hash"]
             | ["admin", "trusted_proxy", "shared_secret"]
+            | ["admin", "oidc", "client_secret" | "cookie_secret"]
+            | ["routes", _, "oidc", "client_secret" | "cookie_secret"]
             | ["acme", "eab_hmac_key"]
             | ["acme", "dns", "headers" | "env", ..]
             | ["ip_lists", _, "headers", ..]
@@ -878,6 +914,57 @@ mod tests {
             "secret-from-dotenv"
         );
         assert_eq!(loaded.config.admin.bearer_tokens[1].expose(), "default-val");
+    }
+
+    #[test]
+    fn oidc_secrets_resolve_single_pass_and_sync_to_patch() {
+        let dir = tempdir().unwrap();
+        let main_path = dir.path().join("vaelway.ucl");
+        fs::write(
+            &main_path,
+            r#"
+            version = 1
+            listeners "http" {
+                bind = 127.0.0.1:8080
+                protocol = http
+            }
+            services "api" {
+                upstreams = [{ address = "127.0.0.1:9001" }]
+            }
+            routes "api" {
+                service = api
+                oidc {
+                    issuer = "http://127.0.0.1:18080"
+                    client_id = "app"
+                    client_secret = "${OIDC_CLIENT_SECRET}"
+                    redirect_url = "http://127.0.0.1:8080/__vaelway/oidc/callback"
+                    cookie_secret = "0123456789abcdef0123456789abcdef"
+                    allow_insecure_http = true
+                    allow_private_ips = true
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let opts = LoadOptions::for_file(&main_path)
+            .with_env_prefix(None)
+            .with_env_overrides([("OIDC_CLIENT_SECRET", "${NOT_EXPANDED_AGAIN}")]);
+        let loaded = ConfigLoader::load(&opts).expect("load oidc config");
+        let oidc = loaded.config.routes["api"].oidc.as_ref().unwrap();
+        // Single-pass: the substituted value is not expanded a second time.
+        assert_eq!(
+            oidc.client_secret.as_ref().unwrap().expose(),
+            "${NOT_EXPANDED_AGAIN}"
+        );
+        let patch = loaded.to_config_patch("file", 100);
+        assert_eq!(
+            patch.fragment["routes"]["api"]["oidc"]["client_secret"],
+            "${NOT_EXPANDED_AGAIN}"
+        );
+        assert_eq!(
+            patch.fragment["routes"]["api"]["oidc"]["cookie_secret"],
+            "0123456789abcdef0123456789abcdef"
+        );
     }
 
     #[test]

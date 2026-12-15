@@ -3503,6 +3503,7 @@ dependencies = [
  "p256",
  "p384",
  "reqwest",
+ "ring",
  "rsa",
  "rustls",
  "rustls-native-certs",

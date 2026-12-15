@@ -96,6 +96,7 @@ hmac = "0.13.0"
 # rsa 0.10 uses `encoding` / `pkcs1v15`; `pkcs8` and `sha2` are not features.
 rsa = { version = "0.10.0", features = ["encoding", "pkcs1v15"] }
 base64 = "0.23.1"
+ring = "0.17.14"
 subtle = "2.6.1"
 zeroize = { version = "1.9.2", features = ["derive"] }
 getrandom = { version = "0.4.4", features = ["sys_rng"] }

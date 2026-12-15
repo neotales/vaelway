@@ -168,6 +168,24 @@ fn private_json(config: &VaelwayConfig) -> Result<Value, VaelwayError> {
         .iter()
         .map(|token| Value::String(token.expose().to_owned()))
         .collect();
+    for (name, route) in &config.routes {
+        if let Some(oidc) = &route.oidc {
+            value["routes"][name]["oidc"]["cookie_secret"] =
+                Value::String(oidc.cookie_secret.expose().to_owned());
+            value["routes"][name]["oidc"]["client_secret"] = oidc
+                .client_secret
+                .as_ref()
+                .map_or(Value::Null, |s| Value::String(s.expose().to_owned()));
+        }
+    }
+    if let Some(oidc) = &config.admin.oidc {
+        value["admin"]["oidc"]["cookie_secret"] =
+            Value::String(oidc.cookie_secret.expose().to_owned());
+        value["admin"]["oidc"]["client_secret"] = oidc
+            .client_secret
+            .as_ref()
+            .map_or(Value::Null, |s| Value::String(s.expose().to_owned()));
+    }
     value["acme"]["eab_hmac_key"] = config
         .acme
         .eab_hmac_key

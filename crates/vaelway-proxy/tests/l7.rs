@@ -3120,3 +3120,353 @@ async fn mirror_stalled_body_times_out_within_deadline_and_releases_permit() {
     primary.abort();
     shadow.abort();
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "mock IdP plus full proxy OIDC scenarios"
+)]
+async fn oidc_pkce_flow_and_failure_paths() {
+    use axum::Router;
+    use axum::response::IntoResponse as _;
+    use axum::routing::{get, post};
+    use base64::Engine as _;
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use std::sync::Mutex as StdMutex;
+    use vaelway_core::config::{OidcConfig, OidcUnauthAction};
+    use vaelway_tls::oidc::pkce_challenge_s256;
+
+    #[derive(Clone, PartialEq)]
+    enum Mode {
+        Good,
+        WrongNonce,
+        WrongGroups,
+    }
+
+    struct MockState {
+        challenge: StdMutex<Option<String>>,
+        nonce: StdMutex<Option<String>>,
+        mode: StdMutex<Mode>,
+        key: SigningKey,
+        issuer: String,
+    }
+
+    fn b64(data: &[u8]) -> String {
+        URL_SAFE_NO_PAD.encode(data)
+    }
+
+    async fn start_mock() -> (
+        std::net::SocketAddr,
+        Arc<MockState>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}");
+        let key = SigningKey::from_bytes(&[9_u8; 32]);
+        let state = Arc::new(MockState {
+            challenge: StdMutex::new(None),
+            nonce: StdMutex::new(None),
+            mode: StdMutex::new(Mode::Good),
+            key,
+            issuer: issuer.clone(),
+        });
+        let pubkey = state.key.verifying_key().to_bytes();
+        let jwk = serde_json::json!({"kty":"OKP","crv":"Ed25519","kid":"test-key","alg":"EdDSA","use":"sig","x": b64(&pubkey)});
+        let app = Router::new()
+            .route("/.well-known/openid-configuration", get({
+                let issuer = issuer.clone();
+                move || {
+                    let issuer = issuer.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "issuer": issuer,
+                            "authorization_endpoint": format!("{issuer}/authorize"),
+                            "token_endpoint": format!("{issuer}/token"),
+                            "jwks_uri": format!("{issuer}/jwks.json"),
+                        }))
+                    }
+                }
+            }))
+            .route("/jwks.json", get({
+                let jwk = jwk.clone();
+                move || async move { axum::Json(serde_json::json!({"keys":[jwk]})) }
+            }))
+            .route("/authorize", get({
+                let st = state.clone();
+                move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| async move {
+                    *st.challenge.lock().unwrap() = q.get("code_challenge").cloned();
+                    *st.nonce.lock().unwrap() = q.get("nonce").cloned();
+                    axum::Json(serde_json::json!({"code":"test-code","state": q.get("state").cloned().unwrap_or_default()}))
+                }
+            }))
+            .route("/token", post({
+                let st = state.clone();
+                move |axum::extract::Form(form): axum::extract::Form<BTreeMap<String, String>>| async move {
+                    let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+                    let expected = st.challenge.lock().unwrap().clone().unwrap_or_default();
+                    if pkce_challenge_s256(&verifier) != expected {
+                        return (StatusCode::BAD_REQUEST, "pkce mismatch").into_response();
+                    }
+                    let mode = st.mode.lock().unwrap().clone();
+                    let nonce = if mode == Mode::WrongNonce {
+                        "wrong-nonce".to_owned()
+                    } else {
+                        st.nonce.lock().unwrap().clone().unwrap_or_default()
+                    };
+                    let groups = if mode == Mode::WrongGroups { vec!["users"] } else { vec!["admins"] };
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs().cast_signed();
+                    let header = b64(serde_json::json!({"alg":"EdDSA","typ":"JWT","kid":"test-key"}).to_string().as_bytes());
+                    let payload = b64(serde_json::json!({
+                        "iss": st.issuer, "aud":"test-client", "sub":"user-123",
+                        "email":"user@example.com", "groups": groups, "nonce": nonce,
+                        "exp": now + 3600, "iat": now,
+                    }).to_string().as_bytes());
+                    let signing_input = format!("{header}.{payload}");
+                    let sig = b64(&st.key.sign(signing_input.as_bytes()).to_bytes());
+                    axum::Json(serde_json::json!({"access_token":"unused","id_token": format!("{signing_input}.{sig}")}))
+                        .into_response()
+                }
+            }));
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (addr, state, handle)
+    }
+
+    fn oidc_config(
+        issuer: &str,
+        required_groups: Vec<String>,
+        action: OidcUnauthAction,
+    ) -> OidcConfig {
+        let mut map = BTreeMap::new();
+        map.insert("email".to_owned(), "X-User-Email".to_owned());
+        map.insert("sub".to_owned(), "X-User-Id".to_owned());
+        OidcConfig {
+            issuer: issuer.to_owned(),
+            client_id: "test-client".to_owned(),
+            client_secret: Some(vaelway_core::types::SecretString::new("test-secret")),
+            redirect_url: "http://127.0.0.1:1/__vaelway/oidc/callback".to_owned(),
+            cookie_secret: vaelway_core::types::SecretString::new(
+                "0123456789abcdef0123456789abcdef",
+            ),
+            forward_claims_headers: map,
+            required_groups,
+            unauthenticated_action: action,
+            allow_insecure_http: true,
+            allow_private_ips: true,
+            ..OidcConfig::default()
+        }
+    }
+
+    fn extract_cookie(headers: &reqwest::header::HeaderMap, name: &str) -> String {
+        for value in headers.get_all("set-cookie") {
+            let text = value.to_str().unwrap_or_default();
+            if let Some(pair) = text.split(';').next()
+                && pair.trim().starts_with(&format!("{name}="))
+            {
+                return pair.trim().to_owned();
+            }
+        }
+        panic!("cookie {name} not set in {headers:?}");
+    }
+
+    common::ring();
+    let (mock_addr, mock_state, mock_handle) = start_mock().await;
+    let issuer = format!("http://{mock_addr}");
+    let (backend_addr, backend) = common::backend().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Happy path.
+    {
+        *mock_state.mode.lock().unwrap() = Mode::Good;
+        let mut cfg = common::config(backend_addr);
+        cfg.routes.get_mut("app").unwrap().oidc = Some(oidc_config(
+            &issuer,
+            vec!["admins".into()],
+            OidcUnauthAction::Redirect,
+        ));
+        let proxy = common::Running::new(cfg).await;
+        let resp = client
+            .get(proxy.url("/protected?x=1"))
+            .header("accept", "text/html")
+            .header("x-user-email", "spoofed@example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 302, "login redirect expected");
+        let location = resp.headers()["location"]
+            .to_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            location.starts_with(&format!("{issuer}/authorize")),
+            "{location}"
+        );
+        assert!(
+            location.contains("code_challenge_method=S256"),
+            "{location}"
+        );
+        let tx_cookie = extract_cookie(resp.headers(), "vaelway_oidc_tx");
+        // IdP authorize step (mock stores challenge/nonce, returns code/state).
+        let auth_resp = client.get(&location).send().await.unwrap();
+        assert_eq!(auth_resp.status(), 200);
+        let auth_json: serde_json::Value = auth_resp.json().await.unwrap();
+        let state = auth_json["state"].as_str().unwrap().to_owned();
+        // Wrong state -> 401.
+        let bad = client
+            .get(proxy.url("/__vaelway/oidc/callback?code=test-code&state=wrong"))
+            .header("cookie", &tx_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 401);
+        // Correct callback -> 302 to sanitized return_to with session cookie.
+        let cb = client
+            .get(proxy.url(&format!(
+                "/__vaelway/oidc/callback?code=test-code&state={state}"
+            )))
+            .header("cookie", &tx_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cb.status(), 302, "callback failed");
+        assert_eq!(
+            cb.headers()["location"].to_str().unwrap_or_default(),
+            "/protected?x=1"
+        );
+        let session_cookie = extract_cookie(cb.headers(), "vaelway_oidc");
+        // Authenticated request forwards claims and strips spoofed header.
+        let ok = client
+            .get(proxy.url("/protected"))
+            .header("accept", "application/json")
+            .header("cookie", &session_cookie)
+            .header("x-user-email", "spoofed@example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+        let body = ok.text().await.unwrap();
+        assert!(body.contains("user@example.com"), "{body}");
+        assert!(body.contains("user-123"), "{body}");
+        assert!(!body.contains("spoofed@example.com"), "{body}");
+        // Tampered session cookie -> 401 (JSON accept).
+        let tampered = format!("{session_cookie}x");
+        let denied = client
+            .get(proxy.url("/protected"))
+            .header("accept", "application/json")
+            .header("cookie", &tampered)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 401);
+        proxy.shutdown().await;
+    }
+
+    // Wrong nonce -> 401 at callback.
+    {
+        *mock_state.mode.lock().unwrap() = Mode::WrongNonce;
+        let mut cfg = common::config(backend_addr);
+        cfg.routes.get_mut("app").unwrap().oidc =
+            Some(oidc_config(&issuer, vec![], OidcUnauthAction::Redirect));
+        let proxy = common::Running::new(cfg).await;
+        let resp = client
+            .get(proxy.url("/protected"))
+            .header("accept", "text/html")
+            .send()
+            .await
+            .unwrap();
+        let location = resp.headers()["location"]
+            .to_str()
+            .unwrap_or_default()
+            .to_owned();
+        let tx_cookie = extract_cookie(resp.headers(), "vaelway_oidc_tx");
+        let auth_json: serde_json::Value = client
+            .get(&location)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let state = auth_json["state"].as_str().unwrap();
+        let cb = client
+            .get(proxy.url(&format!(
+                "/__vaelway/oidc/callback?code=test-code&state={state}"
+            )))
+            .header("cookie", &tx_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cb.status(), 401);
+        proxy.shutdown().await;
+    }
+
+    // Missing required group -> 403 at callback.
+    {
+        *mock_state.mode.lock().unwrap() = Mode::WrongGroups;
+        let mut cfg = common::config(backend_addr);
+        cfg.routes.get_mut("app").unwrap().oidc = Some(oidc_config(
+            &issuer,
+            vec!["admins".into()],
+            OidcUnauthAction::Redirect,
+        ));
+        let proxy = common::Running::new(cfg).await;
+        let resp = client
+            .get(proxy.url("/protected"))
+            .header("accept", "text/html")
+            .send()
+            .await
+            .unwrap();
+        let location = resp.headers()["location"]
+            .to_str()
+            .unwrap_or_default()
+            .to_owned();
+        let tx_cookie = extract_cookie(resp.headers(), "vaelway_oidc_tx");
+        let auth_json: serde_json::Value = client
+            .get(&location)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let state = auth_json["state"].as_str().unwrap();
+        let cb = client
+            .get(proxy.url(&format!(
+                "/__vaelway/oidc/callback?code=test-code&state={state}"
+            )))
+            .header("cookie", &tx_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cb.status(), 403);
+        proxy.shutdown().await;
+    }
+
+    // unauthorized401 action -> 401 instead of redirect.
+    {
+        *mock_state.mode.lock().unwrap() = Mode::Good;
+        let mut cfg = common::config(backend_addr);
+        cfg.routes.get_mut("app").unwrap().oidc = Some(oidc_config(
+            &issuer,
+            vec![],
+            OidcUnauthAction::Unauthorized401,
+        ));
+        let proxy = common::Running::new(cfg).await;
+        let resp = client
+            .get(proxy.url("/protected"))
+            .header("accept", "text/html")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+        proxy.shutdown().await;
+    }
+
+    backend.abort();
+    mock_handle.abort();
+}

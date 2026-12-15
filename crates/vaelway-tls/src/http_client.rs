@@ -282,6 +282,57 @@ impl SafeOutboundClient {
         self.read_bounded(response).await
     }
 
+    /// `POST`s an `application/x-www-form-urlencoded` body to `url` under the same
+    /// scheme/SSRF/redirect/size policy as [`Self::get_bounded`], returning the
+    /// bounded response body on `2xx`. Form values and header secrets never
+    /// appear in errors.
+    pub async fn post_form_bounded(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, SecretString>,
+        form: &BTreeMap<String, String>,
+    ) -> Result<Vec<u8>, VaelwayError> {
+        fn encode_component(value: &str) -> String {
+            let mut out = String::with_capacity(value.len());
+            for byte in value.bytes() {
+                match byte {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        out.push(byte as char);
+                    }
+                    b' ' => out.push('+'),
+                    other => {
+                        use std::fmt::Write as _;
+                        let _ = write!(out, "%{other:02X}");
+                    }
+                }
+            }
+            out
+        }
+        let parsed = self.validate_url(url)?;
+        let body = form
+            .iter()
+            .map(|(k, v)| format!("{}={}", encode_component(k), encode_component(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let request = Self::apply_headers(self.client.post(parsed), headers)?
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(body);
+        let response = request
+            .send()
+            .await
+            .map_err(|_| VaelwayError::Runtime("outbound HTTP request failed".to_owned()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(VaelwayError::Runtime(format!(
+                "outbound HTTP request returned status {status}"
+            )));
+        }
+        self.read_bounded(response).await
+    }
+
     /// Performs a conditional `GET` to `url`, validating scheme and IP targets before connecting
     /// and streaming at most `policy.max_response_bytes`.
     pub async fn get_bounded(
