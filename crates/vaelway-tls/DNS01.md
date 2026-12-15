@@ -65,6 +65,56 @@ development admin fallback for production.
 | `route53` | `access_key_id`, `secret_access_key`, optional `session_token` | Optional `hosted_zone_id`; otherwise exact-name parent discovery |
 | `azure_dns` | `access_token`, or `tenant_id` + `client_id` + `client_secret` | `subscription_id`, `resource_group`, `zone_name` |
 | `google_cloud_dns` | `access_token`, or `service_account_json` / `service_account_file` | `project`, `managed_zone` |
+| `httpreq` (alias `webhook`) | optional `auth_token`/`auth_header`, `username`/`password`, secret `headers` | `endpoint`, or explicit `present_url` + `cleanup_url` |
+| `exec` | secret `env` entries; parent vars only via `env_allowlist` | `program` (+ static `args`) |
+
+#### `httpreq` webhook
+
+```toml
+[acme.dns]
+provider = "httpreq"
+endpoint = "https://hooks.example.com/dns01"   # or set present_url + cleanup_url
+auth_header = "Authorization"                  # default when auth_token is set
+auth_token = "Bearer ${WEBHOOK_TOKEN}"
+# headers = { "X-API-Key" = "${WEBHOOK_KEY}" }  # per-field syntax varies by format
+allow_insecure_http = false                    # default: https:// only
+allow_private_ips = true                       # default; metadata link-local stays blocked
+timeout = "15s"
+```
+
+`present` POSTs JSON `{"fqdn":"_acme-challenge.example.com.","domain":"example.com","value":"<txt>","ttl":60}`
+to `present_url` or `<endpoint>/present`; `cleanup` POSTs
+`{"fqdn":...,"domain":...,"value":...,"record_id":...}` to `cleanup_url` or
+`<endpoint>/cleanup`. A `2xx` JSON reply may carry a string `record_id`, which is
+passed back on cleanup. Requests use the SSRF-hardened outbound client: no
+redirects, no ambient proxy, response body capped at 64 KiB, link-local metadata
+(`169.254.0.0/16`, `fe80::/10`) always blocked, and errors never contain secret
+headers or response bodies. Basic auth is sent when `username` and `password`
+are both set (an explicit `auth_token` in the `Authorization` header wins).
+
+#### `exec` hook (no shell)
+
+```toml
+[acme.dns]
+provider = "exec"
+program = "/usr/local/lib/vaelway/dns-hook"
+args = ["--zone", "example.com"]   # static prefix args
+timeout = "30s"
+env_allowlist = ["CLOUDFLARE_ZONE_ID"]  # only these parent vars are copied
+# env = { "HOOK_TOKEN" = "${HOOK_TOKEN}" }
+```
+
+The program is executed directly (never `sh -c` / `cmd /C`) with
+`env_clear()`: only `env_allowlist` parent variables, configured `env` secrets,
+and `VAELWAY_DNS_ACTION` (`present`|`cleanup`), `VAELWAY_DNS_FQDN`,
+`VAELWAY_DNS_DOMAIN`, `VAELWAY_DNS_VALUE`, `VAELWAY_DNS_TTL` are set (plus
+`VAELWAY_DNS_HANDLE_ID` on cleanup). Positional argv is
+`[...args, action, fqdn, value]` — shell metacharacters are passed literally.
+On `present`, the trimmed first stdout line (capped at 256 bytes) becomes the
+handle ID returned on cleanup. Stdout/stderr are capped at 16 KiB and never
+echoed into errors. A timeout kills and reaps the child. `vaelway doctor`
+checks the program exists, is a regular file, and (Unix) has an execute bit,
+without running it.
 
 Porkbun clamps TTL to 600 seconds. Set an explicit Porkbun zone for public suffixes
 such as `co.uk`. Route53 defaults to `us-east-1`. Azure and Google OAuth tokens

@@ -92,7 +92,7 @@ fn all_provider_credentials_validate_redact_and_preserve() {
 }
 
 #[test]
-fn schema_documents_five_providers_and_dns01() {
+fn schema_documents_seven_providers_and_dns01() {
     let schema = vaelway_core::schema::vaelway_config_json_schema();
     assert!(
         schema["$defs"]["AcmeConfig"]["properties"]["challenge"]["enum"]
@@ -105,7 +105,7 @@ fn schema_documents_five_providers_and_dns01() {
             .as_array()
             .unwrap()
             .len(),
-        5
+        7
     );
 }
 
@@ -469,4 +469,233 @@ async fn google_rsa2048_jwt_oauth_changes_merge_and_cleanup() {
     assert!(state.records.lock().unwrap().is_none());
     assert_eq!(*state.token_calls.lock().unwrap(), 1);
     task.abort();
+}
+
+type HookCall = (String, HashMap<String, String>, Value);
+
+#[derive(Default)]
+struct HookMock {
+    calls: Mutex<Vec<HookCall>>,
+}
+
+async fn start_hook(state: Arc<HookMock>) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new()
+        .route(
+            "/present",
+            axum::routing::post({
+                let state = state.clone();
+                move |request: Request| {
+                    let state = state.clone();
+                    async move { hook_handler(state, request, "present").await }
+                }
+            }),
+        )
+        .route(
+            "/cleanup",
+            axum::routing::post({
+                let state = state.clone();
+                move |request: Request| {
+                    let state = state.clone();
+                    async move { hook_handler(state, request, "cleanup").await }
+                }
+            }),
+        )
+        .route(
+            "/redirect",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "/present".to_owned())],
+                    "Bearer super-secret-token",
+                )
+                    .into_response()
+            }),
+        );
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (base, task)
+}
+
+async fn hook_handler(state: Arc<HookMock>, request: Request, kind: &str) -> Response {
+    let headers: HashMap<String, String> = request
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_owned(), value.to_owned()))
+        })
+        .collect();
+    let bytes = to_bytes(request.into_body(), 100_000).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    state
+        .calls
+        .lock()
+        .unwrap()
+        .push((kind.to_owned(), headers, body));
+    if kind == "present" {
+        Json(json!({"record_id": "rec-123"})).into_response()
+    } else {
+        Json(json!({"ok": true})).into_response()
+    }
+}
+
+#[tokio::test]
+async fn httpreq_present_cleanup_auth_redirect_and_ssrf() {
+    let state = Arc::new(HookMock::default());
+    let (base, task) = start_hook(state.clone()).await;
+    let cfg: AcmeDnsConfig = serde_json::from_value(json!({
+        "provider":"httpreq","endpoint":base,
+        "allow_insecure_http":true,"allow_private_ips":true,
+        "auth_token":"Bearer super-secret-token",
+        "headers":{"X-API-Key":"hook-secret-key"}
+    }))
+    .unwrap();
+    let provider = build_dns01_provider(&cfg, client()).unwrap();
+    let handle = provider.present(&record("digest")).await.unwrap();
+    assert_eq!(handle.provider_record_id.as_deref(), Some("rec-123"));
+    provider.cleanup(&handle).await.unwrap();
+    {
+        let calls = state.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "present");
+        assert_eq!(calls[0].2["fqdn"], "_acme-challenge.sub.example.com.");
+        assert_eq!(calls[0].2["domain"], "sub.example.com");
+        assert_eq!(calls[0].2["value"], "digest");
+        assert_eq!(calls[0].2["ttl"], 60);
+        assert_eq!(calls[0].1["authorization"], "Bearer super-secret-token");
+        assert_eq!(calls[0].1["x-api-key"], "hook-secret-key");
+        assert_eq!(calls[1].0, "cleanup");
+        assert_eq!(calls[1].2["fqdn"], "_acme-challenge.sub.example.com.");
+        assert_eq!(calls[1].2["record_id"], "rec-123");
+        assert_eq!(calls[1].2["value"], "digest");
+    }
+    let cfg: AcmeDnsConfig = serde_json::from_value(json!({
+        "provider":"httpreq","present_url":format!("{base}/redirect"),"cleanup_url":format!("{base}/cleanup"),
+        "allow_insecure_http":true,"allow_private_ips":true,
+        "auth_token":"Bearer super-secret-token"
+    }))
+    .unwrap();
+    let provider = build_dns01_provider(&cfg, client()).unwrap();
+    let err = provider
+        .present(&record("digest"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("302"), "{err}");
+    assert!(!err.contains("super-secret-token"), "{err}");
+    let cfg: AcmeDnsConfig = serde_json::from_value(json!({
+        "provider":"httpreq","endpoint":"http://169.254.169.254/latest",
+        "allow_insecure_http":true,"allow_private_ips":true,
+        "auth_token":"Bearer super-secret-token"
+    }))
+    .unwrap();
+    let provider = build_dns01_provider(&cfg, client()).unwrap();
+    let err = provider
+        .present(&record("digest"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("blocked"), "{err}");
+    assert!(!err.contains("super-secret-token"), "{err}");
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_hook_no_shell_env_clear_handle_and_timeout() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let record_path = dir.path().join("record.txt");
+    let pwn_path = dir.path().join("pwned");
+    let script = dir.path().join("hook.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\n\
+         {\n\
+         printf 'action=%s\\n' \"${VAELWAY_DNS_ACTION:-<unset>}\"\n\
+         printf 'fqdn=%s\\n' \"${VAELWAY_DNS_FQDN:-<unset>}\"\n\
+         printf 'domain=%s\\n' \"${VAELWAY_DNS_DOMAIN:-<unset>}\"\n\
+         printf 'value=%s\\n' \"${VAELWAY_DNS_VALUE:-<unset>}\"\n\
+         printf 'ttl=%s\\n' \"${VAELWAY_DNS_TTL:-<unset>}\"\n\
+         printf 'handle=%s\\n' \"${VAELWAY_DNS_HANDLE_ID:-<unset>}\"\n\
+         printf 'parent=%s\\n' \"${HOME:-<unset>}\"\n\
+         printf 'allowed=%s\\n' \"${PATH:-<unset>}\"\n\
+         printf 'hook=%s\\n' \"${HOOK_TOKEN:-<unset>}\"\n\
+         for a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done\n\
+         } > \"$WU23_RECORD_FILE\"\n\
+         if [ \"${VAELWAY_DNS_ACTION:-}\" = \"present\" ]; then printf 'rec-exec-9\\n'; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let shell_arg = format!("$(touch {})", pwn_path.display());
+    let cfg: AcmeDnsConfig = serde_json::from_value(json!({
+        "provider":"exec","program":script,"args":["static", shell_arg],
+        "env_allowlist":["PATH"],
+        "env":{"HOOK_TOKEN":"hook-secret-value","WU23_RECORD_FILE":record_path}
+    }))
+    .unwrap();
+    let provider = build_dns01_provider(&cfg, client()).unwrap();
+    let mut rec = record(&format!("$(touch {})", pwn_path.display()));
+    rec.value = format!("$(touch {})", pwn_path.display());
+    let handle = provider.present(&rec).await.unwrap();
+    assert_eq!(handle.provider_record_id.as_deref(), Some("rec-exec-9"));
+    let text = std::fs::read_to_string(&record_path).unwrap();
+    assert!(text.contains("action=present\n"), "{text}");
+    assert!(
+        text.contains("fqdn=_acme-challenge.sub.example.com\n"),
+        "{text}"
+    );
+    assert!(text.contains("domain=sub.example.com\n"), "{text}");
+    assert!(
+        text.contains(&format!("value=$(touch {})\n", pwn_path.display())),
+        "{text}"
+    );
+    assert!(text.contains("ttl=60\n"), "{text}");
+    assert!(text.contains("parent=<unset>\n"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "allowed={}\n",
+            std::env::var("PATH").unwrap_or_default()
+        )),
+        "{text}"
+    );
+    assert!(text.contains("hook=hook-secret-value\n"), "{text}");
+    assert!(
+        text.contains(&format!("arg=$(touch {})\n", pwn_path.display())),
+        "{text}"
+    );
+    assert!(text.contains("arg=present\n"), "{text}");
+    assert!(
+        !pwn_path.exists(),
+        "shell metacharacters must never execute"
+    );
+    provider.cleanup(&handle).await.unwrap();
+    let text = std::fs::read_to_string(&record_path).unwrap();
+    assert!(text.contains("action=cleanup\n"), "{text}");
+    assert!(text.contains("handle=rec-exec-9\n"), "{text}");
+    let hang = dir.path().join("hang.sh");
+    std::fs::write(&hang, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg: AcmeDnsConfig = serde_json::from_value(json!({
+        "provider":"exec","program":hang,"timeout":"200ms"
+    }))
+    .unwrap();
+    let provider = build_dns01_provider(&cfg, client()).unwrap();
+    let started = std::time::Instant::now();
+    let err = provider
+        .present(&record("digest"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("timed out"), "{err}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
 }

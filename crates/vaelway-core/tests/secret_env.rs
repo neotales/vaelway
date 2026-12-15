@@ -96,6 +96,177 @@ fn defaults_explicit_errors_escapes_and_literal_passwords() {
 }
 
 #[test]
+fn httpreq_and_exec_secrets_resolve_redact_and_preserve_by_provider() {
+    for provider in [
+        json!({
+            "provider":"httpreq","endpoint":"https://hooks.example.com/dns",
+            "auth_token":"${HOOK_TOKEN}","username":"u","password":"${HOOK_PASS}",
+            "headers":{"X-API-Key":"${HOOK_KEY}","X-Literal":"${HOOK_TOKEN}"}
+        }),
+        json!({
+            "provider":"webhook","endpoint":"https://hooks.example.com/dns",
+            "auth_token":"${HOOK_TOKEN}"
+        }),
+        json!({
+            "provider":"exec","program":"/usr/local/bin/dns-hook",
+            "args":["--zone","example.com"],"env_allowlist":["PATH"],
+            "env":{"HOOK_TOKEN":"${HOOK_TOKEN}","OTHER":"${HOOK_KEY}"}
+        }),
+    ] {
+        let mut config: VaelwayConfig = serde_json::from_value(json!({
+            "acme":{"enabled":true,"agree_tos":true,"challenge":"dns-01","email":"ops@example.com","domains":["example.com"],"dns":provider}
+        }))
+        .unwrap();
+        config
+            .resolve_secret_env_vars(|name| match name {
+                "HOOK_TOKEN" => Some("tok$raw${literal}".to_owned()),
+                "HOOK_PASS" => Some("pass-val".to_owned()),
+                "HOOK_KEY" => Some("key-val".to_owned()),
+                _ => None,
+            })
+            .unwrap();
+        for (_, secret) in config.acme.dns.as_mut().unwrap().provider.secrets_mut() {
+            assert!(
+                secret.expose() == "tok$raw${literal}"
+                    || secret.expose() == "pass-val"
+                    || secret.expose() == "key-val",
+                "{}",
+                secret.expose()
+            );
+        }
+        config.validate().unwrap();
+        let public_text = config.redacted_json().to_string();
+        assert!(!public_text.contains("tok$raw"));
+        assert!(!public_text.contains("pass-val"));
+        assert!(!public_text.contains("key-val"));
+        let mut public: VaelwayConfig = serde_json::from_value(config.redacted_json()).unwrap();
+        public.preserve_redacted_secrets_from(&config);
+        assert_eq!(public, config);
+        // Provider switch must not restore the previous provider's secrets.
+        let mut switched: VaelwayConfig = serde_json::from_value(json!({
+            "acme":{"enabled":true,"agree_tos":true,"challenge":"dns-01","email":"ops@example.com","domains":["example.com"],
+            "dns":{"provider":"cloudflare","api_token":"[REDACTED]"}}
+        }))
+        .unwrap();
+        switched.preserve_redacted_secrets_from(&config);
+        assert!(switched.validate().is_err());
+    }
+
+    // Missing env references name the exact nested map paths.
+    let mut config: VaelwayConfig = serde_json::from_value(json!({
+        "acme":{"enabled":true,"challenge":"dns-01","dns":{"provider":"httpreq","endpoint":"https://hooks.example.com","auth_token":"${HOOK_TOKEN}","headers":{"X-API-Key":"${HOOK_KEY}"}}}
+    }))
+    .unwrap();
+    let issues = config.resolve_secret_env_vars(|_| None).unwrap_err();
+    assert!(issues.iter().any(|i| i.path == "acme.dns.auth_token"));
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.path == "acme.dns.headers.X-API-Key"),
+        "{issues:?}"
+    );
+
+    let mut config: VaelwayConfig = serde_json::from_value(json!({
+        "acme":{"enabled":true,"challenge":"dns-01","dns":{"provider":"exec","program":"/bin/true","env":{"HOOK_TOKEN":"${HOOK_TOKEN}"}}}
+    }))
+    .unwrap();
+    let issues = config.resolve_secret_env_vars(|_| None).unwrap_err();
+    assert!(issues.iter().any(|i| i.path == "acme.dns.env.HOOK_TOKEN"));
+}
+
+#[test]
+fn httpreq_and_exec_validation_rules() {
+    let cfg = |dns: serde_json::Value| -> VaelwayConfig {
+        serde_json::from_value(json!({
+            "acme":{"enabled":true,"agree_tos":true,"challenge":"dns-01","email":"ops@example.com","domains":["example.com"],"dns":dns}
+        }))
+        .unwrap()
+    };
+    // HTTPS-only by default; http allowed only with allow_insecure_http.
+    assert!(
+        cfg(json!({"provider":"httpreq","endpoint":"http://127.0.0.1:9000/hook"}))
+            .validate()
+            .is_err()
+    );
+    cfg(json!({"provider":"httpreq","endpoint":"http://127.0.0.1:9000/hook","allow_insecure_http":true})).validate().unwrap();
+    // Explicit URL pair without endpoint is valid; a single explicit URL is not.
+    cfg(json!({"provider":"httpreq","present_url":"https://h.example/p","cleanup_url":"https://h.example/c"})).validate().unwrap();
+    assert!(
+        cfg(json!({"provider":"httpreq","present_url":"https://h.example/p"}))
+            .validate()
+            .is_err()
+    );
+    assert!(cfg(json!({"provider":"httpreq"})).validate().is_err());
+    // Invalid header names, unpaired auth, unpaired basic auth, zero timeout, redacted token.
+    assert!(cfg(json!({"provider":"httpreq","endpoint":"https://h.example","headers":{"Bad Header":"x"}})).validate().is_err());
+    assert!(
+        cfg(json!({"provider":"httpreq","endpoint":"https://h.example","auth_header":"X-Key"}))
+            .validate()
+            .is_err()
+    );
+    assert!(
+        cfg(json!({"provider":"httpreq","endpoint":"https://h.example","username":"u"}))
+            .validate()
+            .is_err()
+    );
+    assert!(
+        cfg(json!({"provider":"httpreq","endpoint":"https://h.example","password":"p"}))
+            .validate()
+            .is_err()
+    );
+    assert!(
+        cfg(json!({"provider":"httpreq","endpoint":"https://h.example","timeout":"0s"}))
+            .validate()
+            .is_err()
+    );
+    assert!(
+        cfg(json!({"provider":"httpreq","endpoint":"https://h.example","auth_token":"[REDACTED]"}))
+            .validate()
+            .is_err()
+    );
+    assert!(cfg(json!({"provider":"httpreq","endpoint":"https://h.example","auth_header":"Bad Header","auth_token":"t"})).validate().is_err());
+    // Exec: empty program, NULs, invalid env names, zero timeout, redacted env value.
+    assert!(
+        cfg(json!({"provider":"exec","program":""}))
+            .validate()
+            .is_err()
+    );
+    assert!(
+        cfg(json!({"provider":"exec","program":"/bin/true","timeout":"0s"}))
+            .validate()
+            .is_err()
+    );
+    assert!(
+        cfg(json!({"provider":"exec","program":"/bin/true","env":{"BAD=KEY":"v"}}))
+            .validate()
+            .is_err()
+    );
+    assert!(
+        cfg(json!({"provider":"exec","program":"/bin/true","env":{"":"v"}}))
+            .validate()
+            .is_err()
+    );
+    assert!(
+        cfg(json!({"provider":"exec","program":"/bin/true","env_allowlist":["BAD=KEY"]}))
+            .validate()
+            .is_err()
+    );
+    assert!(
+        cfg(json!({"provider":"exec","program":"/bin/true","args":["a\u{0}b"]}))
+            .validate()
+            .is_err()
+    );
+    assert!(
+        cfg(json!({"provider":"exec","program":"/bin/true","env":{"K":"[REDACTED]"}}))
+            .validate()
+            .is_err()
+    );
+    cfg(json!({"provider":"exec","program":"/bin/true","env":{"K":"v"}}))
+        .validate()
+        .unwrap();
+}
+
+#[test]
 fn empty_and_whitespace_admin_tokens_are_invalid_only_when_enabled() {
     for token in ["", " \t\n"] {
         let mut config = VaelwayConfig::default();

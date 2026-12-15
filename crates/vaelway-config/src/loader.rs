@@ -482,11 +482,16 @@ fn sync_secret_values(value: &mut Value, config: &mut VaelwayConfig) {
     }
     if let Some(dns) = &mut config.acme.dns {
         for (name, secret) in dns.provider.secrets_mut() {
-            set(
-                value,
-                &["acme", "dns", name],
-                Value::String(secret.expose().to_owned()),
-            );
+            // Map secrets are named `headers.<key>` / `env.<key>`; split only
+            // on the first dot so keys containing dots stay intact.
+            let replacement = Value::String(secret.expose().to_owned());
+            if let Some(key) = name.strip_prefix("headers.") {
+                set(value, &["acme", "dns", "headers", key], replacement);
+            } else if let Some(key) = name.strip_prefix("env.") {
+                set(value, &["acme", "dns", "env", key], replacement);
+            } else {
+                set(value, &["acme", "dns", &name], replacement);
+            }
         }
     }
     if let Value::Map(root) = value
@@ -519,6 +524,7 @@ fn expand_value_recursive(
             | ["admin", "users", "password_hash"]
             | ["admin", "trusted_proxy", "shared_secret"]
             | ["acme", "eab_hmac_key"]
+            | ["acme", "dns", "headers" | "env", ..]
             | ["ip_lists", _, "headers", ..]
     ) || matches!(
         path,
@@ -534,6 +540,8 @@ fn expand_value_recursive(
                     | "client_secret"
                     | "access_token"
                     | "service_account_json"
+                    | "auth_token"
+                    | "password"
             )
     ) {
         return Ok(());

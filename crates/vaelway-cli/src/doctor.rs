@@ -59,31 +59,85 @@ async fn inspect(config: &VaelwayConfig, upstreams: bool, checks: &mut Vec<Value
     if config.acme.enabled
         && config.acme.challenge == vaelway_core::config::AcmeChallengeType::Dns01
     {
-        let file = config
-            .acme
-            .dns
-            .as_ref()
-            .and_then(|dns| match &dns.provider {
-                vaelway_core::config::DnsProviderConfig::GoogleCloudDns {
-                    service_account_file,
+        let (ready, message, hint) = match config.acme.dns.as_ref().map(|dns| &dns.provider) {
+            Some(vaelway_core::config::DnsProviderConfig::Exec { program, .. }) => {
+                let ready = exec_program_ready(program);
+                (
+                    ready,
+                    if ready {
+                        format!(
+                            "exec DNS hook {} is an executable file (not executed)",
+                            program.display()
+                        )
+                    } else {
+                        format!(
+                            "exec DNS hook {} is missing, not a regular file, or not executable",
+                            program.display()
+                        )
+                    },
+                    if ready {
+                        ""
+                    } else {
+                        "Set acme.dns.program to an existing executable file."
+                    },
+                )
+            }
+            Some(
+                provider @ vaelway_core::config::DnsProviderConfig::Httpreq {
+                    allow_insecure_http,
                     ..
-                } => service_account_file.as_ref(),
-                _ => None,
-            });
-        let ready = file.is_none_or(|path| path.is_file() && std::fs::File::open(path).is_ok());
+                },
+            ) => {
+                let ready = httpreq_urls_ready(provider, *allow_insecure_http);
+                (
+                    ready,
+                    if ready {
+                        "httpreq webhook URLs are valid (endpoint not network-tested)".to_owned()
+                    } else {
+                        "httpreq webhook present/cleanup URLs are missing or invalid".to_owned()
+                    },
+                    if ready {
+                        ""
+                    } else {
+                        "Set acme.dns.endpoint (or both present_url and cleanup_url) to valid https:// URLs, or allow http:// with allow_insecure_http."
+                    },
+                )
+            }
+            _ => {
+                let file = config
+                    .acme
+                    .dns
+                    .as_ref()
+                    .and_then(|dns| match &dns.provider {
+                        vaelway_core::config::DnsProviderConfig::GoogleCloudDns {
+                            service_account_file,
+                            ..
+                        } => service_account_file.as_ref(),
+                        _ => None,
+                    });
+                let ready =
+                    file.is_none_or(|path| path.is_file() && std::fs::File::open(path).is_ok());
+                (
+                    ready,
+                    if ready {
+                        "DNS-01 provider configuration ready (credentials not network-tested)"
+                            .to_owned()
+                    } else {
+                        "Service account file is absent or unreadable".to_owned()
+                    },
+                    if ready {
+                        ""
+                    } else {
+                        "Set acme.dns.service_account_file to a readable service account JSON file."
+                    },
+                )
+            }
+        };
         checks.push(check(
             "acme.dns",
             if ready { "pass" } else { "fail" },
-            if ready {
-                "DNS-01 provider configuration ready (credentials not network-tested)"
-            } else {
-                "Service account file is absent or unreadable"
-            },
-            if ready {
-                ""
-            } else {
-                "Set acme.dns.service_account_file to a readable service account JSON file."
-            },
+            message,
+            hint,
         ));
     }
     checks.push(match writable(&config.state_dir) {
@@ -399,6 +453,40 @@ fn inspect_file_servers(config: &VaelwayConfig, checks: &mut Vec<Value>) {
             }
         }
     }
+}
+
+fn exec_program_ready(program: &Path) -> bool {
+    if !program.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(program).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn httpreq_urls_ready(
+    provider: &vaelway_core::config::DnsProviderConfig,
+    allow_insecure_http: bool,
+) -> bool {
+    let valid = |url: &str| {
+        reqwest::Url::parse(url).is_ok_and(|parsed| {
+            parsed.host_str().is_some_and(|host| !host.is_empty())
+                && (parsed.scheme() == "https"
+                    || (allow_insecure_http && parsed.scheme() == "http"))
+        })
+    };
+    provider
+        .httpreq_present_url()
+        .is_some_and(|url| valid(&url))
+        && provider
+            .httpreq_cleanup_url()
+            .is_some_and(|url| valid(&url))
 }
 
 pub(crate) fn print_table(report: &Value) {

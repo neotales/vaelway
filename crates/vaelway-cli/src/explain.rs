@@ -35,6 +35,14 @@ pub(crate) async fn run(args: &Cli, request: &Explain) -> Result<Value> {
         config.admin.enabled = false;
         config.admin.bearer_tokens.clear();
         config.acme.eab_hmac_key = None;
+        // Redacted DNS credentials (httpreq headers/token/password, exec env,
+        // and every other provider) must not reach operational validation.
+        if let Some(dns) = &mut config.acme.dns {
+            for (_, secret) in dns.provider.secrets_mut() {
+                *secret = vaelway_core::types::SecretString::default();
+            }
+        }
+        config.acme.enabled = false;
         for list_cfg in config.ip_lists.values_mut() {
             if let IpListConfig::Http { headers, .. } = list_cfg {
                 headers.clear();

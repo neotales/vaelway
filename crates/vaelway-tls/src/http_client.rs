@@ -176,18 +176,11 @@ impl SafeOutboundClient {
         &self.policy
     }
 
-    /// Performs a conditional `GET` to `url`, validating scheme and IP targets before connecting
-    /// and streaming at most `policy.max_response_bytes`.
-    pub async fn get_bounded(
-        &self,
-        url: &str,
-        headers: &BTreeMap<String, SecretString>,
-        etag: Option<&str>,
-        last_modified: Option<&str>,
-    ) -> Result<BoundedFetchResponse, VaelwayError> {
+    /// Validates scheme (`https://`, or `http://` when allowed) and any IP-literal
+    /// host against the SSRF policy before connecting.
+    fn validate_url(&self, url: &str) -> Result<reqwest::Url, VaelwayError> {
         let parsed = reqwest::Url::parse(url)
             .map_err(|err| VaelwayError::Config(format!("invalid outbound URL: {err}")))?;
-
         match parsed.scheme() {
             "https" => {}
             "http" if self.policy.allow_insecure_http => {}
@@ -202,7 +195,6 @@ impl SafeOutboundClient {
                 )));
             }
         }
-
         // hyper-util bypasses custom Resolve for IP literals, so validate IP literals up front.
         let host = parsed
             .host_str()
@@ -214,8 +206,37 @@ impl SafeOutboundClient {
         if let Ok(ip) = bare_host.parse::<IpAddr>() {
             validate_outbound_ip(&self.policy, ip).map_err(VaelwayError::Config)?;
         }
+        Ok(parsed)
+    }
 
-        let mut req = self.client.get(parsed);
+    async fn read_bounded(&self, mut response: reqwest::Response) -> Result<Vec<u8>, VaelwayError> {
+        let max_bytes = self.policy.max_response_bytes;
+        if let Some(content_len) = response.content_length()
+            && content_len > u64::try_from(max_bytes).unwrap_or(u64::MAX)
+        {
+            return Err(VaelwayError::Config(format!(
+                "outbound response Content-Length ({content_len} bytes) exceeds limit ({max_bytes} bytes)"
+            )));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            VaelwayError::Runtime(format!("failed reading outbound response body: {err}"))
+        })? {
+            if body.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(VaelwayError::Config(format!(
+                    "outbound response body exceeds max_response_bytes ({max_bytes})"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
+    fn apply_headers(
+        request: reqwest::RequestBuilder,
+        headers: &BTreeMap<String, SecretString>,
+    ) -> Result<reqwest::RequestBuilder, VaelwayError> {
+        let mut req = request;
         for (name, secret) in headers {
             let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
                 VaelwayError::Config(format!("invalid outbound header name '{name}'"))
@@ -225,6 +246,46 @@ impl SafeOutboundClient {
             })?;
             req = req.header(header_name, header_value);
         }
+        Ok(req)
+    }
+
+    /// `POST`s a JSON body to `url` under the same scheme/SSRF/redirect/size
+    /// policy as [`Self::get_bounded`], returning the bounded response body on
+    /// `2xx`. Request/response bodies and header values never appear in errors.
+    pub async fn post_json_bounded(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, SecretString>,
+        json_body: &[u8],
+    ) -> Result<Vec<u8>, VaelwayError> {
+        let parsed = self.validate_url(url)?;
+        let request = Self::apply_headers(self.client.post(parsed), headers)?
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(json_body.to_vec());
+        let response = request
+            .send()
+            .await
+            .map_err(|_| VaelwayError::Runtime("outbound HTTP request failed".to_owned()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(VaelwayError::Runtime(format!(
+                "outbound HTTP request returned status {status}"
+            )));
+        }
+        self.read_bounded(response).await
+    }
+
+    /// Performs a conditional `GET` to `url`, validating scheme and IP targets before connecting
+    /// and streaming at most `policy.max_response_bytes`.
+    pub async fn get_bounded(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, SecretString>,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> Result<BoundedFetchResponse, VaelwayError> {
+        let parsed = self.validate_url(url)?;
+        let mut req = Self::apply_headers(self.client.get(parsed), headers)?;
 
         if let Some(etag) = etag {
             req = req.header(IF_NONE_MATCH, etag);
@@ -233,7 +294,7 @@ impl SafeOutboundClient {
             req = req.header(IF_MODIFIED_SINCE, last_modified);
         }
 
-        let mut response = req
+        let response = req
             .send()
             .await
             .map_err(|err| VaelwayError::Runtime(format!("outbound HTTP request failed: {err}")))?;
@@ -262,26 +323,7 @@ impl SafeOutboundClient {
             )));
         }
 
-        let max_bytes = self.policy.max_response_bytes;
-        if let Some(content_len) = response.content_length()
-            && content_len > u64::try_from(max_bytes).unwrap_or(u64::MAX)
-        {
-            return Err(VaelwayError::Config(format!(
-                "outbound response Content-Length ({content_len} bytes) exceeds limit ({max_bytes} bytes)"
-            )));
-        }
-
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|err| {
-            VaelwayError::Runtime(format!("failed reading outbound response body: {err}"))
-        })? {
-            if body.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(VaelwayError::Config(format!(
-                    "outbound response body exceeds max_response_bytes ({max_bytes})"
-                )));
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = self.read_bounded(response).await?;
 
         Ok(BoundedFetchResponse::Modified {
             body,

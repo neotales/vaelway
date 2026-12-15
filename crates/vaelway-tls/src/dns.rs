@@ -2,11 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
 use rsa::pkcs8::DecodePrivateKey as _;
@@ -19,6 +24,8 @@ use vaelway_core::VaelwayError;
 use vaelway_core::config::{AcmeDnsConfig, DnsProviderConfig};
 use vaelway_core::types::SecretString;
 use zeroize::Zeroizing;
+
+use crate::http_client::{OutboundPolicy, SafeOutboundClient};
 
 /// One DNS-01 TXT value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,6 +209,343 @@ provider!(
     google_cleanup
 );
 
+fn fqdn_with_dot(fqdn: &str) -> String {
+    let trimmed = fqdn.trim_end_matches('.');
+    format!("{trimmed}.")
+}
+
+fn domain_from_fqdn(fqdn: &str) -> String {
+    let trimmed = fqdn.trim_end_matches('.');
+    trimmed
+        .strip_prefix("_acme-challenge.")
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
+/// Generic HTTPS webhook DNS-01 provider (`httpreq`).
+#[derive(Debug)]
+pub struct HttpreqDnsProvider(HttpreqInner);
+
+#[derive(Debug)]
+struct HttpreqInner {
+    config: DnsProviderConfig,
+    client: SafeOutboundClient,
+    mutation: Mutex<()>,
+}
+
+impl HttpreqInner {
+    fn from_config(config: &DnsProviderConfig) -> Result<Self, VaelwayError> {
+        let DnsProviderConfig::Httpreq {
+            allow_insecure_http,
+            allow_private_ips,
+            timeout,
+            ..
+        } = config
+        else {
+            unreachable!()
+        };
+        let timeout = timeout.as_duration();
+        let client = SafeOutboundClient::build(OutboundPolicy {
+            allow_insecure_http: *allow_insecure_http,
+            allow_private_ips: *allow_private_ips,
+            allow_link_local: false,
+            connect_timeout: timeout.min(Duration::from_secs(10)),
+            request_timeout: timeout,
+            max_response_bytes: 64 * 1024,
+        })?;
+        Ok(Self {
+            config: config.clone(),
+            client,
+            mutation: Mutex::new(()),
+        })
+    }
+
+    fn request_headers(&self) -> BTreeMap<String, SecretString> {
+        let DnsProviderConfig::Httpreq {
+            auth_header,
+            auth_token,
+            username,
+            password,
+            headers,
+            ..
+        } = &self.config
+        else {
+            unreachable!()
+        };
+        let mut out = headers.clone();
+        let token_header = auth_token.as_ref().map(|_| {
+            auth_header
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or("Authorization")
+                .to_owned()
+        });
+        if let (Some(name), Some(token)) = (&token_header, auth_token) {
+            out.insert(name.clone(), token.clone());
+        }
+        if let (Some(user), Some(pass)) = (username, password) {
+            let has_authorization_token = token_header
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("authorization"));
+            if !has_authorization_token {
+                let encoded = STANDARD.encode(format!("{user}:{}", pass.expose()));
+                out.insert(
+                    "Authorization".to_owned(),
+                    SecretString::new(format!("Basic {encoded}")),
+                );
+            }
+        }
+        out
+    }
+
+    async fn post(&self, url: Option<String>, body: Value) -> Result<Vec<u8>, VaelwayError> {
+        let url = url.ok_or_else(|| error("httpreq webhook URL is not configured"))?;
+        let bytes =
+            serde_json::to_vec(&body).map_err(|_| error("cannot encode webhook request"))?;
+        self.client
+            .post_json_bounded(&url, &self.request_headers(), &bytes)
+            .await
+            .map_err(|err| error(err.to_string()))
+    }
+}
+
+#[async_trait]
+impl Dns01Provider for HttpreqDnsProvider {
+    fn name(&self) -> &'static str {
+        "httpreq"
+    }
+
+    async fn present(&self, record: &Dns01Record) -> Result<Dns01PresentHandle, VaelwayError> {
+        let _lock = self.0.mutation.lock().await;
+        let body = json!({
+            "fqdn": fqdn_with_dot(&record.fqdn),
+            "domain": record.domain,
+            "value": record.value,
+            "ttl": record.ttl,
+        });
+        let response = self
+            .0
+            .post(self.0.config.httpreq_present_url(), body)
+            .await?;
+        let record_id = if response.is_empty() {
+            None
+        } else {
+            serde_json::from_slice::<Value>(&response)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("record_id")
+                        .and_then(|id| {
+                            id.as_str()
+                                .map(str::to_owned)
+                                .or_else(|| id.as_u64().map(|n| n.to_string()))
+                        })
+                        .filter(|id| !id.is_empty())
+                })
+        };
+        Ok(handle(record, None, record_id))
+    }
+
+    async fn cleanup(&self, handle: &Dns01PresentHandle) -> Result<(), VaelwayError> {
+        let _lock = self.0.mutation.lock().await;
+        let body = json!({
+            "fqdn": fqdn_with_dot(&handle.fqdn),
+            "domain": domain_from_fqdn(&handle.fqdn),
+            "value": handle.value,
+            "record_id": handle.provider_record_id,
+        });
+        self.0
+            .post(self.0.config.httpreq_cleanup_url(), body)
+            .await?;
+        Ok(())
+    }
+}
+
+/// No-shell subprocess DNS-01 hook provider (`exec`).
+#[derive(Debug)]
+pub struct ExecDnsProvider(ExecInner);
+
+#[derive(Debug)]
+struct ExecInner {
+    program: PathBuf,
+    args: Vec<String>,
+    timeout: Duration,
+    env_allowlist: Vec<String>,
+    env: BTreeMap<String, SecretString>,
+    mutation: Mutex<()>,
+}
+
+const EXEC_OUTPUT_CAP: usize = 16 * 1024;
+const EXEC_HANDLE_CAP: usize = 256;
+
+async fn read_bounded_pipe<R>(mut pipe: R, cap: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+    let mut stored = Vec::new();
+    let mut buf = [0_u8; 4096];
+    loop {
+        match pipe.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if stored.len() < cap {
+                    let take = n.min(cap - stored.len());
+                    stored.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    stored
+}
+
+impl ExecInner {
+    fn from_config(config: &DnsProviderConfig) -> Self {
+        let DnsProviderConfig::Exec {
+            program,
+            args,
+            timeout,
+            env_allowlist,
+            env,
+        } = config
+        else {
+            unreachable!()
+        };
+        Self {
+            program: program.clone(),
+            args: args.clone(),
+            timeout: timeout.as_duration(),
+            env_allowlist: env_allowlist.clone(),
+            env: env.clone(),
+            mutation: Mutex::new(()),
+        }
+    }
+
+    async fn run(
+        &self,
+        action: &str,
+        fqdn: &str,
+        domain: &str,
+        value: &str,
+        ttl: u32,
+        handle_id: Option<&str>,
+    ) -> Result<Option<String>, VaelwayError> {
+        let mut cmd = tokio::process::Command::new(&self.program);
+        cmd.env_clear();
+        for name in &self.env_allowlist {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        for (name, secret) in &self.env {
+            cmd.env(name, secret.expose());
+        }
+        cmd.env("VAELWAY_DNS_ACTION", action)
+            .env("VAELWAY_DNS_FQDN", fqdn)
+            .env("VAELWAY_DNS_DOMAIN", domain)
+            .env("VAELWAY_DNS_VALUE", value)
+            .env("VAELWAY_DNS_TTL", ttl.to_string());
+        if let Some(id) = handle_id.filter(|id| !id.is_empty()) {
+            cmd.env("VAELWAY_DNS_HANDLE_ID", id);
+        }
+        cmd.args(&self.args)
+            .arg(action)
+            .arg(fqdn)
+            .arg(value)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| error("exec DNS hook process failed to start"))?;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_task = tokio::spawn(async move {
+            match stdout_pipe {
+                Some(pipe) => read_bounded_pipe(pipe, EXEC_OUTPUT_CAP).await,
+                None => Vec::new(),
+            }
+        });
+        let stderr_task = tokio::spawn(async move {
+            match stderr_pipe {
+                Some(pipe) => read_bounded_pipe(pipe, EXEC_OUTPUT_CAP).await,
+                None => Vec::new(),
+            }
+        });
+        let status = match tokio::time::timeout(self.timeout, child.wait()).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(_)) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err(error("exec DNS hook failed while waiting"));
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err(error("exec DNS hook timed out and was killed"));
+            }
+        };
+        let stdout = stdout_task.await.unwrap_or_default();
+        let _stderr = stderr_task.await.unwrap_or_default();
+        if !status.success() {
+            return Err(error(format!("exec DNS hook exited with status {status}")));
+        }
+        let first_line = stdout.split(|b| *b == b'\n').next().unwrap_or_default();
+        let trimmed = first_line
+            .iter()
+            .take_while(|b| **b != b'\r')
+            .copied()
+            .collect::<Vec<_>>();
+        let capped: Vec<u8> = trimmed.into_iter().take(EXEC_HANDLE_CAP).collect();
+        let text = String::from_utf8_lossy(&capped).trim().to_owned();
+        Ok((!text.is_empty()).then_some(text))
+    }
+}
+
+#[async_trait]
+impl Dns01Provider for ExecDnsProvider {
+    fn name(&self) -> &'static str {
+        "exec"
+    }
+
+    async fn present(&self, record: &Dns01Record) -> Result<Dns01PresentHandle, VaelwayError> {
+        let _lock = self.0.mutation.lock().await;
+        let id = self
+            .0
+            .run(
+                "present",
+                &record.fqdn,
+                &record.domain,
+                &record.value,
+                record.ttl,
+                None,
+            )
+            .await?;
+        Ok(handle(record, None, id))
+    }
+
+    async fn cleanup(&self, handle: &Dns01PresentHandle) -> Result<(), VaelwayError> {
+        let _lock = self.0.mutation.lock().await;
+        let domain = domain_from_fqdn(&handle.fqdn);
+        self.0
+            .run(
+                "cleanup",
+                &handle.fqdn,
+                &domain,
+                &handle.value,
+                60,
+                handle.provider_record_id.as_deref(),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
 /// Builds a provider using the caller's ring-backed client (including any custom CA).
 pub fn build_dns01_provider(
     cfg: &AcmeDnsConfig,
@@ -209,6 +553,18 @@ pub fn build_dns01_provider(
 ) -> Result<Arc<dyn Dns01Provider>, VaelwayError> {
     if !cfg.provider.validate(true).is_empty() {
         return Err(error("invalid DNS-01 provider configuration"));
+    }
+    match &cfg.provider {
+        DnsProviderConfig::Httpreq { .. } => {
+            let inner = HttpreqInner::from_config(&cfg.provider)?;
+            return Ok(Arc::new(HttpreqDnsProvider(inner)));
+        }
+        DnsProviderConfig::Exec { .. } => {
+            return Ok(Arc::new(ExecDnsProvider(ExecInner::from_config(
+                &cfg.provider,
+            ))));
+        }
+        _ => {}
     }
     let provider = Provider {
         config: cfg.provider.clone(),
@@ -222,6 +578,9 @@ pub fn build_dns01_provider(
         DnsProviderConfig::Route53 { .. } => Arc::new(Route53DnsProvider(provider)),
         DnsProviderConfig::AzureDns { .. } => Arc::new(AzureDnsProvider(provider)),
         DnsProviderConfig::GoogleCloudDns { .. } => Arc::new(GoogleCloudDnsProvider(provider)),
+        DnsProviderConfig::Httpreq { .. } | DnsProviderConfig::Exec { .. } => {
+            unreachable!("handled above")
+        }
     })
 }
 

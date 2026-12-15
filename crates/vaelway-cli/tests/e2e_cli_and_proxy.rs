@@ -122,6 +122,86 @@ fn doctor_dns01_checks_service_account_file_without_mutation() {
     assert!(!state.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn doctor_checks_exec_hook_file_and_httpreq_urls() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TempDir::new().unwrap();
+    let state = dir.path().join("uncreated-state");
+    let hook = dir.path().join("dns-hook");
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o644)).unwrap();
+    let config = serde_json::json!({
+        "state_dir":state,
+        "tls":{"store":{"type":"memory"}},
+        "acme":{
+            "enabled":true,"email":"ops@example.com","agree_tos":true,"challenge":"dns-01",
+            "dns":{"provider":"exec","program":hook}
+        }
+    });
+    fs::write(dir.path().join("exec.json"), config.to_string()).unwrap();
+    let absent = parsed(
+        &cli(dir.path(), &["doctor", "-c", "exec.json", "--json"]),
+        1,
+    );
+    assert!(
+        absent["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["check"] == "acme.dns" && check["status"] == "fail"),
+        "{absent}"
+    );
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let present = parsed(
+        &cli(dir.path(), &["doctor", "-c", "exec.json", "--json"]),
+        0,
+    );
+    assert!(
+        present["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["check"] == "acme.dns" && check["status"] == "pass"),
+        "{present}"
+    );
+
+    let config = serde_json::json!({
+        "state_dir":state,
+        "tls":{"store":{"type":"memory"}},
+        "acme":{
+            "enabled":true,"email":"ops@example.com","agree_tos":true,"challenge":"dns-01",
+            "dns":{"provider":"httpreq","endpoint":"https://hooks.example.com/dns","auth_token":"secret-token"}
+        }
+    });
+    fs::write(dir.path().join("hook.json"), config.to_string()).unwrap();
+    let present = parsed(
+        &cli(dir.path(), &["doctor", "-c", "hook.json", "--json"]),
+        0,
+    );
+    assert!(
+        present["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["check"] == "acme.dns" && check["status"] == "pass"),
+        "{present}"
+    );
+    // An http:// webhook without allow_insecure_http fails validation outright.
+    let config = serde_json::json!({
+        "state_dir":state,
+        "tls":{"store":{"type":"memory"}},
+        "acme":{
+            "enabled":true,"email":"ops@example.com","agree_tos":true,"challenge":"dns-01",
+            "dns":{"provider":"httpreq","endpoint":"http://hooks.example.com/dns"}
+        }
+    });
+    fs::write(dir.path().join("hook-http.json"), config.to_string()).unwrap();
+    let rejected = cli(dir.path(), &["doctor", "-c", "hook-http.json", "--json"]);
+    let rejected: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(rejected["ok"], false, "{rejected}");
+}
+
 fn cli(dir: &Path, args: &[&str]) -> Output {
     Command::new(BIN)
         .current_dir(dir)
@@ -1401,6 +1481,94 @@ async fn cli_live_explain_succeeds_with_redacted_http_ip_list_headers() {
     assert_eq!(explanation["ok"], true, "{explanation}");
     assert_eq!(explanation["source"], "live", "{explanation}");
 
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_live_explain_succeeds_with_redacted_dns_hook_secrets() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = TempDir::new().unwrap();
+    let mut cfg = VaelwayConfig {
+        state_dir: dir.path().join("state"),
+        ..Default::default()
+    };
+    cfg.tls.store = CertStoreConfig::Memory;
+    cfg.listeners.insert(
+        "http".into(),
+        ListenerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        },
+    );
+    cfg.admin.enabled = true;
+    cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
+    cfg.admin
+        .bearer_tokens
+        .push(vaelway_core::types::SecretString::new(TOKEN));
+    cfg.acme.enabled = true;
+    cfg.acme.agree_tos = true;
+    cfg.acme.email = Some("ops@example.com".to_owned());
+    cfg.acme.challenge = vaelway_core::config::AcmeChallengeType::Dns01;
+    cfg.acme.dns = Some(
+        serde_json::from_value(serde_json::json!({
+            "provider":"httpreq","endpoint":"https://hooks.example.com/dns",
+            "auth_token":"Bearer hook-secret","username":"hook-user","password":"hook-pass",
+            "headers":{"X-API-Key":"hook-key-secret"}
+        }))
+        .unwrap(),
+    );
+    let running = VaelwayRuntime::start(RuntimeOptions {
+        initial_config: Some(cfg),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let base = format!("http://{}", running.admin_addr().unwrap());
+    let explanation = remote(dir.path(), &base, &["explain"]).await;
+    assert_eq!(explanation["ok"], true, "{explanation}");
+    assert_eq!(explanation["source"], "live", "{explanation}");
+    running.shutdown().await.unwrap();
+
+    // Exec env secrets follow the same live-explain path.
+    let dir = TempDir::new().unwrap();
+    let mut cfg = VaelwayConfig {
+        state_dir: dir.path().join("state"),
+        ..Default::default()
+    };
+    cfg.tls.store = CertStoreConfig::Memory;
+    cfg.listeners.insert(
+        "http".into(),
+        ListenerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        },
+    );
+    cfg.admin.enabled = true;
+    cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
+    cfg.admin
+        .bearer_tokens
+        .push(vaelway_core::types::SecretString::new(TOKEN));
+    cfg.acme.enabled = true;
+    cfg.acme.agree_tos = true;
+    cfg.acme.email = Some("ops@example.com".to_owned());
+    cfg.acme.challenge = vaelway_core::config::AcmeChallengeType::Dns01;
+    cfg.acme.dns = Some(
+        serde_json::from_value(serde_json::json!({
+            "provider":"exec","program":"/usr/local/bin/dns-hook",
+            "env":{"HOOK_TOKEN":"exec-secret-token"}
+        }))
+        .unwrap(),
+    );
+    let running = VaelwayRuntime::start(RuntimeOptions {
+        initial_config: Some(cfg),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let base = format!("http://{}", running.admin_addr().unwrap());
+    let explanation = remote(dir.path(), &base, &["explain"]).await;
+    assert_eq!(explanation["ok"], true, "{explanation}");
+    assert_eq!(explanation["source"], "live", "{explanation}");
     running.shutdown().await.unwrap();
 }
 

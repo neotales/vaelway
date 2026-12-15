@@ -57,6 +57,110 @@ fn ucl_and_toml_secret_references_use_dotenv_and_environment_precedence() {
 }
 
 #[test]
+fn httpreq_and_exec_secrets_use_single_pass_substitution_and_sync_patch() {
+    let dir = tempdir().unwrap();
+
+    let path = dir.path().join("httpreq.ucl");
+    fs::write(
+        &path,
+        r#"acme {
+            enabled = true; agree_tos = true; email = "ops@example.com";
+            domains = ["example.com"]; challenge = "dns-01";
+            dns {
+                provider = "httpreq";
+                endpoint = "https://hooks.example.com/dns";
+                auth_token = "${HOOK_TOKEN}";
+                username = "hook-user";
+                password = "${HOOK_PASS}";
+                headers { "X-API-Key" = "${HOOK_KEY}"; }
+            }
+        }"#,
+    )
+    .unwrap();
+    let base = LoadOptions::for_file(&path)
+        .with_env_prefix(None)
+        .with_env_overrides(Vec::<(String, String)>::new());
+    let missing = ConfigLoader::load(&base).unwrap_err().to_string();
+    assert!(missing.contains("HOOK_TOKEN"), "{missing}");
+    assert!(missing.contains("acme.dns.auth_token"), "{missing}");
+    assert!(missing.contains("acme.dns.headers.X-API-Key"), "{missing}");
+
+    let loaded = ConfigLoader::load(&base.with_env_overrides([
+        ("HOOK_TOKEN", "tok$raw${NO_DOUBLE_EXPAND}"),
+        ("HOOK_PASS", "pass$raw${NO_DOUBLE_EXPAND}"),
+        ("HOOK_KEY", "key$raw${NO_DOUBLE_EXPAND}"),
+    ]))
+    .unwrap();
+    let vaelway_core::config::DnsProviderConfig::Httpreq {
+        auth_token,
+        password,
+        headers,
+        ..
+    } = &loaded.config.acme.dns.as_ref().unwrap().provider
+    else {
+        panic!("expected httpreq provider");
+    };
+    assert_eq!(
+        auth_token.as_ref().unwrap().expose(),
+        "tok$raw${NO_DOUBLE_EXPAND}"
+    );
+    assert_eq!(
+        password.as_ref().unwrap().expose(),
+        "pass$raw${NO_DOUBLE_EXPAND}"
+    );
+    assert_eq!(headers["X-API-Key"].expose(), "key$raw${NO_DOUBLE_EXPAND}");
+    let fragment = loaded.to_config_patch("file", 100).fragment;
+    assert_eq!(
+        fragment["acme"]["dns"]["auth_token"],
+        "tok$raw${NO_DOUBLE_EXPAND}"
+    );
+    assert_eq!(
+        fragment["acme"]["dns"]["password"],
+        "pass$raw${NO_DOUBLE_EXPAND}"
+    );
+    assert_eq!(
+        fragment["acme"]["dns"]["headers"]["X-API-Key"],
+        "key$raw${NO_DOUBLE_EXPAND}"
+    );
+
+    let path = dir.path().join("exec.ucl");
+    fs::write(
+        &path,
+        r#"acme {
+            enabled = true; agree_tos = true; email = "ops@example.com";
+            domains = ["example.com"]; challenge = "dns-01";
+            dns {
+                provider = "exec";
+                program = "/usr/local/bin/dns-hook";
+                args = ["--zone", "example.com"];
+                env { HOOK_TOKEN = "${HOOK_TOKEN}"; }
+            }
+        }"#,
+    )
+    .unwrap();
+    let base = LoadOptions::for_file(&path)
+        .with_env_prefix(None)
+        .with_env_overrides(Vec::<(String, String)>::new());
+    let missing = ConfigLoader::load(&base).unwrap_err().to_string();
+    assert!(missing.contains("acme.dns.env.HOOK_TOKEN"), "{missing}");
+    let loaded = ConfigLoader::load(
+        &base.with_env_overrides([("HOOK_TOKEN", "tok$raw${NO_DOUBLE_EXPAND}")]),
+    )
+    .unwrap();
+    let vaelway_core::config::DnsProviderConfig::Exec { env, .. } =
+        &loaded.config.acme.dns.as_ref().unwrap().provider
+    else {
+        panic!("expected exec provider");
+    };
+    assert_eq!(env["HOOK_TOKEN"].expose(), "tok$raw${NO_DOUBLE_EXPAND}");
+    let fragment = loaded.to_config_patch("file", 100).fragment;
+    assert_eq!(
+        fragment["acme"]["dns"]["env"]["HOOK_TOKEN"],
+        "tok$raw${NO_DOUBLE_EXPAND}"
+    );
+}
+
+#[test]
 fn literal_passwords_and_disabled_interpolation_are_preserved() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("config.toml");

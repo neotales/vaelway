@@ -1505,4 +1505,53 @@ mod tests {
         assert_eq!(&ext.value[..2], &[0x04, 0x20]);
         assert_eq!(&ext.value[2..], expected_digest.as_slice());
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dns_cleanup_guard_runs_exec_cleanup_on_failure_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let record_path = dir.path().join("cleanup.txt");
+        let script = dir.path().join("hook.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             if [ \"${VAELWAY_DNS_ACTION:-}\" = \"cleanup\" ]; then printf '%s' \"${VAELWAY_DNS_HANDLE_ID:-}\" > \"$WU23_GUARD_FILE\"; fi\n\
+             if [ \"${VAELWAY_DNS_ACTION:-}\" = \"present\" ]; then printf 'guard-rec-1\\n'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg: vaelway_core::config::AcmeDnsConfig = serde_json::from_value(serde_json::json!({
+            "provider":"exec","program":script,"env":{"WU23_GUARD_FILE":record_path}
+        }))
+        .unwrap();
+        let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(
+                (*crate::resolver::build_upstream_tls_config(
+                    &vaelway_core::config::UpstreamTlsConfig::default(),
+                )
+                .unwrap())
+                .clone(),
+            )
+            .build()
+            .unwrap();
+        let provider = crate::dns::build_dns01_provider(&cfg, client).unwrap();
+        let record = crate::dns::Dns01Record {
+            fqdn: crate::dns::dns01_fqdn("example.com"),
+            domain: "example.com".into(),
+            value: "digest".into(),
+            ttl: 60,
+        };
+        let handle = provider.present(&record).await.unwrap();
+        assert_eq!(handle.provider_record_id.as_deref(), Some("guard-rec-1"));
+        let mut guard = DnsCleanupGuard {
+            provider,
+            handle: Some(handle),
+        };
+        guard.cleanup().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&record_path).unwrap(),
+            "guard-rec-1"
+        );
+    }
 }

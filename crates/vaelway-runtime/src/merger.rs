@@ -173,6 +173,19 @@ fn private_json(config: &VaelwayConfig) -> Result<Value, VaelwayError> {
         .eab_hmac_key
         .as_ref()
         .map_or(Value::Null, |key| Value::String(key.expose().to_owned()));
+    if let Some(dns) = &config.acme.dns {
+        let mut provider = dns.provider.clone();
+        for (name, secret) in provider.secrets_mut() {
+            let replacement = Value::String(secret.expose().to_owned());
+            if let Some(key) = name.strip_prefix("headers.") {
+                value["acme"]["dns"]["headers"][key] = replacement;
+            } else if let Some(key) = name.strip_prefix("env.") {
+                value["acme"]["dns"]["env"][key] = replacement;
+            } else {
+                value["acme"]["dns"][&name] = replacement;
+            }
+        }
+    }
     for (list_name, list_cfg) in &config.ip_lists {
         if let IpListConfig::Http { headers, .. } = list_cfg {
             for (header_name, secret) in headers {

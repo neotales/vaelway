@@ -748,6 +748,7 @@ fn schema_defs_tls() -> Value {
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "declarative DNS provider variants")]
 fn schema_dns() -> Value {
     let variants = [
         (
@@ -795,7 +796,7 @@ fn schema_dns() -> Value {
             ],
         ),
     ];
-    let providers: Vec<_> = variants.into_iter().map(|(provider, secrets, required, strings)| {
+    let mut providers: Vec<_> = variants.into_iter().map(|(provider, secrets, required, strings)| {
         let mut properties = Map::new();
         properties.insert("provider".into(), json!({"const":provider}));
         properties.insert("propagation_delay".into(), json!({"$ref":"#/$defs/ConfigDuration","default":"5s"}));
@@ -823,6 +824,38 @@ fn schema_dns() -> Value {
         }
         schema
     }).collect();
+    providers.push(json!({
+        "type":"object","additionalProperties":false,"required":["provider"],
+        "properties":{
+            "provider":{"const":"httpreq"},
+            "propagation_delay":{"$ref":"#/$defs/ConfigDuration","default":"5s"},
+            "ttl":{"type":"integer","minimum":0,"maximum":4_294_967_295_u64,"default":60},
+            "endpoint":{"type":"string","default":"","description":"Base webhook URL; derived present/cleanup URLs are <endpoint>/present and <endpoint>/cleanup. May be empty only when both present_url and cleanup_url are set."},
+            "present_url":{"type":["string","null"],"default":null},
+            "cleanup_url":{"type":["string","null"],"default":null},
+            "auth_header":{"type":["string","null"],"default":null,"description":"Header carrying auth_token; defaults to Authorization when auth_token is set."},
+            "auth_token":{"type":["string","null"],"minLength":1,"format":"password","default":null},
+            "username":{"type":["string","null"],"default":null},
+            "password":{"type":["string","null"],"minLength":1,"format":"password","default":null},
+            "headers":{"type":"object","additionalProperties":{"type":"string","format":"password"},"default":{}},
+            "allow_insecure_http":{"type":"boolean","default":false},
+            "allow_private_ips":{"type":"boolean","default":true,"description":"Link-local metadata ranges remain blocked regardless."},
+            "timeout":{"$ref":"#/$defs/ConfigDuration","default":"15s"}
+        }
+    }));
+    providers.push(json!({
+        "type":"object","additionalProperties":false,"required":["provider","program"],
+        "properties":{
+            "provider":{"const":"exec"},
+            "propagation_delay":{"$ref":"#/$defs/ConfigDuration","default":"5s"},
+            "ttl":{"type":"integer","minimum":0,"maximum":4_294_967_295_u64,"default":60},
+            "program":{"type":"string","minLength":1,"description":"Program executed directly, never through a shell."},
+            "args":{"type":"array","items":{"type":"string"},"default":[],"description":"Static prefix args before action, fqdn, and value."},
+            "timeout":{"$ref":"#/$defs/ConfigDuration","default":"30s"},
+            "env_allowlist":{"type":"array","items":{"type":"string"},"default":[],"description":"Only these parent env vars are copied to the child."},
+            "env":{"type":"object","additionalProperties":{"type":"string","format":"password"},"default":{}}
+        }
+    }));
     json!({"description":"DNS-01 provider credentials (always redacted in API responses), TTL and propagation delay. Explicit zones are recommended for multi-label public suffixes.","oneOf":providers})
 }
 
