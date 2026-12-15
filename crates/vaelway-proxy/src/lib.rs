@@ -7,6 +7,7 @@ mod framing;
 pub mod health;
 pub mod l4;
 pub mod l7;
+mod mirror;
 pub mod proxy_protocol;
 mod static_files;
 

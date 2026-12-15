@@ -42,6 +42,7 @@ pub(crate) struct ActiveGeneration {
     pub(crate) router: CompiledRouter,
     pub(crate) health: Arc<HealthRegistry>,
     pub(crate) clients: crate::l7::ClientPool,
+    pub(crate) mirrors: crate::mirror::MirrorDispatcher,
     pub(crate) l4_tls: tokio::sync::OnceCell<TlsAcceptor>,
     pub(crate) postgres_tls: tokio::sync::OnceCell<TlsAcceptor>,
     l7_tls: tokio::sync::OnceCell<TlsAcceptor>,
@@ -55,11 +56,13 @@ impl ActiveGeneration {
         health: Arc<HealthRegistry>,
     ) -> Self {
         let clients = crate::l7::ClientPool::new(&snapshot);
+        let mirrors = crate::mirror::MirrorDispatcher::new(&snapshot);
         Self {
             snapshot,
             router,
             health,
             clients,
+            mirrors,
             l4_tls: tokio::sync::OnceCell::new(),
             postgres_tls: tokio::sync::OnceCell::new(),
             l7_tls: tokio::sync::OnceCell::new(),

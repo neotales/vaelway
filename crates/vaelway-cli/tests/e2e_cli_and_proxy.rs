@@ -1470,6 +1470,73 @@ fn cli_explain_includes_cors_policy() {
 }
 
 #[test]
+fn cli_explain_includes_mirror_policy() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("mirror.json"),
+        serde_json::json!({
+            "services": {
+                "app": {
+                    "slots": {
+                        "blue": {"weight": 100, "upstreams": [{"address": "127.0.0.1:9000"}]},
+                        "green": {"weight": 0, "upstreams": [{"address": "127.0.0.1:9001"}]}
+                    }
+                }
+            },
+            "routes": {
+                "api": {
+                    "hosts": ["api.example.com"],
+                    "paths": ["/api"],
+                    "service": "app",
+                    "mirror": {
+                        "service": "app",
+                        "slot": "green",
+                        "percentage": 25.0,
+                        "timeout": "500ms",
+                        "max_body_bytes": "64kib",
+                        "max_in_flight": 8,
+                        "strip_headers": ["Authorization", "Cookie"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let args = [
+        "explain",
+        "-c",
+        "mirror.json",
+        "--host",
+        "api.example.com",
+        "--path",
+        "/api",
+    ];
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    let explain = parsed(&cli(dir.path(), &json_args), 0);
+    assert_eq!(explain["matched_route"], "api", "{explain}");
+    assert_eq!(explain["mirror"]["service"], "app");
+    assert_eq!(explain["mirror"]["slot"], "green");
+    assert_eq!(explain["mirror"]["percentage"], 25.0);
+    assert_eq!(explain["mirror"]["timeout"], "500ms");
+    assert_eq!(explain["mirror"]["max_body_bytes"], "64kib");
+    assert_eq!(explain["mirror"]["max_in_flight"], 8);
+    assert_eq!(
+        explain["mirror"]["strip_headers"],
+        serde_json::json!(["Authorization", "Cookie"])
+    );
+    assert_eq!(explain["middleware"]["mirror"]["service"], "app");
+
+    let human = cli(dir.path(), &args);
+    assert!(human.status.success());
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(stdout.contains("mirror:"), "{stdout}");
+    assert!(stdout.contains("green"), "{stdout}");
+}
+
+#[test]
 fn cli_explain_and_doctor_support_file_server() {
     let dir = TempDir::new().unwrap();
     let static_root = dir.path().join("public");

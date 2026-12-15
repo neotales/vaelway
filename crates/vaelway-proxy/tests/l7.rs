@@ -18,10 +18,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use vaelway_core::config::{
     CircuitBreakerConfig, CompressionConfig, CorsConfig, FileServerConfig, HttpRouteConfig,
-    IpFilterConfig, IpListConfig, JwtAuthConfig, ListenerProtocol, PathRewriteConfig,
-    ProxyProtocolInboundConfig, ProxyProtocolVersion, RateLimitConfig, RetryConfig,
-    SecurityHeadersConfig, SlotConfig, SlotPinningConfig, UpstreamConfig, UpstreamProtocol,
-    UpstreamTlsConfig,
+    IpFilterConfig, IpListConfig, JwtAuthConfig, ListenerProtocol, PassiveHealthConfig,
+    PathRewriteConfig, ProxyProtocolInboundConfig, ProxyProtocolVersion, RateLimitConfig,
+    RetryConfig, SecurityHeadersConfig, SlotConfig, SlotPinningConfig, TrafficMirrorConfig,
+    UpstreamConfig, UpstreamProtocol, UpstreamTlsConfig,
 };
 use vaelway_core::ip_lists::IpListSourceKind;
 use vaelway_core::traits::ProxyStatusProvider;
@@ -2463,4 +2463,361 @@ async fn file_server_dynamic_compression_precompressed_and_range_gates() {
     assert!(!res.headers().contains_key("content-encoding"));
 
     proxy.shutdown().await;
+}
+
+/// Recording shadow backend: captures (headers, body) after an optional
+/// delay, increments `entered` on handler entry, and replies `status`.
+async fn shadow_backend(
+    status: StatusCode,
+    delay: Duration,
+) -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<()>,
+    Arc<std::sync::Mutex<Vec<(BTreeMap<String, String>, String)>>>,
+    Arc<AtomicUsize>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let entered = Arc::new(AtomicUsize::new(0));
+    let rec = recorded.clone();
+    let ent = entered.clone();
+    let backend = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let rec = rec.clone();
+            let ent = ent.clone();
+            async move {
+                ent.fetch_add(1, Ordering::Relaxed);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let headers: BTreeMap<_, _> = request
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_owned()))
+                    .collect();
+                let body = axum::body::to_bytes(request.into_body(), 10_000_000)
+                    .await
+                    .unwrap_or_default();
+                rec.lock()
+                    .unwrap()
+                    .push((headers, String::from_utf8_lossy(&body).into_owned()));
+                (status, "shadow")
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    (address, backend, recorded, entered)
+}
+
+async fn wait_until(mut check: impl FnMut() -> bool, what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !check() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn mirror_config(service: &str, slot: Option<&str>) -> TrafficMirrorConfig {
+    TrafficMirrorConfig {
+        service: service.to_owned(),
+        slot: slot.map(str::to_owned),
+        ..TrafficMirrorConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn mirror_to_weight_zero_slot_strips_headers_and_never_mutates_counters() {
+    let (primary_addr, primary) = common::backend().await;
+    let (shadow_addr, shadow, recorded, _entered) =
+        shadow_backend(StatusCode::INTERNAL_SERVER_ERROR, Duration::ZERO).await;
+    let mut config = common::config(primary_addr);
+    let service = config.services.get_mut("app").unwrap();
+    service.upstreams.clear();
+    service.circuit_breaker = Some(CircuitBreakerConfig {
+        failure_threshold: 1,
+        break_duration: Duration::from_secs(60).into(),
+    });
+    service.passive_health = Some(PassiveHealthConfig {
+        consecutive_failures: 1,
+        eject_duration: Duration::from_secs(60).into(),
+    });
+    service.slots = BTreeMap::from([
+        (
+            "blue".into(),
+            SlotConfig {
+                weight: 100,
+                upstreams: vec![UpstreamConfig {
+                    address: primary_addr.to_string(),
+                    ..UpstreamConfig::default()
+                }],
+            },
+        ),
+        (
+            "green".into(),
+            SlotConfig {
+                weight: 0,
+                upstreams: vec![UpstreamConfig {
+                    address: shadow_addr.to_string(),
+                    ..UpstreamConfig::default()
+                }],
+            },
+        ),
+    ]);
+    let route = config.routes.get_mut("app").unwrap();
+    let mut mirror = mirror_config("app", Some("green"));
+    mirror.strip_headers = vec!["Authorization".into(), "Cookie".into()];
+    route.mirror = Some(mirror);
+    let proxy = common::Running::new(config).await;
+    proxy.engine.outcomes.register_window("app", "blue", 1);
+    proxy.engine.outcomes.register_window("app", "green", 1);
+
+    let client = reqwest::Client::new();
+    let response = client
+        .post(proxy.url("/"))
+        .header("authorization", "Bearer secret-token")
+        .header("cookie", "session=secret")
+        .header("x-keep", "yes")
+        .body("hello-shadow")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let primary_body = response.text().await.unwrap();
+    assert!(primary_body.contains("hello-shadow"), "{primary_body}");
+
+    wait_until(
+        || !recorded.lock().unwrap().is_empty(),
+        "shadow request to green slot",
+    )
+    .await;
+    let (headers, body) = recorded.lock().unwrap()[0].clone();
+    assert_eq!(
+        headers.get("x-vaelway-mirrored").map(String::as_str),
+        Some("true")
+    );
+    assert!(!headers.contains_key("authorization"), "{headers:?}");
+    assert!(!headers.contains_key("cookie"), "{headers:?}");
+    assert_eq!(headers.get("x-keep").map(String::as_str), Some("yes"));
+    assert_eq!(body, "hello-shadow");
+
+    // Let the shadow 500 path settle, then prove neither the deploy
+    // counters nor breaker/passive-health state were mutated by mirroring.
+    wait_until(
+        || {
+            proxy
+                .engine
+                .outcomes
+                .snapshot_counts("app", "blue", 1)
+                .is_some_and(|c| c.total_requests >= 1)
+        },
+        "primary blue outcome recorded",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let green = proxy
+        .engine
+        .outcomes
+        .snapshot_counts("app", "green", 1)
+        .expect("green window registered");
+    assert_eq!(green.total_requests, 0, "{green:?}");
+    assert_eq!(green.error_5xx, 0, "{green:?}");
+    assert_eq!(green.consecutive_failures, 0, "{green:?}");
+    for slot in &proxy.engine.health.reports()[0].slots {
+        for upstream in &slot.upstreams {
+            assert_eq!(upstream.consecutive_failures, 0, "{slot:?}");
+            assert_eq!(upstream.circuit_state, "closed", "{slot:?}");
+        }
+    }
+    proxy.shutdown().await;
+    primary.abort();
+    shadow.abort();
+}
+
+#[tokio::test]
+async fn mirror_slow_shadow_adds_no_primary_latency() {
+    let (primary_addr, primary) = common::backend().await;
+    let (shadow_addr, shadow, _recorded, entered) =
+        shadow_backend(StatusCode::OK, Duration::from_secs(3)).await;
+    let mut config = common::config(primary_addr);
+    config.services.insert(
+        "shadow".into(),
+        vaelway_core::config::ServiceConfig {
+            upstreams: vec![UpstreamConfig {
+                address: shadow_addr.to_string(),
+                ..UpstreamConfig::default()
+            }],
+            ..vaelway_core::config::ServiceConfig::default()
+        },
+    );
+    let mut mirror = mirror_config("shadow", None);
+    mirror.timeout = Duration::from_millis(500).into();
+    config.routes.get_mut("app").unwrap().mirror = Some(mirror);
+    let proxy = common::Running::new(config).await;
+
+    let client = reqwest::Client::new();
+    let started = std::time::Instant::now();
+    let response = client.get(proxy.url("/")).send().await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(response.status(), 200);
+    let _ = response.text().await.unwrap();
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "primary took {elapsed:?}"
+    );
+
+    // The shadow was attempted (and timed out in the background) without
+    // delaying the primary response above.
+    wait_until(|| entered.load(Ordering::Relaxed) >= 1, "shadow entered").await;
+    proxy.shutdown().await;
+    primary.abort();
+    shadow.abort();
+}
+
+#[tokio::test]
+async fn mirror_max_in_flight_drops_excess_without_hanging_primary() {
+    let (primary_addr, primary) = common::backend().await;
+    let (shadow_addr, shadow, _recorded, entered) =
+        shadow_backend(StatusCode::OK, Duration::from_millis(800)).await;
+    let mut config = common::config(primary_addr);
+    config.services.insert(
+        "shadow".into(),
+        vaelway_core::config::ServiceConfig {
+            upstreams: vec![UpstreamConfig {
+                address: shadow_addr.to_string(),
+                ..UpstreamConfig::default()
+            }],
+            ..vaelway_core::config::ServiceConfig::default()
+        },
+    );
+    let mut mirror = mirror_config("shadow", None);
+    mirror.max_in_flight = 1;
+    mirror.timeout = Duration::from_secs(5).into();
+    config.routes.get_mut("app").unwrap().mirror = Some(mirror);
+    let proxy = common::Running::new(config).await;
+
+    let client = reqwest::Client::new();
+    assert_eq!(
+        client.get(proxy.url("/")).send().await.unwrap().status(),
+        200
+    );
+    wait_until(
+        || entered.load(Ordering::Relaxed) >= 1,
+        "first shadow entered",
+    )
+    .await;
+    // Permit is held by the slow shadow; excess primaries still succeed.
+    for _ in 0..3 {
+        assert_eq!(
+            client.get(proxy.url("/")).send().await.unwrap().status(),
+            200
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(entered.load(Ordering::Relaxed), 1);
+    proxy.shutdown().await;
+    primary.abort();
+    shadow.abort();
+}
+
+#[tokio::test]
+async fn mirror_oversized_and_percentage_and_buffered_paths() {
+    let (primary_addr, primary) = common::backend().await;
+    let (shadow_addr, shadow, recorded, _entered) =
+        shadow_backend(StatusCode::OK, Duration::ZERO).await;
+    let mut config = common::config(primary_addr);
+    config.services.insert(
+        "shadow".into(),
+        vaelway_core::config::ServiceConfig {
+            upstreams: vec![UpstreamConfig {
+                address: shadow_addr.to_string(),
+                ..UpstreamConfig::default()
+            }],
+            ..vaelway_core::config::ServiceConfig::default()
+        },
+    );
+    let mut mirror = mirror_config("shadow", None);
+    mirror.max_body_bytes = 4.into();
+    config.routes.get_mut("app").unwrap().mirror = Some(mirror.clone());
+    let proxy = common::Running::new(config.clone()).await;
+    let client = reqwest::Client::new();
+
+    // Oversized streaming body: primary succeeds, shadow copy dropped whole.
+    let response = client
+        .post(proxy.url("/"))
+        .body("12345678")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.text().await.unwrap().contains("12345678"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(recorded.lock().unwrap().is_empty());
+
+    // Small streaming body at 100% is mirrored intact.
+    let response = client
+        .post(proxy.url("/"))
+        .body("abc")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let _ = response.text().await.unwrap();
+    wait_until(|| !recorded.lock().unwrap().is_empty(), "small shadow body").await;
+    assert_eq!(recorded.lock().unwrap()[0].1, "abc");
+
+    // percentage = 0 sends nothing.
+    config
+        .routes
+        .get_mut("app")
+        .unwrap()
+        .mirror
+        .as_mut()
+        .unwrap()
+        .percentage = 0.0;
+    proxy
+        .engine
+        .apply_snapshot(common::snapshot(config.clone(), 2))
+        .unwrap();
+    let response = client
+        .post(proxy.url("/"))
+        .body("abc")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let _ = response.text().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // Buffered (retryable PUT) body at 100% is mirrored intact.
+    let route = config.routes.get_mut("app").unwrap();
+    route.mirror.as_mut().unwrap().percentage = 100.0;
+    route.mirror.as_mut().unwrap().max_body_bytes = 64.into();
+    route.retry = Some(RetryConfig::default());
+    proxy
+        .engine
+        .apply_snapshot(common::snapshot(config, 3))
+        .unwrap();
+    let response = client
+        .put(proxy.url("/"))
+        .body("buffered-body")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let _ = response.text().await.unwrap();
+    wait_until(
+        || recorded.lock().unwrap().len() >= 2,
+        "buffered shadow body",
+    )
+    .await;
+    assert_eq!(recorded.lock().unwrap()[1].1, "buffered-body");
+
+    proxy.shutdown().await;
+    primary.abort();
+    shadow.abort();
 }

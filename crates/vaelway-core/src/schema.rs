@@ -182,11 +182,16 @@ fn schema_defs_scalars_and_listeners() -> Value {
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "declarative schema document")]
 fn schema_defs_routes() -> Value {
     let mut defs = serde_json::Map::new();
     defs.insert("FileServerConfig".to_owned(), schema_def_file_server());
     defs.insert("CorsConfig".to_owned(), schema_def_cors());
     defs.insert("CompressionConfig".to_owned(), schema_def_compression());
+    defs.insert(
+        "TrafficMirrorConfig".to_owned(),
+        schema_def_traffic_mirror(),
+    );
     defs.insert(
         "CompressionAlgorithm".to_owned(),
         json!({"type": "string", "enum": ["zstd", "br", "gzip"], "description": "Dynamic compression algorithm (`brotli` accepted as alias for `br`)."}),
@@ -230,6 +235,7 @@ fn schema_defs_routes() -> Value {
                 "security_headers": { "oneOf": [{ "$ref": "#/$defs/SecurityHeadersConfig" }, { "type": "null" }], "default": null },
                 "cors": { "oneOf": [{ "$ref": "#/$defs/CorsConfig" }, { "type": "null" }], "default": null },
                 "compression": { "oneOf": [{ "$ref": "#/$defs/CompressionConfig" }, { "type": "null" }], "default": null },
+                "mirror": { "oneOf": [{ "$ref": "#/$defs/TrafficMirrorConfig" }, { "type": "null" }], "default": null, "description": "Bounded async traffic mirroring; only valid on service routes." },
                 "request_headers": { "$ref": "#/$defs/HeaderMutationConfig" },
                 "response_headers": { "$ref": "#/$defs/HeaderMutationConfig" },
                 "websocket": { "type": "boolean", "default": true }
@@ -530,6 +536,23 @@ fn schema_def_compression() -> Value {
             "brotli_quality": { "type": "integer", "minimum": 0, "maximum": 11, "default": 4 },
             "zstd_level": { "$ref": "#/$defs/ZstdLevel", "default": "fastest" },
             "exclude_content_types": { "type": "array", "items": { "type": "string" }, "default": [] }
+        }
+    })
+}
+
+fn schema_def_traffic_mirror() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["service"],
+        "properties": {
+            "service": { "type": "string", "minLength": 1, "description": "Target service name; may equal the route service to shadow a staged weight-0 slot." },
+            "slot": { "type": ["string", "null"], "default": null, "description": "Optional explicit slot (weight 0 allowed)." },
+            "percentage": { "type": "number", "minimum": 0.0, "maximum": 100.0, "default": 100.0 },
+            "timeout": { "$ref": "#/$defs/ConfigDuration", "default": "2s" },
+            "max_body_bytes": { "$ref": "#/$defs/ConfigByteSize", "default": "1mib", "description": "0 means headers-only mirroring with an empty body." },
+            "max_in_flight": { "type": "integer", "minimum": 1, "maximum": 65536, "default": 256 },
+            "strip_headers": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Header names stripped case-insensitively from mirrored requests." }
         }
     })
 }

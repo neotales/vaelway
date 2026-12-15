@@ -485,6 +485,11 @@ pub struct HttpRouteConfig {
     /// `None` inherits [`GlobalSecurityConfig::compression`]; when both are
     /// `None`, dynamic compression is off.
     pub compression: Option<CompressionConfig>,
+    /// Optional bounded async traffic mirroring to a shadow service or slot.
+    ///
+    /// Hot-reloadable; `None` (the default) disables mirroring. Only valid on
+    /// `service` routes.
+    pub mirror: Option<TrafficMirrorConfig>,
     /// Upstream request header mutations.
     pub request_headers: HeaderMutationConfig,
     /// Client response header mutations.
@@ -516,6 +521,7 @@ impl Default for HttpRouteConfig {
             security_headers: None,
             cors: None,
             compression: None,
+            mirror: None,
             request_headers: HeaderMutationConfig::default(),
             response_headers: HeaderMutationConfig::default(),
             websocket: true,
@@ -1397,6 +1403,49 @@ impl Default for CompressionConfig {
             brotli_quality: 4,
             zstd_level: ZstdLevel::Fastest,
             exclude_content_types: Vec::new(),
+        }
+    }
+}
+
+/// Bounded asynchronous traffic mirroring (shadowing) to a shadow service or slot.
+///
+/// Mirrored requests are fire-and-forget copies of live traffic: they never
+/// delay or fail the primary request, never mutate primary deployment,
+/// circuit-breaker, or passive-health counters, and never buffer unbounded
+/// bodies. `service` may equal the route's own `service` when `slot` targets
+/// a staged slot at weight `0`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrafficMirrorConfig {
+    /// Target service name (may equal the route's `service` for staged slots).
+    pub service: String,
+    /// Optional explicit slot name (e.g. `"green"` at weight `0`).
+    pub slot: Option<String>,
+    /// Sampling percentage (`0.0..=100.0`, default `100.0`).
+    pub percentage: f64,
+    /// Per-request shadow send timeout (default `2s`, must be `> 0`).
+    pub timeout: ConfigDuration,
+    /// Maximum mirrored body bytes (default `1 MiB`); `0` means headers-only
+    /// mirroring with an empty body. Never unbounded.
+    pub max_body_bytes: ConfigByteSize,
+    /// Maximum concurrent in-flight mirrored requests (default `256`,
+    /// validated `1..=65_536`); excess requests are dropped, never queued.
+    pub max_in_flight: usize,
+    /// Header names stripped (case-insensitively) from mirrored requests
+    /// (default empty, e.g. `["Authorization", "Cookie"]`).
+    pub strip_headers: Vec<String>,
+}
+
+impl Default for TrafficMirrorConfig {
+    fn default() -> Self {
+        Self {
+            service: String::new(),
+            slot: None,
+            percentage: 100.0,
+            timeout: ConfigDuration::from_secs(2),
+            max_body_bytes: ConfigByteSize::from_bytes(1024 * 1024),
+            max_in_flight: 256,
+            strip_headers: Vec::new(),
         }
     }
 }
@@ -2900,6 +2949,86 @@ fn validate_routes(
         }
         if let Some(compression) = &route.compression {
             validate_compression_policy(&format!("routes.{name}.compression"), compression, issues);
+        }
+        if let Some(mirror) = &route.mirror {
+            validate_traffic_mirror(
+                &format!("routes.{name}.mirror"),
+                route,
+                mirror,
+                services,
+                issues,
+            );
+        }
+    }
+}
+
+/// Validates a [`TrafficMirrorConfig`] on a route, pushing any issues under `base_path`.
+pub fn validate_traffic_mirror(
+    base_path: &str,
+    route: &HttpRouteConfig,
+    mirror: &TrafficMirrorConfig,
+    services: &BTreeMap<String, ServiceConfig>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if route.service.is_empty() {
+        issues.push(ValidationIssue::new(
+            base_path.to_owned(),
+            "mirror only applies to service routes, not respond/redirect/file_server routes",
+        ));
+    }
+    match services.get(&mirror.service) {
+        None => {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.service"),
+                format!("mirror service '{}' does not exist", mirror.service),
+            ));
+        }
+        Some(svc) => {
+            if let Some(slot) = &mirror.slot {
+                // Services with no explicit slots compile to an implicit
+                // "default" slot; otherwise the named slot must exist
+                // (weight 0 staged slots are explicitly allowed).
+                let exists = if svc.slots.is_empty() {
+                    slot == "default"
+                } else {
+                    svc.slots.contains_key(slot)
+                };
+                if !exists {
+                    issues.push(ValidationIssue::new(
+                        format!("{base_path}.slot"),
+                        format!(
+                            "mirror slot '{slot}' does not exist on service '{}'",
+                            mirror.service
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    if !mirror.percentage.is_finite() || !(0.0..=100.0).contains(&mirror.percentage) {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.percentage"),
+            "mirror percentage must be finite and in [0.0, 100.0]",
+        ));
+    }
+    if mirror.timeout.as_duration().is_zero() {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.timeout"),
+            "mirror timeout must be > 0",
+        ));
+    }
+    if !(1..=65_536).contains(&mirror.max_in_flight) {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.max_in_flight"),
+            "mirror max_in_flight must be in 1..=65536",
+        ));
+    }
+    for (idx, header) in mirror.strip_headers.iter().enumerate() {
+        if !is_valid_http_header_name(header) {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.strip_headers[{idx}]"),
+                format!("invalid HTTP header name '{header}'"),
+            ));
         }
     }
 }

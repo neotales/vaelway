@@ -13,7 +13,7 @@ use crate::config::{
     LbAlgorithm, ListenerProtocol, PassiveHealthConfig, PathRewriteConfig,
     ProxyProtocolInboundConfig, ProxyProtocolVersion, RateLimitConfig, RetryConfig,
     RouteTimeoutsConfig, SecurityHeadersConfig, SlotPinningConfig, TcpHealthCheckConfig,
-    TcpTlsMode, UpstreamProtocol, UpstreamTlsConfig, VaelwayConfig,
+    TcpTlsMode, TrafficMirrorConfig, UpstreamProtocol, UpstreamTlsConfig, VaelwayConfig,
 };
 use crate::error::{VaelwayError, ValidationIssue};
 
@@ -177,6 +177,8 @@ pub struct CompiledRoute {
     pub cors: Option<CorsConfig>,
     /// Optional per-route dynamic compression policy.
     pub compression: Option<CompressionConfig>,
+    /// Optional bounded async traffic mirroring policy (hot-reloadable).
+    pub mirror: Option<TrafficMirrorConfig>,
     /// Upstream request header mutations.
     pub request_headers: HeaderMutationConfig,
     /// Client response header mutations.
@@ -452,6 +454,7 @@ fn compile_http_hosts(config: &VaelwayConfig) -> Result<CompiledHttpHosts, Vaelw
             security_headers: route.security_headers.clone(),
             cors: route.cors.clone(),
             compression: route.compression.clone(),
+            mirror: route.mirror.clone(),
             request_headers: route.request_headers.clone(),
             response_headers: route.response_headers.clone(),
             websocket: route.websocket,

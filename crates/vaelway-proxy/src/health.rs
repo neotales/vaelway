@@ -526,6 +526,65 @@ impl HealthRegistry {
         self.select(name, "tcp", 0, lb, ip, false)
     }
 
+    /// Selects a mirror (shadow) endpoint without recording any outcome,
+    /// reserving connections, or mutating breaker/passive-health counters.
+    ///
+    /// With an explicit `slot`, only that slot is considered (even at weight
+    /// `0`); without one, weight-positive (active) slots are considered
+    /// first. Healthy endpoints win; if none are healthy, any endpoint in
+    /// scope is used as a fallback. Returns `(slot, address)`.
+    pub(crate) fn select_mirror_upstream(
+        &self,
+        service: &CompiledService,
+        slot: Option<&str>,
+        ip: IpAddr,
+    ) -> Option<(String, String)> {
+        let pools = self.pools.load();
+        let _ = ip;
+        let pick = |candidates: &[Arc<UpstreamPoolState>]| -> Option<String> {
+            let healthy: Vec<Arc<UpstreamPoolState>> =
+                candidates.iter().filter(|s| s.healthy()).cloned().collect();
+            let pool: Vec<Arc<UpstreamPoolState>> = if healthy.is_empty() {
+                candidates.to_vec()
+            } else {
+                healthy
+            };
+            let total = pool.len();
+            if total == 0 {
+                return None;
+            }
+            let cursor = self.cursor.fetch_add(1, Ordering::Relaxed);
+            Some(pool[cursor % total].target.address.clone())
+        };
+        if let Some(slot_name) = slot {
+            let candidates = pools.get(&(service.name.clone(), slot_name.to_owned()))?;
+            if candidates.is_empty() {
+                return None;
+            }
+            return pick(candidates).map(|address| (slot_name.to_owned(), address));
+        }
+        // Active (weight > 0) slots first; fall back to any slot.
+        let active: Vec<&str> = service
+            .slots
+            .values()
+            .filter(|s| s.weight > 0)
+            .map(|s| s.name.as_str())
+            .collect();
+        let scoped: Vec<&str> = if active.is_empty() {
+            service.slots.keys().map(String::as_str).collect()
+        } else {
+            active
+        };
+        for slot_name in scoped {
+            if let Some(candidates) = pools.get(&(service.name.clone(), slot_name.to_owned()))
+                && let Some(address) = pick(candidates)
+            {
+                return Some((slot_name.to_owned(), address));
+            }
+        }
+        None
+    }
+
     /// Detailed health reports for the status provider.
     pub fn reports(&self) -> Vec<ServiceHealthReport> {
         let snapshot = self.snapshot.load();

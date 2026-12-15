@@ -32,8 +32,8 @@ mod tests {
         CorsConfig, DashboardConfig, DockerProviderConfig, FileServerConfig, GlobalSecurityConfig,
         HttpRouteConfig, IpFilterConfig, IpListConfig, ListenerConfig, ListenerProtocol,
         ObservabilityConfig, ServiceConfig, SlotConfig, StaticRedirectConfig, StaticResponseConfig,
-        TcpServiceConfig, TlsConfig, TrustedProxyAuthConfig, UpstreamConfig, VaelwayConfig,
-        normalize_http_path,
+        TcpServiceConfig, TlsConfig, TrafficMirrorConfig, TrustedProxyAuthConfig, UpstreamConfig,
+        VaelwayConfig, normalize_http_path,
     };
     use crate::error::VaelwayError;
     use crate::schema::vaelway_config_json_schema;
@@ -172,6 +172,82 @@ mod tests {
         let issues = bad.validate().expect_err("should fail validation");
         assert!(issues.iter().any(|i| i.path == "version"));
         assert!(issues.iter().any(|i| i.path == "routes.api_route.service"));
+    }
+
+    #[test]
+    fn mirror_validation_enforces_service_slot_and_bounds() {
+        let mut cfg = minimal_valid_config();
+        let svc = cfg.services.get_mut("api").unwrap();
+        svc.upstreams.clear();
+        svc.slots.insert(
+            "blue".to_owned(),
+            SlotConfig {
+                weight: 100,
+                upstreams: vec![UpstreamConfig {
+                    address: "127.0.0.1:9001".to_owned(),
+                    weight: 1,
+                    max_conns: None,
+                }],
+            },
+        );
+        svc.slots.insert(
+            "green".to_owned(),
+            SlotConfig {
+                weight: 0,
+                upstreams: vec![UpstreamConfig {
+                    address: "127.0.0.1:9002".to_owned(),
+                    weight: 1,
+                    max_conns: None,
+                }],
+            },
+        );
+        let mirror = TrafficMirrorConfig {
+            service: "api".to_owned(),
+            slot: Some("green".to_owned()),
+            strip_headers: vec!["Authorization".to_owned(), "Cookie".to_owned()],
+            ..TrafficMirrorConfig::default()
+        };
+        cfg.routes.get_mut("api_route").unwrap().mirror = Some(mirror.clone());
+        // A weight-0 staged slot is explicitly accepted.
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+
+        let rejected = |mutate: &dyn Fn(&mut TrafficMirrorConfig)| {
+            let mut bad = cfg.clone();
+            mutate(
+                bad.routes
+                    .get_mut("api_route")
+                    .unwrap()
+                    .mirror
+                    .as_mut()
+                    .unwrap(),
+            );
+            bad.validate().is_err()
+        };
+        assert!(rejected(&|m| m.service = "missing".to_owned()));
+        assert!(rejected(&|m| m.slot = Some("purple".to_owned())));
+        assert!(rejected(&|m| m.percentage = f64::NAN));
+        assert!(rejected(&|m| m.percentage = -1.0));
+        assert!(rejected(&|m| m.percentage = 101.0));
+        assert!(rejected(&|m| m.max_in_flight = 0));
+        assert!(rejected(&|m| m.max_in_flight = 65_537));
+        assert!(rejected(&|m| m.timeout = ConfigDuration::from_millis(0)));
+        assert!(rejected(&|m| {
+            m.strip_headers = vec!["Bad Header".to_owned()];
+        }));
+        assert!(rejected(&|m| m.strip_headers = vec![String::new()]));
+
+        // Mirror on a non-service (respond) route is rejected.
+        let mut edge = cfg.clone();
+        let mut route = HttpRouteConfig::for_service("");
+        route.service = String::new();
+        route.respond = Some(StaticResponseConfig::default());
+        route.mirror = Some(mirror);
+        edge.routes.insert("edge".to_owned(), route);
+        let issues = edge.validate().expect_err("respond mirror must fail");
+        assert!(
+            issues.iter().any(|i| i.path == "routes.edge.mirror"),
+            "{issues:?}"
+        );
     }
 
     #[test]

@@ -44,7 +44,7 @@ use crate::rate_limit::BoundedRateLimitStore;
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
 
-fn full(bytes: impl Into<Bytes>) -> ProxyBody {
+pub(crate) fn full(bytes: impl Into<Bytes>) -> ProxyBody {
     Full::new(bytes.into())
         .map_err(|never| match never {})
         .boxed_unsync()
@@ -494,7 +494,7 @@ impl ClientPool {
         }
     }
 
-    async fn send(
+    pub(crate) async fn send(
         &self,
         service: &CompiledService,
         address: &str,
@@ -1603,7 +1603,7 @@ async fn dispatch_post_cors(
         )
         .unwrap_or(usize::MAX)
     });
-    let Ok((buffered, streaming)) = prepare_body(body, cap).await else {
+    let Ok((buffered, mut streaming)) = prepare_body(body, cap).await else {
         completion.entry.status = 413;
         return Ok(recorded(response(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1612,6 +1612,49 @@ async fn dispatch_post_cors(
     };
     if buffered.is_none() {
         retry = None;
+    }
+    // Step 4j: traffic mirroring. Never blocks or fails the primary request:
+    // sampling + a non-blocking permit happen before any mirror bytes are
+    // buffered; WebSocket upgrades are never mirrored.
+    if !upgrade && let Some(mirror_cfg) = &route.mirror {
+        let ctx = crate::mirror::MirrorContext::new(
+            generation.clone(),
+            mirror_cfg.clone(),
+            parts.method.clone(),
+            rewritten.clone(),
+            crate::mirror::sanitized_headers(&parts.headers, &mirror_cfg.strip_headers),
+            host.clone(),
+            normalize_ip(ip),
+            (peer, local_dst),
+        );
+        if let Some((ctx, permit)) = generation.mirrors.try_begin(route, ctx) {
+            let max = mirror_cfg.max_body_bytes.as_u64();
+            if max == 0 {
+                crate::mirror::spawn_mirror(ctx, Bytes::new(), permit);
+            } else if let Some((bytes, _trailers)) = &buffered {
+                if bytes.len() as u64 <= max {
+                    crate::mirror::spawn_mirror(ctx, bytes.clone(), permit);
+                } else {
+                    metrics::counter!(
+                        "vaelway_mirror_dropped_total",
+                        "service" => mirror_cfg.service.clone(),
+                        "reason" => "body_too_large"
+                    )
+                    .increment(1);
+                }
+            } else if let Some(stream_body) = streaming.take() {
+                streaming = Some(
+                    crate::mirror::MirrorTeeBody::new(
+                        stream_body,
+                        ctx,
+                        permit,
+                        usize::try_from(max).unwrap_or(usize::MAX),
+                    )
+                    .boxed_unsync(),
+                );
+            }
+            // If neither buffered nor streaming exists, the permit drops here.
+        }
     }
     let streaming = Mutex::new(streaming);
     let attempts = retry.map_or(1, |r| r.max_attempts);

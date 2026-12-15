@@ -136,7 +136,7 @@ fn explain(config: VaelwayConfig, request: &Explain, origin: &str) -> Result<Val
         "raw_path": request.path, "normalized_path": path,
         "host_bucket": bucket.host_pattern, "candidates": candidates,
         "matched_route": Value::Null, "priority": Value::Null, "rewritten_path": path,
-        "middleware": Value::Null, "service": Value::Null,
+        "middleware": Value::Null, "service": Value::Null, "mirror": Value::Null,
         "slot_weights": {}, "effective_slot": Value::Null, "upstreams": [],
         "selection_note": "No route matched."
     });
@@ -160,8 +160,10 @@ fn explain(config: VaelwayConfig, request: &Explain, origin: &str) -> Result<Val
             "forward_auth": route.forward_auth,
             "security_headers": route.security_headers, "cors": route.cors, "retry": route.retry,
             "compression": route.compression.as_ref().or(snapshot.compression.as_ref()),
+            "mirror": route.mirror,
             "request_headers": route.request_headers, "response_headers": route.response_headers
         });
+        report["mirror"] = json!(route.mirror);
         report["service"] = json!(route.service);
         report["respond"] = json!(route.respond);
         report["redirect"] = json!(route.redirect);
