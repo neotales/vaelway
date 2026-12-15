@@ -17,13 +17,14 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use vaelway_core::config::{
-    CircuitBreakerConfig, IpFilterConfig, IpListConfig, JwtAuthConfig, ListenerProtocol,
-    PathRewriteConfig, ProxyProtocolInboundConfig, ProxyProtocolVersion, RateLimitConfig,
-    RetryConfig, SlotConfig, SlotPinningConfig, UpstreamConfig, UpstreamProtocol,
+    CircuitBreakerConfig, CorsConfig, IpFilterConfig, IpListConfig, JwtAuthConfig,
+    ListenerProtocol, PathRewriteConfig, ProxyProtocolInboundConfig, ProxyProtocolVersion,
+    RateLimitConfig, RetryConfig, SlotConfig, SlotPinningConfig, UpstreamConfig, UpstreamProtocol,
     UpstreamTlsConfig,
 };
 use vaelway_core::ip_lists::IpListSourceKind;
 use vaelway_core::traits::ProxyStatusProvider;
+use vaelway_core::types::ConfigDuration;
 use vaelway_proxy::PrefixedStream;
 use vaelway_proxy::proxy_protocol::{encode_outbound_header, read_inbound_header};
 use vaelway_tls::build_upstream_tls_config;
@@ -1300,4 +1301,242 @@ async fn proxy_protocol_outbound_l7_does_not_pool_across_client_ips() {
     assert_eq!(conn_count.load(Ordering::SeqCst), 2);
     proxy.shutdown().await;
     backend_task.abort();
+}
+
+async fn spawn_cors_test_backend() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = backend_listener.local_addr().unwrap();
+    let backend = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = backend_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let service = service_fn(|_req: Request<hyper::body::Incoming>| async move {
+                    let mut res = Response::new(
+                        Full::new(Bytes::from_static(b"{\"ok\":true}"))
+                            .map_err(|never| match never {})
+                            .boxed_unsync(),
+                    );
+                    res.headers_mut().insert(
+                        http::header::VARY,
+                        http::HeaderValue::from_static("Accept-Encoding"),
+                    );
+                    res.headers_mut().insert(
+                        http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                        http::HeaderValue::from_static("https://stale.example"),
+                    );
+                    Ok::<_, Infallible>(res)
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (address, backend)
+}
+
+fn cors_test_config(address: std::net::SocketAddr, jwks: String) -> vaelway_core::VaelwayConfig {
+    let mut config = common::config(address);
+    config.security.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    let route = config.routes.get_mut("app").unwrap();
+    route.jwt_auth = Some(JwtAuthConfig {
+        jwks_json: Some(jwks),
+        issuer: Some("issuer".into()),
+        audience: Some("api".into()),
+        ..JwtAuthConfig::default()
+    });
+    route.ip_filter = Some(IpFilterConfig {
+        deny: vec!["203.0.113.50/32".parse().unwrap()],
+        ..IpFilterConfig::default()
+    });
+    route.cors = Some(CorsConfig {
+        enabled: true,
+        allow_origins: vec!["https://*.example.com".to_owned()],
+        allow_methods: vec!["GET".to_owned(), "POST".to_owned(), "OPTIONS".to_owned()],
+        allow_headers: vec!["Authorization".to_owned(), "Content-Type".to_owned()],
+        expose_headers: vec!["X-Request-Id".to_owned()],
+        allow_credentials: true,
+        max_age: Some(ConfigDuration::from_secs(3600)),
+        allow_private_network: true,
+    });
+    config
+}
+
+#[tokio::test]
+async fn route_cors_preflight_respects_ip_filter_and_bypasses_jwt_auth() {
+    let (address, backend) = spawn_cors_test_backend().await;
+    let (jwks, _) = signed_token();
+    let proxy = common::Running::new(cors_test_config(address, jwks)).await;
+    let client = reqwest::Client::new();
+
+    // Preflight OPTIONS succeeds with 204 without Authorization header on jwt_auth route.
+    let preflight = client
+        .request(http::Method::OPTIONS, proxy.url("/"))
+        .header("origin", "https://app.example.com")
+        .header("access-control-request-method", "POST")
+        .header(
+            "access-control-request-headers",
+            "authorization, content-type",
+        )
+        .header("access-control-request-private-network", "true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight.headers()["access-control-allow-origin"],
+        "https://app.example.com"
+    );
+    assert_eq!(
+        preflight.headers()["access-control-allow-credentials"],
+        "true"
+    );
+    assert_eq!(preflight.headers()["access-control-max-age"], "3600");
+    assert_eq!(
+        preflight.headers()["access-control-allow-headers"],
+        "Authorization, Content-Type"
+    );
+    assert_eq!(
+        preflight.headers()["access-control-allow-private-network"],
+        "true"
+    );
+    let vary = preflight.headers()["vary"].to_str().unwrap();
+    assert!(vary.contains("Origin"), "{vary}");
+    assert!(vary.contains("Access-Control-Request-Method"), "{vary}");
+    assert!(vary.contains("Access-Control-Request-Headers"), "{vary}");
+
+    // Unlisted origin gets 204 with NO Access-Control-Allow-Origin, preserving Vary: Origin.
+    let unlisted = client
+        .request(http::Method::OPTIONS, proxy.url("/"))
+        .header("origin", "https://evil-example.com")
+        .header("access-control-request-method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlisted.status(), StatusCode::NO_CONTENT);
+    assert!(
+        !unlisted
+            .headers()
+            .contains_key("access-control-allow-origin")
+    );
+    assert!(
+        unlisted.headers()["vary"]
+            .to_str()
+            .unwrap()
+            .contains("Origin")
+    );
+
+    // Denied IP (ip_filter) still returns bare 403 even on preflight OPTIONS.
+    let denied = client
+        .request(http::Method::OPTIONS, proxy.url("/"))
+        .header("x-forwarded-for", "203.0.113.50")
+        .header("origin", "https://app.example.com")
+        .header("access-control-request-method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(!denied.headers().contains_key("access-control-allow-origin"));
+
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn route_cors_non_preflight_applies_to_auth_upstream_and_error_responses() {
+    let (address, backend) = spawn_cors_test_backend().await;
+    let (jwks, token) = signed_token();
+    let config = cors_test_config(address, jwks);
+    let proxy = common::Running::new(config.clone()).await;
+    let client = reqwest::Client::new();
+
+    // Non-preflight 401 (from jwt_auth) includes CORS headers for allowed origin.
+    let unauth = client
+        .get(proxy.url("/"))
+        .header("origin", "https://app.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth.headers()["access-control-allow-origin"],
+        "https://app.example.com"
+    );
+    assert_eq!(
+        unauth.headers()["access-control-expose-headers"],
+        "X-Request-Id"
+    );
+    assert_eq!(unauth.headers()["access-control-allow-credentials"], "true");
+    assert_eq!(unauth.headers()["vary"], "Origin");
+
+    // Non-preflight 200 replaces conflicting upstream CORS header and preserves Vary: Accept-Encoding.
+    let ok = client
+        .get(proxy.url("/"))
+        .header("origin", "https://api.example.com")
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let acao: Vec<_> = ok
+        .headers()
+        .get_all("access-control-allow-origin")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(acao, vec!["https://api.example.com"]);
+    assert_eq!(
+        ok.headers()["access-control-expose-headers"],
+        "X-Request-Id"
+    );
+    assert_eq!(ok.headers()["access-control-allow-credentials"], "true");
+    assert_eq!(ok.headers()["vary"], "Accept-Encoding, Origin");
+
+    // Unlisted origin strips upstream CORS header while preserving Vary.
+    let ok_unlisted = client
+        .get(proxy.url("/"))
+        .header("origin", "https://evil-example.com")
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_unlisted.status(), StatusCode::OK);
+    assert!(
+        !ok_unlisted
+            .headers()
+            .contains_key("access-control-allow-origin")
+    );
+    assert_eq!(ok_unlisted.headers()["vary"], "Accept-Encoding, Origin");
+
+    // Non-preflight 502 (from dead upstream) also includes CORS headers.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let mut dead_cfg = config;
+    dead_cfg.services.get_mut("app").unwrap().upstreams[0].address = dead_addr.to_string();
+    proxy
+        .engine
+        .apply_snapshot(common::snapshot(dead_cfg, 2))
+        .unwrap();
+    let bad_gw = client
+        .get(proxy.url("/"))
+        .header("origin", "https://app.example.com")
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_gw.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        bad_gw.headers()["access-control-allow-origin"],
+        "https://app.example.com"
+    );
+    assert_eq!(
+        bad_gw.headers()["access-control-expose-headers"],
+        "X-Request-Id"
+    );
+
+    proxy.shutdown().await;
+    backend.abort();
 }

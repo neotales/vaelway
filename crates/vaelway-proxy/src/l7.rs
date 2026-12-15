@@ -61,6 +61,8 @@ fn recorded(mut response: Response<ProxyBody>) -> Response<ProxyBody> {
     response.extensions_mut().insert(Recorded);
     response
 }
+#[derive(Clone, Debug)]
+struct ApplyCors;
 fn header(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
@@ -799,6 +801,7 @@ impl Middleware {
         Ok(verifier.clock_skew_secs(config.clock_skew.0.as_secs()))
     }
 
+    #[cfg(test)]
     async fn security(
         &self,
         route: &CompiledRoute,
@@ -808,6 +811,15 @@ impl Middleware {
     ) -> Result<(), Response<ProxyBody>> {
         let ip = normalize_ip(ip);
         check_route_ip_filter(route, ip, ip_lists)?;
+        self.security_after_ip_filter(route, headers, ip).await
+    }
+
+    async fn security_after_ip_filter(
+        &self,
+        route: &CompiledRoute,
+        headers: &mut HeaderMap,
+        ip: IpAddr,
+    ) -> Result<(), Response<ProxyBody>> {
         if let Some(limit) = &route.rate_limit {
             let partition = match &limit.key_by {
                 RateLimitKeyBy::Ip => ip.to_string(),
@@ -1060,6 +1072,7 @@ pub(crate) async fn handle(
     let route = router
         .route(&route_host, &path, &method, request.headers())
         .cloned();
+    let req_origin = crate::cors::extract_origin(request.headers());
     let protocol = format!("{:?}", request.version());
     let mut response = dispatch(
         engine.clone(),
@@ -1072,11 +1085,29 @@ pub(crate) async fn handle(
         wall,
     )
     .await?;
-    if response.extensions_mut().remove::<Recorded>().is_some() {
-        return Ok(response);
-    }
-    if let Some(route) = &route {
+    let preflight = response
+        .extensions_mut()
+        .remove::<crate::cors::PreflightRequest>();
+    let apply_cors = response.extensions_mut().remove::<ApplyCors>().is_some();
+    let already_recorded = response.extensions_mut().remove::<Recorded>().is_some();
+    if !already_recorded && let Some(route) = &route {
         response_headers(&mut response, route, listener.tls);
+    }
+    if let Some(route) = &route
+        && let Some(cors) = route.cors.as_ref().filter(|c| c.enabled)
+    {
+        if let Some(preflight) = preflight {
+            crate::cors::apply_preflight_headers(response.headers_mut(), cors, &preflight);
+        } else if apply_cors {
+            crate::cors::apply_response_headers(
+                response.headers_mut(),
+                cors,
+                req_origin.as_deref(),
+            );
+        }
+    }
+    if already_recorded {
+        return Ok(response);
     }
     let trace = TraceContext::from_headers(
         header(&headers, "traceparent").as_deref(),
@@ -1272,7 +1303,10 @@ async fn dispatch(
         return Ok(res);
     }
     let route_host = authority.host();
-    let Some(route) = router.route(route_host, &path, request.method(), request.headers()) else {
+    let Some(route) = router
+        .route(route_host, &path, request.method(), request.headers())
+        .cloned()
+    else {
         return Ok(response(StatusCode::NOT_FOUND, "not found"));
     };
     let upgrade_requested = request.headers().contains_key("upgrade");
@@ -1291,6 +1325,10 @@ async fn dispatch(
         "host",
         "authorization",
         "cookie",
+        "origin",
+        "access-control-request-method",
+        "access-control-request-headers",
+        "access-control-request-private-network",
         "x-forwarded-for",
         "x-forwarded-proto",
         "x-forwarded-host",
@@ -1345,9 +1383,63 @@ async fn dispatch(
     {
         insert(request.headers_mut(), "x-forwarded-prefix", prefix);
     }
+    if let Err(res) = check_route_ip_filter(&route, normalize_ip(ip), &engine.ip_lists) {
+        return Ok(res);
+    }
+    if route.cors.as_ref().is_some_and(|c| c.enabled)
+        && let Some(preflight) = crate::cors::extract_preflight(request.method(), request.headers())
+    {
+        let mut res = response(StatusCode::NO_CONTENT, "");
+        res.extensions_mut().insert(preflight);
+        return Ok(res);
+    }
+    let mut res = dispatch_post_cors(
+        engine,
+        request,
+        peer,
+        local_dst,
+        listener,
+        generation,
+        &route,
+        host,
+        path,
+        ip,
+        upgrade,
+        content_length,
+        started,
+        wall,
+    )
+    .await?;
+    res.extensions_mut().insert(ApplyCors);
+    Ok(res)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered per-request pipeline kept together for security ordering review"
+)]
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_post_cors(
+    engine: Arc<ProxyEngine>,
+    mut request: Request<Incoming>,
+    peer: SocketAddr,
+    local_dst: SocketAddr,
+    listener: CompiledListener,
+    generation: Arc<ActiveGeneration>,
+    route: &CompiledRoute,
+    host: String,
+    path: String,
+    ip: IpAddr,
+    upgrade: bool,
+    content_length: Option<u64>,
+    started: Instant,
+    wall: SystemTime,
+) -> Result<Response<ProxyBody>, Infallible> {
+    let snapshot = &generation.snapshot;
+    let tls = listener.tls;
     if let Err(res) = engine
         .middleware
-        .security(route, request.headers_mut(), ip, &engine.ip_lists)
+        .security_after_ip_filter(route, request.headers_mut(), normalize_ip(ip))
         .await
     {
         return Ok(res);

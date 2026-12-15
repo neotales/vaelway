@@ -28,10 +28,11 @@ mod tests {
     use serde_json::json;
 
     use crate::config::{
-        AcmeConfig, AdminConfig, AutoRollbackConfig, DashboardConfig, DockerProviderConfig,
-        GlobalSecurityConfig, HttpRouteConfig, IpFilterConfig, IpListConfig, ListenerConfig,
-        ListenerProtocol, ObservabilityConfig, ServiceConfig, SlotConfig, TcpServiceConfig,
-        TlsConfig, TrustedProxyAuthConfig, UpstreamConfig, VaelwayConfig, normalize_http_path,
+        AcmeConfig, AdminConfig, AutoRollbackConfig, CorsConfig, DashboardConfig,
+        DockerProviderConfig, GlobalSecurityConfig, HttpRouteConfig, IpFilterConfig, IpListConfig,
+        ListenerConfig, ListenerProtocol, ObservabilityConfig, ServiceConfig, SlotConfig,
+        TcpServiceConfig, TlsConfig, TrustedProxyAuthConfig, UpstreamConfig, VaelwayConfig,
+        normalize_http_path,
     };
     use crate::error::VaelwayError;
     use crate::schema::vaelway_config_json_schema;
@@ -362,7 +363,7 @@ mod tests {
         }
 
         let defs = schema["$defs"].as_object().unwrap();
-        let struct_checks: [(&str, serde_json::Value); 13] = [
+        let struct_checks: [(&str, serde_json::Value); 14] = [
             (
                 "ListenerConfig",
                 serde_json::to_value(ListenerConfig::default()).unwrap(),
@@ -370,6 +371,10 @@ mod tests {
             (
                 "HttpRouteConfig",
                 serde_json::to_value(HttpRouteConfig::default()).unwrap(),
+            ),
+            (
+                "CorsConfig",
+                serde_json::to_value(CorsConfig::default()).unwrap(),
             ),
             (
                 "ServiceConfig",
@@ -550,5 +555,85 @@ mod tests {
                 .iter()
                 .any(|i| i.path == "ip_lists.api_zero_ttl.default_ttl")
         );
+    }
+
+    #[test]
+    fn cors_validation_enforces_fetch_spec_and_origin_syntax() {
+        let mut ok_cfg = minimal_valid_config();
+        ok_cfg.routes.get_mut("api_route").unwrap().cors = Some(CorsConfig {
+            allow_origins: vec![
+                "https://app.example.com".to_owned(),
+                "https://*.example.com".to_owned(),
+                "http://localhost:3000".to_owned(),
+            ],
+            allow_headers: vec!["Authorization".to_owned(), "Content-Type".to_owned()],
+            expose_headers: vec!["X-Request-Id".to_owned()],
+            allow_credentials: true,
+            max_age: Some(ConfigDuration::from_secs(3600)),
+            ..CorsConfig::default()
+        });
+        assert!(ok_cfg.validate().is_ok());
+
+        let mut bad_creds_origin = minimal_valid_config();
+        bad_creds_origin.routes.get_mut("api_route").unwrap().cors = Some(CorsConfig {
+            allow_origins: vec!["*".to_owned()],
+            allow_credentials: true,
+            ..CorsConfig::default()
+        });
+        let issues = bad_creds_origin
+            .validate()
+            .expect_err("wildcard origin + credentials must fail");
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "routes.api_route.cors.allow_origins")
+        );
+
+        let mut bad_creds_headers = minimal_valid_config();
+        bad_creds_headers.routes.get_mut("api_route").unwrap().cors = Some(CorsConfig {
+            allow_origins: vec!["https://app.example.com".to_owned()],
+            allow_headers: vec!["*".to_owned()],
+            allow_credentials: true,
+            ..CorsConfig::default()
+        });
+        let issues = bad_creds_headers
+            .validate()
+            .expect_err("wildcard headers + credentials must fail");
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "routes.api_route.cors.allow_headers")
+        );
+
+        let mut bad_origins = minimal_valid_config();
+        bad_origins.routes.get_mut("api_route").unwrap().cors = Some(CorsConfig {
+            allow_origins: vec![
+                "https://example.com/path".to_owned(),
+                "https://*".to_owned(),
+                "https://a.*.example.com".to_owned(),
+                "ftp://example.com".to_owned(),
+                "https://*.com".to_owned(),
+                "https://user@example.com".to_owned(),
+            ],
+            ..CorsConfig::default()
+        });
+        let issues = bad_origins
+            .validate()
+            .expect_err("invalid origin patterns must fail");
+        for idx in 0..6 {
+            let expected = format!("routes.api_route.cors.allow_origins[{idx}]");
+            assert!(
+                issues.iter().any(|i| i.path == expected),
+                "missing issue for {expected}: {issues:?}"
+            );
+        }
+
+        // Disabled CORS block skips validation even with empty allow_origins.
+        let mut disabled = minimal_valid_config();
+        disabled.routes.get_mut("api_route").unwrap().cors = Some(CorsConfig {
+            enabled: false,
+            ..CorsConfig::default()
+        });
+        assert!(disabled.validate().is_ok());
     }
 }

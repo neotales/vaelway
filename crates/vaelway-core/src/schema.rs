@@ -214,6 +214,7 @@ fn schema_defs_routes() -> Value {
                 "ip_filter": { "oneOf": [{ "$ref": "#/$defs/IpFilterConfig" }, { "type": "null" }], "default": null },
                 "max_body_bytes": { "oneOf": [{ "$ref": "#/$defs/ConfigByteSize" }, { "type": "null" }], "default": null, "description": "Zero means unlimited streaming; null inherits security.default_max_body_bytes (10mb)." },
                 "security_headers": { "oneOf": [{ "$ref": "#/$defs/SecurityHeadersConfig" }, { "type": "null" }], "default": null },
+                "cors": { "oneOf": [{ "$ref": "#/$defs/CorsConfig" }, { "type": "null" }], "default": null },
                 "request_headers": { "$ref": "#/$defs/HeaderMutationConfig" },
                 "response_headers": { "$ref": "#/$defs/HeaderMutationConfig" },
                 "websocket": { "type": "boolean", "default": true }
@@ -257,6 +258,24 @@ fn schema_defs_routes() -> Value {
                 "set": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
                 "add": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
                 "remove": { "type": "array", "items": { "type": "string" }, "default": [] }
+            }
+        },
+        "CorsConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "enabled": { "type": "boolean", "default": true },
+                "allow_origins": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "allow_methods": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "default": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+                },
+                "allow_headers": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "expose_headers": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "allow_credentials": { "type": "boolean", "default": false },
+                "max_age": { "oneOf": [{ "$ref": "#/$defs/ConfigDuration" }, { "type": "null" }], "default": null },
+                "allow_private_network": { "type": "boolean", "default": false }
             }
         }
     })

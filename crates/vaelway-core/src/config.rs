@@ -473,6 +473,8 @@ pub struct HttpRouteConfig {
     pub max_body_bytes: Option<ConfigByteSize>,
     /// Optional security response headers.
     pub security_headers: Option<SecurityHeadersConfig>,
+    /// Optional route-level CORS policy.
+    pub cors: Option<CorsConfig>,
     /// Upstream request header mutations.
     pub request_headers: HeaderMutationConfig,
     /// Client response header mutations.
@@ -501,6 +503,7 @@ impl Default for HttpRouteConfig {
             ip_filter: None,
             max_body_bytes: None,
             security_headers: None,
+            cors: None,
             request_headers: HeaderMutationConfig::default(),
             response_headers: HeaderMutationConfig::default(),
             websocket: true,
@@ -1190,6 +1193,163 @@ impl Default for SecurityHeadersConfig {
             content_security_policy: None,
         }
     }
+}
+
+fn default_cors_allow_methods() -> Vec<String> {
+    ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Route-level Cross-Origin Resource Sharing (CORS) policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CorsConfig {
+    /// Whether CORS preflight and response header handling is active (default `true` when present).
+    pub enabled: bool,
+    /// Allowed origins (`"*"`, `"https://app.example.com"`, or `"https://*.example.com"`).
+    pub allow_origins: Vec<String>,
+    /// Allowed HTTP methods for preflight responses.
+    pub allow_methods: Vec<String>,
+    /// Allowed request header names (or `["*"]` when `allow_credentials` is `false`).
+    pub allow_headers: Vec<String>,
+    /// Response headers exposed to cross-origin callers.
+    pub expose_headers: Vec<String>,
+    /// Allow credentialed requests (`Access-Control-Allow-Credentials: true`).
+    pub allow_credentials: bool,
+    /// Preflight cache lifetime (`Access-Control-Max-Age`).
+    pub max_age: Option<ConfigDuration>,
+    /// Emit `Access-Control-Allow-Private-Network: true` when requested.
+    pub allow_private_network: bool,
+}
+
+impl Default for CorsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_origins: Vec::new(),
+            allow_methods: default_cors_allow_methods(),
+            allow_headers: Vec::new(),
+            expose_headers: Vec::new(),
+            allow_credentials: false,
+            max_age: None,
+            allow_private_network: false,
+        }
+    }
+}
+
+/// Parsed `http://` or `https://` origin components (`scheme`, `host`, optional `port`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CorsOrigin<'a> {
+    /// Origin scheme (`"http"` or `"https"`).
+    pub scheme: &'a str,
+    /// Origin host (may begin with `"*."` when parsed as an allow-origin pattern).
+    pub host: &'a str,
+    /// Explicit port if present.
+    pub port: Option<u16>,
+}
+
+/// Parses an `http://` or `https://` origin (or wildcard-subdomain pattern when `allow_wildcard` is `true`).
+#[must_use]
+pub fn parse_cors_origin(raw: &str, allow_wildcard: bool) -> Option<CorsOrigin<'_>> {
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+
+    let (scheme, authority) = if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        (&raw[..5], &raw[8..])
+    } else if raw
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        (&raw[..4], &raw[7..])
+    } else {
+        return None;
+    };
+
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+    {
+        return None;
+    }
+
+    if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let host = &authority[..=end];
+        let inner = &authority[1..end];
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let rest = &authority[end + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else {
+            Some(parse_cors_port_digits(rest.strip_prefix(':')?)?)
+        };
+        return Some(CorsOrigin { scheme, host, port });
+    }
+
+    if authority.contains('[') || authority.contains(']') {
+        return None;
+    }
+
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(parse_cors_port_digits(p)?)),
+        None => (authority, None),
+    };
+
+    if host.is_empty() {
+        return None;
+    }
+
+    if host.contains('*') {
+        if !allow_wildcard {
+            return None;
+        }
+        let suffix = host.strip_prefix("*.")?;
+        if suffix.contains('*') || !suffix.contains('.') || !is_valid_cors_host_labels(suffix) {
+            return None;
+        }
+    } else if !is_valid_cors_host_labels(host) {
+        return None;
+    }
+
+    Some(CorsOrigin { scheme, host, port })
+}
+
+/// Returns `true` if `pattern` is `"*"` or a valid CORS origin / wildcard-subdomain pattern.
+#[must_use]
+pub fn is_valid_cors_origin_pattern(pattern: &str) -> bool {
+    pattern == "*" || parse_cors_origin(pattern, true).is_some()
+}
+
+fn parse_cors_port_digits(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = raw.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
+fn is_valid_cors_host_labels(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
 }
 
 /// Global security defaults applied across L7 proxy traffic.
@@ -2367,6 +2527,84 @@ fn validate_routes(
             issues.push(ValidationIssue::new(
                 format!("routes.{name}.jwt_auth"),
                 "jwt_auth requires either 'jwks_json' or 'jwks_url'",
+            ));
+        }
+
+        if let Some(cors) = &route.cors
+            && cors.enabled
+        {
+            validate_cors_policy(&format!("routes.{name}.cors"), cors, issues);
+        }
+    }
+}
+
+/// Returns `true` if `header` is a valid non-empty HTTP header name without whitespace or `*`.
+#[must_use]
+pub fn is_valid_http_header_name(header: &str) -> bool {
+    header != "*"
+        && !header.is_empty()
+        && header.trim() == header
+        && http::HeaderName::from_bytes(header.as_bytes()).is_ok()
+}
+
+/// Validates a [`CorsConfig`] policy, pushing any issues under `base_path`.
+pub fn validate_cors_policy(base_path: &str, cors: &CorsConfig, issues: &mut Vec<ValidationIssue>) {
+    if cors.allow_origins.is_empty() {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.allow_origins"),
+            "allow_origins cannot be empty when cors is enabled",
+        ));
+    }
+    if cors.allow_methods.is_empty() {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.allow_methods"),
+            "allow_methods cannot be empty when cors is enabled",
+        ));
+    }
+    if cors.allow_credentials && cors.allow_origins.iter().any(|origin| origin == "*") {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.allow_origins"),
+            "allow_origins cannot contain '*' when allow_credentials is true",
+        ));
+    }
+    if cors.allow_credentials && cors.allow_headers.iter().any(|header| header == "*") {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.allow_headers"),
+            "allow_headers cannot contain '*' when allow_credentials is true",
+        ));
+    }
+    for (idx, origin) in cors.allow_origins.iter().enumerate() {
+        if !is_valid_cors_origin_pattern(origin) {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.allow_origins[{idx}]"),
+                format!("invalid CORS origin pattern '{origin}'"),
+            ));
+        }
+    }
+    for (idx, method) in cors.allow_methods.iter().enumerate() {
+        if method.is_empty()
+            || method.trim() != method
+            || http::Method::from_bytes(method.as_bytes()).is_err()
+        {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.allow_methods[{idx}]"),
+                format!("invalid HTTP method '{method}'"),
+            ));
+        }
+    }
+    for (idx, header) in cors.allow_headers.iter().enumerate() {
+        if header != "*" && !is_valid_http_header_name(header) {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.allow_headers[{idx}]"),
+                format!("invalid HTTP header name '{header}'"),
+            ));
+        }
+    }
+    for (idx, header) in cors.expose_headers.iter().enumerate() {
+        if !is_valid_http_header_name(header) {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.expose_headers[{idx}]"),
+                format!("invalid HTTP header name '{header}'"),
             ));
         }
     }

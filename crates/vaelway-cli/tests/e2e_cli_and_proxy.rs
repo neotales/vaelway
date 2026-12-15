@@ -1403,3 +1403,68 @@ async fn cli_live_explain_succeeds_with_redacted_http_ip_list_headers() {
 
     running.shutdown().await.unwrap();
 }
+
+#[test]
+fn cli_explain_includes_cors_policy() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("cors.json"),
+        serde_json::json!({
+            "services": {"app": {"upstreams": [{"address": "127.0.0.1:9000"}]}},
+            "routes": {
+                "api": {
+                    "hosts": ["api.example.com"],
+                    "paths": ["/api"],
+                    "service": "app",
+                    "cors": {
+                        "allow_origins": ["https://*.example.com"],
+                        "allow_credentials": true,
+                        "max_age": "1h"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let explain = parsed(
+        &cli(
+            dir.path(),
+            &[
+                "explain",
+                "-c",
+                "cors.json",
+                "--host",
+                "api.example.com",
+                "--path",
+                "/api",
+                "--json",
+            ],
+        ),
+        0,
+    );
+    assert_eq!(explain["middleware"]["cors"]["enabled"], true);
+    assert_eq!(
+        explain["middleware"]["cors"]["allow_origins"],
+        serde_json::json!(["https://*.example.com"])
+    );
+    assert_eq!(explain["middleware"]["cors"]["allow_credentials"], true);
+
+    let human = cli(
+        dir.path(),
+        &[
+            "explain",
+            "-c",
+            "cors.json",
+            "--host",
+            "api.example.com",
+            "--path",
+            "/api",
+        ],
+    );
+    assert!(human.status.success());
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(stdout.contains("cors:"), "{stdout}");
+    assert!(stdout.contains("https://*.example.com"), "{stdout}");
+}

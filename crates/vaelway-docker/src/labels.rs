@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, warn};
 use vaelway_core::config::{
-    DockerProviderConfig, HealthCheckConfig, HttpRouteConfig, IpFilterConfig, LbAlgorithm,
-    PathRewriteConfig, ProxyProtocolVersion, RateLimitConfig, RateLimitKeyBy, ServiceConfig,
-    SlotConfig, TcpServiceConfig, TcpTlsMode, UpstreamConfig, UpstreamProtocol, UpstreamTlsConfig,
-    is_valid_ip_list_name,
+    CorsConfig, DockerProviderConfig, HealthCheckConfig, HttpRouteConfig, IpFilterConfig,
+    LbAlgorithm, PathRewriteConfig, ProxyProtocolVersion, RateLimitConfig, RateLimitKeyBy,
+    ServiceConfig, SlotConfig, TcpServiceConfig, TcpTlsMode, UpstreamConfig, UpstreamProtocol,
+    UpstreamTlsConfig, is_valid_cors_origin_pattern, is_valid_http_header_name,
+    is_valid_ip_list_name, validate_cors_policy,
 };
 use vaelway_core::traits::ConfigPatch;
 use vaelway_core::types::{ConfigByteSize, ConfigDuration};
@@ -410,11 +411,69 @@ struct RouteLabelBuilder {
     tls: Option<bool>,
     acme: Option<bool>,
     rate_limit: Option<RateLimitDraft>,
+    cors: Option<CorsLabelDraft>,
     max_body_bytes: Option<ConfigByteSize>,
     websocket: Option<bool>,
     ip_filter_allow_lists: Vec<String>,
     ip_filter_deny_lists: Vec<String>,
     has_any_field: bool,
+}
+
+#[derive(Default, Clone)]
+struct CorsLabelDraft {
+    enabled: Option<bool>,
+    allow_origins: Vec<String>,
+    allow_methods: Vec<String>,
+    allow_headers: Vec<String>,
+    expose_headers: Vec<String>,
+    allow_credentials: Option<bool>,
+    max_age: Option<ConfigDuration>,
+    allow_private_network: Option<bool>,
+}
+
+impl CorsLabelDraft {
+    fn merge_into_config(&self, defaults: Option<&Self>) -> CorsConfig {
+        let mut cfg = CorsConfig {
+            enabled: self
+                .enabled
+                .or_else(|| defaults.and_then(|d| d.enabled))
+                .unwrap_or(true),
+            allow_origins: if self.allow_origins.is_empty() {
+                defaults.map_or_default(|d| d.allow_origins.clone())
+            } else {
+                self.allow_origins.clone()
+            },
+            allow_headers: if self.allow_headers.is_empty() {
+                defaults.map_or_default(|d| d.allow_headers.clone())
+            } else {
+                self.allow_headers.clone()
+            },
+            expose_headers: if self.expose_headers.is_empty() {
+                defaults.map_or_default(|d| d.expose_headers.clone())
+            } else {
+                self.expose_headers.clone()
+            },
+            allow_credentials: self
+                .allow_credentials
+                .or_else(|| defaults.and_then(|d| d.allow_credentials))
+                .unwrap_or(false),
+            max_age: self.max_age.or_else(|| defaults.and_then(|d| d.max_age)),
+            allow_private_network: self
+                .allow_private_network
+                .or_else(|| defaults.and_then(|d| d.allow_private_network))
+                .unwrap_or(false),
+            ..CorsConfig::default()
+        };
+        let methods = if self.allow_methods.is_empty() {
+            defaults.map_or_default(|d| d.allow_methods.clone())
+        } else {
+            self.allow_methods.clone()
+        };
+        if !methods.is_empty() {
+            cfg.allow_methods = methods;
+        }
+        cfg
+    }
 }
 
 #[derive(Default, Clone)]
@@ -702,7 +761,7 @@ fn parse_single_container(
             collected.hc_interval,
             collected.default_route,
             collected.multi_routes,
-        );
+        )?;
         parsed.preserve_host = collected.preserve_host;
         parsed.upstream_host = collected.upstream_host;
         parsed.proxy_protocol_out = collected.proxy_protocol_out;
@@ -732,7 +791,7 @@ fn build_parsed_l7_service(
     hc_interval: Option<ConfigDuration>,
     default_route: RouteLabelBuilder,
     multi_routes: BTreeMap<String, RouteLabelBuilder>,
-) -> ParsedL7Service {
+) -> Result<ParsedL7Service, LabelParseError> {
     let health_check = if hc_path.is_some() || hc_interval.is_some() {
         let mut hc = HealthCheckConfig::default();
         if let Some(path) = hc_path {
@@ -750,19 +809,19 @@ fn build_parsed_l7_service(
     let mut acme_domains = BTreeSet::new();
 
     if default_route.has_any_field && multi_routes.is_empty() {
-        let (route, route_acme) = default_route.build(&service_name, None);
+        let (route, route_acme) = default_route.build(&service_name, None)?;
         acme_domains.extend(route_acme);
         routes.insert(service_name.clone(), route);
     } else {
         let defaults = default_route.has_any_field.then_some(&default_route);
         for (route_name, builder) in multi_routes {
-            let (route, route_acme) = builder.build(&service_name, defaults);
+            let (route, route_acme) = builder.build(&service_name, defaults)?;
             acme_domains.extend(route_acme);
             routes.insert(format!("{service_name}.{route_name}"), route);
         }
     }
 
-    ParsedL7Service {
+    Ok(ParsedL7Service {
         preserve_host: None,
         upstream_host: None,
         service_name,
@@ -779,7 +838,7 @@ fn build_parsed_l7_service(
         },
         routes,
         acme_domains,
-    }
+    })
 }
 
 fn build_parsed_tcp_service(
@@ -819,7 +878,7 @@ impl RouteLabelBuilder {
         self,
         service_name: &str,
         defaults: Option<&RouteLabelBuilder>,
-    ) -> (HttpRouteConfig, BTreeSet<String>) {
+    ) -> Result<(HttpRouteConfig, BTreeSet<String>), LabelParseError> {
         let mut route = HttpRouteConfig::for_service(service_name);
         route.hosts = if self.hosts.is_empty() {
             defaults.map_or_default(|d| d.hosts.clone())
@@ -879,6 +938,22 @@ impl RouteLabelBuilder {
             });
         }
 
+        let default_cors = defaults.and_then(|d| d.cors.as_ref());
+        if let Some(cors_draft) = self.cors.as_ref().or(default_cors) {
+            let cors = cors_draft.merge_into_config(default_cors);
+            if cors.enabled {
+                let mut issues = Vec::new();
+                validate_cors_policy("cors", &cors, &mut issues);
+                if let Some(issue) = issues.into_iter().next() {
+                    return Err(LabelParseError::InvalidLabelValue {
+                        label: issue.path,
+                        reason: issue.message,
+                    });
+                }
+            }
+            route.cors = Some(cors);
+        }
+
         let tls = self.tls.or_else(|| defaults.and_then(|d| d.tls));
         let acme = self.acme.or_else(|| defaults.and_then(|d| d.acme));
         let mut acme_domains = BTreeSet::new();
@@ -890,7 +965,7 @@ impl RouteLabelBuilder {
             }
         }
 
-        (route, acme_domains)
+        Ok((route, acme_domains))
     }
 }
 
@@ -910,6 +985,14 @@ fn is_route_field(field: &str) -> bool {
             | "ratelimit.per_minute"
             | "ratelimit.per_hour"
             | "ratelimit.per_day"
+            | "cors.enabled"
+            | "cors.allow_origins"
+            | "cors.allow_methods"
+            | "cors.allow_headers"
+            | "cors.expose_headers"
+            | "cors.allow_credentials"
+            | "cors.max_age"
+            | "cors.allow_private_network"
             | "max_body"
             | "websocket"
             | "ip_filter.allow_lists"
@@ -986,6 +1069,16 @@ fn apply_route_label(
         | "ratelimit.per_day" => {
             apply_route_ratelimit(builder, full_key, field, raw_val)?;
         }
+        "cors.enabled"
+        | "cors.allow_origins"
+        | "cors.allow_methods"
+        | "cors.allow_headers"
+        | "cors.expose_headers"
+        | "cors.allow_credentials"
+        | "cors.max_age"
+        | "cors.allow_private_network" => {
+            apply_route_cors(builder, full_key, field, raw_val)?;
+        }
         "max_body" => {
             builder.max_body_bytes = Some(parse_byte_size(full_key, raw_val)?);
         }
@@ -1024,6 +1117,77 @@ fn apply_route_ratelimit(
         "ratelimit.per_minute" => rl.minute = Some(v),
         "ratelimit.per_hour" => rl.hour = Some(v),
         "ratelimit.per_day" => rl.day = Some(v),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_route_cors(
+    builder: &mut RouteLabelBuilder,
+    full_key: &str,
+    field: &str,
+    raw_val: &str,
+) -> Result<(), LabelParseError> {
+    let cors = builder.cors.get_or_insert_with(CorsLabelDraft::default);
+    match field {
+        "cors.enabled" => cors.enabled = Some(parse_bool(full_key, raw_val)?),
+        "cors.allow_origins" => {
+            let origins = parse_csv(raw_val);
+            for origin in &origins {
+                if !is_valid_cors_origin_pattern(origin) {
+                    return Err(LabelParseError::InvalidLabelValue {
+                        label: full_key.to_owned(),
+                        reason: format!("invalid CORS origin pattern '{origin}'"),
+                    });
+                }
+            }
+            cors.allow_origins.extend(origins);
+        }
+        "cors.allow_methods" => {
+            let methods = parse_csv(raw_val);
+            for method in &methods {
+                if !is_valid_http_method(method) {
+                    return Err(LabelParseError::InvalidLabelValue {
+                        label: full_key.to_owned(),
+                        reason: format!("invalid HTTP method '{method}'"),
+                    });
+                }
+                cors.allow_methods.push(method.to_ascii_uppercase());
+            }
+        }
+        "cors.allow_headers" => {
+            let headers = parse_csv(raw_val);
+            for header in &headers {
+                if header != "*" && !is_valid_http_header_name(header) {
+                    return Err(LabelParseError::InvalidLabelValue {
+                        label: full_key.to_owned(),
+                        reason: format!("invalid HTTP header name '{header}'"),
+                    });
+                }
+            }
+            cors.allow_headers.extend(headers);
+        }
+        "cors.expose_headers" => {
+            let headers = parse_csv(raw_val);
+            for header in &headers {
+                if !is_valid_http_header_name(header) {
+                    return Err(LabelParseError::InvalidLabelValue {
+                        label: full_key.to_owned(),
+                        reason: format!("invalid HTTP header name '{header}'"),
+                    });
+                }
+            }
+            cors.expose_headers.extend(headers);
+        }
+        "cors.allow_credentials" => {
+            cors.allow_credentials = Some(parse_bool(full_key, raw_val)?);
+        }
+        "cors.max_age" => {
+            cors.max_age = Some(parse_non_negative_duration(full_key, raw_val)?);
+        }
+        "cors.allow_private_network" => {
+            cors.allow_private_network = Some(parse_bool(full_key, raw_val)?);
+        }
         _ => {}
     }
     Ok(())
@@ -1429,20 +1593,7 @@ fn parse_tcp_mode(label: &str, raw: &str) -> Result<TcpTlsMode, LabelParseError>
 }
 
 fn parse_duration(label: &str, raw: &str) -> Result<ConfigDuration, LabelParseError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(LabelParseError::InvalidLabelValue {
-            label: label.to_owned(),
-            reason: "duration cannot be empty".to_owned(),
-        });
-    }
-    let parsed: ConfigDuration =
-        serde_json::from_value(serde_json::Value::String(trimmed.to_owned())).map_err(|err| {
-            LabelParseError::InvalidLabelValue {
-                label: label.to_owned(),
-                reason: err.to_string(),
-            }
-        })?;
+    let parsed = parse_non_negative_duration(label, raw)?;
     if parsed.as_duration().is_zero() {
         return Err(LabelParseError::InvalidLabelValue {
             label: label.to_owned(),
@@ -1450,6 +1601,22 @@ fn parse_duration(label: &str, raw: &str) -> Result<ConfigDuration, LabelParseEr
         });
     }
     Ok(parsed)
+}
+
+fn parse_non_negative_duration(label: &str, raw: &str) -> Result<ConfigDuration, LabelParseError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LabelParseError::InvalidLabelValue {
+            label: label.to_owned(),
+            reason: "duration cannot be empty".to_owned(),
+        });
+    }
+    serde_json::from_value(serde_json::Value::String(trimmed.to_owned())).map_err(|err| {
+        LabelParseError::InvalidLabelValue {
+            label: label.to_owned(),
+            reason: err.to_string(),
+        }
+    })
 }
 
 fn parse_byte_size(label: &str, raw: &str) -> Result<ConfigByteSize, LabelParseError> {
@@ -2217,5 +2384,66 @@ mod tests {
         );
         assert!(!patch.services.contains_key("bad_http"));
         assert!(!patch.tcp_services.contains_key("bad_tcp"));
+    }
+
+    #[test]
+    fn route_cors_labels_build_and_validate() {
+        let valid = make_container(
+            "cors1",
+            "cors-ok",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.service", "api"),
+                ("vaelway.hosts", "api.example.com"),
+                ("vaelway.cors.enabled", "true"),
+                (
+                    "vaelway.cors.allow_origins",
+                    "https://app.example.com, https://*.example.com",
+                ),
+                ("vaelway.cors.allow_methods", "get, post, options"),
+                ("vaelway.cors.allow_headers", "Authorization, Content-Type"),
+                ("vaelway.cors.expose_headers", "X-Request-Id"),
+                ("vaelway.cors.allow_credentials", "true"),
+                ("vaelway.cors.max_age", "1h"),
+                ("vaelway.cors.allow_private_network", "true"),
+            ],
+            vec![("bridge", "172.17.0.80")],
+            vec![tcp_port(8080, None)],
+        );
+
+        let invalid_creds_wildcard = make_container(
+            "cors2",
+            "cors-bad",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.service", "bad_cors"),
+                ("vaelway.hosts", "bad.example.com"),
+                ("vaelway.cors.allow_origins", "*"),
+                ("vaelway.cors.allow_credentials", "true"),
+            ],
+            vec![("bridge", "172.17.0.81")],
+            vec![tcp_port(8080, None)],
+        );
+
+        let patch = parse_containers(
+            &[valid, invalid_creds_wildcard],
+            &DockerProviderConfig::default(),
+        );
+        let cors = patch.routes["api"]
+            .cors
+            .as_ref()
+            .expect("cors config present");
+        assert!(cors.enabled);
+        assert_eq!(
+            cors.allow_origins,
+            vec!["https://app.example.com", "https://*.example.com"]
+        );
+        assert_eq!(cors.allow_methods, vec!["GET", "POST", "OPTIONS"]);
+        assert_eq!(cors.allow_headers, vec!["Authorization", "Content-Type"]);
+        assert_eq!(cors.expose_headers, vec!["X-Request-Id"]);
+        assert!(cors.allow_credentials);
+        assert_eq!(cors.max_age, Some(ConfigDuration::from_secs(3600)));
+        assert!(cors.allow_private_network);
+        assert!(!patch.services.contains_key("bad_cors"));
     }
 }

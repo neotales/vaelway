@@ -8,11 +8,12 @@ use ipnet::IpNet;
 use time::OffsetDateTime;
 
 use crate::config::{
-    AutoRollbackConfig, BulkheadConfig, CircuitBreakerConfig, HeaderMatch, HeaderMutationConfig,
-    HealthCheckConfig, IpFilterConfig, JwtAuthConfig, LbAlgorithm, ListenerProtocol,
-    PassiveHealthConfig, PathRewriteConfig, ProxyProtocolInboundConfig, ProxyProtocolVersion,
-    RateLimitConfig, RetryConfig, RouteTimeoutsConfig, SecurityHeadersConfig, SlotPinningConfig,
-    TcpHealthCheckConfig, TcpTlsMode, UpstreamProtocol, UpstreamTlsConfig, VaelwayConfig,
+    AutoRollbackConfig, BulkheadConfig, CircuitBreakerConfig, CorsConfig, HeaderMatch,
+    HeaderMutationConfig, HealthCheckConfig, IpFilterConfig, JwtAuthConfig, LbAlgorithm,
+    ListenerProtocol, PassiveHealthConfig, PathRewriteConfig, ProxyProtocolInboundConfig,
+    ProxyProtocolVersion, RateLimitConfig, RetryConfig, RouteTimeoutsConfig, SecurityHeadersConfig,
+    SlotPinningConfig, TcpHealthCheckConfig, TcpTlsMode, UpstreamProtocol, UpstreamTlsConfig,
+    VaelwayConfig,
 };
 use crate::error::{VaelwayError, ValidationIssue};
 
@@ -167,6 +168,8 @@ pub struct CompiledRoute {
     pub max_body_bytes: u64,
     /// Optional security response headers.
     pub security_headers: Option<SecurityHeadersConfig>,
+    /// Optional route-level CORS policy.
+    pub cors: Option<CorsConfig>,
     /// Upstream request header mutations.
     pub request_headers: HeaderMutationConfig,
     /// Client response header mutations.
@@ -439,6 +442,7 @@ fn compile_http_hosts(config: &VaelwayConfig) -> Result<CompiledHttpHosts, Vaelw
                 .unwrap_or(config.security.default_max_body_bytes)
                 .as_u64(),
             security_headers: route.security_headers.clone(),
+            cors: route.cors.clone(),
             request_headers: route.request_headers.clone(),
             response_headers: route.response_headers.clone(),
             websocket: route.websocket,
