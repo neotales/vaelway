@@ -13,9 +13,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
-use vaelx_audit::{
-    AuditPipeline, GENESIS_CHAIN_HASH, HashChainEnricher, META_CHAIN_HASH, verify_hash_chain,
-};
+use vaelx_audit::{AuditPipeline, GENESIS_CHAIN_HASH, META_CHAIN_HASH, verify_hash_chain};
 use vaelx_audit_core::{
     AuditBatchSink, AuditError, AuditOutcome, AuditPage, AuditQuery, AuditQueryStore, AuditRecord,
     AuditSink, MemoryAuditSink, PrivacyPolicy, SinkCapabilities, SinkKind,
@@ -247,12 +245,9 @@ impl AuditSink for JsonlFileAuditSink {
     }
 
     fn capabilities(&self) -> SinkCapabilities {
-        SinkCapabilities {
-            kind: SinkKind::Worm,
-            supports_batch: true,
-            supports_query: true,
-            immutable_worm: false,
-        }
+        SinkCapabilities::new(SinkKind::Worm)
+            .with_batch(true)
+            .with_query(true)
     }
 
     async fn write(&self, record: &AuditRecord) -> Result<(), AuditError> {
@@ -313,12 +308,7 @@ impl AuditQueryStore for JsonlFileAuditSink {
             .skip(offset_usize)
             .take(limit as usize)
             .collect();
-        Ok(AuditPage {
-            items,
-            total,
-            limit,
-            offset: query.offset,
-        })
+        Ok(AuditPage::new(items, total, limit, query.offset))
     }
 
     async fn get_by_id(&self, id: Uuid) -> Result<Option<AuditRecord>, AuditError> {
@@ -337,7 +327,7 @@ enum AuditBackend {
 }
 
 /// High-level tamper-evident audit logger wrapping `vaelx_audit::AuditPipeline` +
-/// `HashChainEnricher` + [`JsonlFileAuditSink`] (or in-memory fallback when no file path is set).
+/// `HashChainSink` + [`JsonlFileAuditSink`] (or in-memory fallback when no file path is set).
 #[derive(Debug)]
 pub struct VaelwayAuditLog {
     pipeline: AuditPipeline,
@@ -379,20 +369,16 @@ impl VaelwayAuditLog {
             (AuditBackend::Memory(mem), as_sink)
         };
 
-        let enricher = match &backend {
-            AuditBackend::Jsonl(jsonl) => match jsonl.last_chain_hash() {
-                Some(seed) => Arc::new(HashChainEnricher::with_seed_hash(seed)),
-                None => Arc::new(HashChainEnricher::new()),
-            },
-            AuditBackend::Memory(_) => Arc::new(HashChainEnricher::new()),
+        let seed = match &backend {
+            AuditBackend::Jsonl(jsonl) => jsonl.last_chain_hash(),
+            AuditBackend::Memory(_) => None,
         };
 
         let pipeline = AuditPipeline::builder()
-            .with_sync_sink(sink)
-            .with_enricher(enricher)
+            .with_chained_sync_sink(sink, seed.unwrap_or_else(|| GENESIS_CHAIN_HASH.to_owned()))
             .with_service_name(service_name)
             .with_privacy(PrivacyPolicy::default())
-            .build();
+            .build()?;
 
         Ok(Self {
             pipeline,
@@ -428,7 +414,11 @@ impl VaelwayAuditLog {
             record = record.with_metadata("value", metadata);
         }
 
-        let report = self.pipeline.emit(record).await?;
+        let report = self
+            .pipeline
+            .emit(record)
+            .await
+            .map_err(vaelx_audit::EmitError::into_error)?;
         Ok(report.record_id)
     }
 
@@ -482,7 +472,7 @@ impl VaelwayAuditLog {
 
     /// Flushes any pending pipeline buffers and file descriptors.
     pub async fn flush(&self) -> Result<(), ObservabilityError> {
-        self.pipeline.flush().await;
+        self.pipeline.flush().await?;
         if let AuditBackend::Jsonl(jsonl) = &self.backend {
             jsonl.flush_file()?;
         }
@@ -491,7 +481,7 @@ impl VaelwayAuditLog {
 
     /// Flushes pending records and shuts down the underlying audit pipeline cleanly.
     pub async fn shutdown(&self) -> Result<(), ObservabilityError> {
-        self.pipeline.shutdown().await;
+        self.pipeline.shutdown().await?;
         if let AuditBackend::Jsonl(jsonl) = &self.backend {
             jsonl.flush_file()?;
         }

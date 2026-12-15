@@ -153,10 +153,7 @@ impl DockerConfigProvider {
     ) -> Option<Docker> {
         let policy = RetryPolicy::new(
             u32::MAX,
-            Delay::JitteredExponential {
-                base: self.backoff_base,
-                max: self.backoff_max,
-            },
+            Delay::decorrelated_jitter(self.backoff_base, self.backoff_max),
         )
         .expect("retry max_attempts is non-zero");
 

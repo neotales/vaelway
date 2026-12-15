@@ -122,25 +122,22 @@ impl Drop for MockAcme {
 impl MockAcme {
     pub(crate) async fn start() -> Self {
         let now = OffsetDateTime::now_utc();
-        let built = CertificateBuilder::new()
-            .subject(DistinguishedName::new().common_name("WU9 mock ACME CA"))
-            .validity(now - Days::minutes(5), now + Days::days(365))
-            .ca(Some(0))
-            .key_usage(
-                KeyUsage::KEY_CERT_SIGN | KeyUsage::CRL_SIGN | KeyUsage::DIGITAL_SIGNATURE,
-                true,
-            )
-            .generate_ecdsa_p256()
-            .unwrap()
-            .build()
-            .unwrap();
+        let key = neotales_x509::PrivateKey::generate_p256().unwrap();
+        let certificate = CertificateBuilder::new(
+            DistinguishedName::new().common_name("WU9 mock ACME CA"),
+            neotales_x509::Validity::new(now - Days::minutes(5), now + Days::days(365)).unwrap(),
+        )
+        .ca_with_path_len(Some(0))
+        .key_usage(KeyUsage::KEY_CERT_SIGN | KeyUsage::CRL_SIGN | KeyUsage::DIGITAL_SIGNATURE)
+        .self_sign(&key)
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Authority {
             base: base.clone(),
-            ca_pem: built.certificate.pem,
-            ca_der: built.certificate.der,
-            key: SigningKey::from_pkcs8_der(&built.private_key.der).unwrap(),
+            ca_pem: certificate.to_pem().unwrap(),
+            ca_der: certificate.into_der(),
+            key: SigningKey::from_pkcs8_der(&key.to_pkcs8_der().unwrap()).unwrap(),
             challenge: Mutex::new(None),
             account: Mutex::new(None),
             nonces: Mutex::new(BTreeSet::new()),

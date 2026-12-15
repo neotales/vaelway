@@ -397,8 +397,8 @@ fn build_env_snapshot(options: &LoadOptions) -> BTreeMap<String, String> {
     {
         let doc = neotales_dotenv::parse(&text);
         if doc.first_invalid().is_none() {
-            for (k, v) in doc.to_map() {
-                env_map.insert(k.clone(), v.clone());
+            for (k, v) in doc.iter() {
+                env_map.insert(k.to_owned(), v.to_owned());
             }
         }
     }
@@ -540,8 +540,7 @@ fn expand_value_recursive(
                 expand_value_recursive(child, env_map, &child_path)?;
             }
         }
-        Value::Null | Value::Bool(_) | Value::Integer(_) | Value::Float(_) | Value::DateTime(_) => {
-        }
+        _ => {}
     }
     Ok(())
 }
@@ -598,6 +597,7 @@ pub fn value_to_json(value: &Value) -> serde_json::Value {
             }
             serde_json::Value::Object(obj)
         }
+        _ => unreachable!("unsupported neotales-config value variant"),
     }
 }
 

@@ -122,7 +122,8 @@ impl ConfDirSource {
                     }),
                 })?
             };
-            let Value::Map(map) = value else {
+            let mut value = value;
+            let Value::Map(map) = &mut value else {
                 return Err(UclError::File {
                     path,
                     error: Box::new(UclError::Io {
@@ -130,7 +131,7 @@ impl ConfDirSource {
                     }),
                 });
             };
-            deep_merge_maps(&mut merged, map);
+            deep_merge_maps(&mut merged, std::mem::take(map));
         }
         Ok(Value::Map(merged))
     }
@@ -216,9 +217,8 @@ fn load_dotenv_map(path: &Path) -> Result<Value, SourceError> {
         return Err(SourceError::invalid());
     }
     let map = doc
-        .to_map()
         .iter()
-        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .map(|(k, v)| (k.to_owned(), Value::String(v.to_owned())))
         .collect();
     Ok(Value::Map(map))
 }

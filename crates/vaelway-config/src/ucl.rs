@@ -312,21 +312,7 @@ pub(crate) fn deep_merge_maps(
     overlay: BTreeMap<String, Value>,
 ) {
     for (key, value) in overlay {
-        match (base.entry(key), value) {
-            (Entry::Occupied(mut existing), Value::Map(overlay_map)) => {
-                if let Value::Map(base_map) = existing.get_mut() {
-                    deep_merge_maps(base_map, overlay_map);
-                } else {
-                    existing.insert(Value::Map(overlay_map));
-                }
-            }
-            (Entry::Occupied(mut existing), other) => {
-                existing.insert(other);
-            }
-            (Entry::Vacant(vacant), val) => {
-                vacant.insert(val);
-            }
-        }
+        deep_merge_entry(base, key, value);
     }
 }
 
@@ -1180,20 +1166,19 @@ impl<'a, 'ctx> Parser<'a, 'ctx> {
     }
 }
 
-fn deep_merge_entry(map: &mut BTreeMap<String, Value>, key: String, value: Value) {
-    match (map.entry(key), value) {
-        (Entry::Occupied(mut existing), Value::Map(overlay_map)) => {
-            if let Value::Map(base_map) = existing.get_mut() {
-                deep_merge_maps(base_map, overlay_map);
+fn deep_merge_entry(map: &mut BTreeMap<String, Value>, key: String, mut value: Value) {
+    match map.entry(key) {
+        Entry::Occupied(mut existing) => {
+            if let (Value::Map(base_map), Value::Map(overlay_map)) =
+                (existing.get_mut(), &mut value)
+            {
+                deep_merge_maps(base_map, std::mem::take(overlay_map));
             } else {
-                existing.insert(Value::Map(overlay_map));
+                existing.insert(value);
             }
         }
-        (Entry::Occupied(mut existing), other) => {
-            existing.insert(other);
-        }
-        (Entry::Vacant(vacant), val) => {
-            vacant.insert(val);
+        Entry::Vacant(vacant) => {
+            vacant.insert(value);
         }
     }
 }

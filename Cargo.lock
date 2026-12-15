@@ -255,15 +255,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
-name = "bit-vec"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -411,6 +402,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures 0.3.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -423,6 +415,7 @@ dependencies = [
  "chacha20",
  "cipher",
  "poly1305",
+ "zeroize",
 ]
 
 [[package]]
@@ -746,9 +739,9 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -778,7 +771,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519",
  "serde",
- "sha2 0.11.3",
+ "sha2",
  "signature",
  "subtle",
  "zeroize",
@@ -1049,12 +1042,13 @@ dependencies = [
 
 [[package]]
 name = "hpke"
-version = "0.14.1"
+version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5324110b02044183df000f0bd7d2d7e61f1000631508627e77f63983b6fdffb"
+checksum = "3b4701beb608543585b5bfe6bb8e8b3cad9ed9164146917f438d40bd02878b38"
 dependencies = [
  "aead",
  "chacha20poly1305",
+ "curve25519-dalek",
  "getrandom 0.4.4",
  "hkdf",
  "hybrid-array",
@@ -1063,7 +1057,7 @@ dependencies = [
  "p384",
  "p521",
  "rand_core 0.10.1",
- "sha2 0.11.3",
+ "sha2",
  "sha3",
  "shake",
  "subtle",
@@ -1336,8 +1330,6 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown",
- "serde",
- "serde_core",
 ]
 
 [[package]]
@@ -1587,9 +1579,9 @@ dependencies = [
 
 [[package]]
 name = "module-lattice"
-version = "0.2.4"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4a1e412c8ee83a1c678f427806219c49c96b2511b9f07497514f0e43fb26155"
+checksum = "c396ab437b035a3a853cb605424c527a62400ce0388cdd6391c2167b3e1e54b4"
 dependencies = [
  "ctutils",
  "hybrid-array",
@@ -1605,9 +1597,9 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "neotales-age"
-version = "0.0.0-alpha.6"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db135cfd3973f65395e21fd7d758c53dcebb06787ffc7a01a0c3b9160543a421"
+checksum = "2dacff6169b83be8652c43436099cd30acce33aa1997cdb264f323da3fbf59d7"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -1625,7 +1617,7 @@ dependencies = [
  "p256",
  "rsa",
  "scrypt",
- "sha2 0.11.3",
+ "sha2",
  "subtle",
  "x25519-dalek",
  "zeroize",
@@ -1633,9 +1625,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-config"
-version = "0.0.0-alpha.0"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85e8adbcf8773d6b2bb601dac164f8ef802dc25885cee1b92ab93c6b12d5f4a6"
+checksum = "4b55e48df6b8ff3786cd0185795fc94d1b90b29a49f30f5b47247c039781b536"
 dependencies = [
  "neotales-dotenv",
  "neotales-env",
@@ -1648,68 +1640,66 @@ dependencies = [
 
 [[package]]
 name = "neotales-dotenv"
-version = "0.0.0-alpha.1"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe55aeab0be49413e2b9fbbdbbf7e75fcfb139e8d6225e051e3f79a08cc8b54f"
+checksum = "eae71c1583f89d275bb5ef93d0748c232826395e1254d66c640eec976fe01224"
 dependencies = [
- "indexmap",
+ "hashbrown",
 ]
 
 [[package]]
 name = "neotales-env"
-version = "0.0.0-alpha.1"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b95e8aef48ce602ad0bedfbfff775233487e1a56367a00897bcca67f47d0c45b"
-dependencies = [
- "indexmap",
-]
+checksum = "b7e624ef6a2101138294ba0bedd5acb2fb49a652c82254da85f05caa05b06d77"
 
 [[package]]
 name = "neotales-resilience"
-version = "0.0.0-alpha.2"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10970181ef1cf83620cbe851ecdae8a35046a0b45ab3bac6aa75723bc4667425"
+checksum = "330d5b6145160e43485e2316b7bdcd3aa6f89c4427531f8bcea95c79f5c90f93"
 dependencies = [
  "neotales-retry",
 ]
 
 [[package]]
 name = "neotales-resilience-http"
-version = "0.0.0-alpha.2"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66edc9b6be98240408ca48fbd126bd627d5481c62deb77ac5447fe861d8b31d5"
+checksum = "f22d2fc2f864c5f0d7a55e9b67c3c140ae300c981b12e13788739f3cda52910a"
 dependencies = [
  "http",
 ]
 
 [[package]]
 name = "neotales-retry"
-version = "0.0.0-alpha.2"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "620c549f75d1c9fe0494f69cc228db787cd255383cd30a71eecfbf989531c9db"
+checksum = "df16144f483b12768f1bb3aef32eaaa887dd0ca2df78ec6de9c79c586289df6d"
 
 [[package]]
 name = "neotales-x509"
-version = "0.0.0-alpha.6"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a74d842c34e1eb7f2df6a52198523cd51d2167d10e16c999c4baceb5360981e7"
+checksum = "4edcba810f31670bf4c3737749071318fa253ab11eda976f8a02ceb5b10f0502"
 dependencies = [
  "aes",
  "base64 0.23.1",
  "blowfish",
- "ctr",
  "ed25519-dalek",
  "getrandom 0.4.4",
+ "hmac",
  "ml-dsa",
+ "module-lattice",
  "p256",
  "p384",
  "p521",
- "rcgen",
+ "pkcs1",
  "rsa",
- "sha2 0.11.3",
+ "sha2",
+ "shake",
  "subtle",
  "time",
- "x509-parser",
  "zeroize",
 ]
 
@@ -1812,7 +1802,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -1826,21 +1816,21 @@ dependencies = [
  "fiat-crypto",
  "primefield",
  "primeorder",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
 name = "p521"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
 dependencies = [
  "base16ct",
  "ecdsa",
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -1885,16 +1875,6 @@ checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
 dependencies = [
  "digest 0.11.3",
  "hmac",
-]
-
-[[package]]
-name = "pem"
-version = "4.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
-dependencies = [
- "base64 0.23.1",
- "serde_core",
 ]
 
 [[package]]
@@ -2042,21 +2022,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rcgen"
-version = "0.14.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
-dependencies = [
- "pem",
- "ring",
- "rustls-pki-types",
- "time",
- "x509-parser",
- "yasna",
- "zeroize",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2160,7 +2125,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.10.1",
- "sha2 0.11.3",
+ "sha2",
  "signature",
  "spki",
  "zeroize",
@@ -2354,7 +2319,7 @@ dependencies = [
  "cfg-if",
  "pbkdf2",
  "salsa20",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -2509,17 +2474,6 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct",
  "serde",
-]
-
-[[package]]
-name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
 ]
 
 [[package]]
@@ -3157,7 +3111,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "subtle",
  "tempfile",
  "thiserror",
@@ -3225,7 +3179,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "tempfile",
  "time",
  "tokio",
@@ -3433,7 +3387,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "tempfile",
  "thiserror",
  "time",
@@ -3448,15 +3402,15 @@ dependencies = [
 
 [[package]]
 name = "vaelx-audit"
-version = "0.0.0-alpha.1"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe0c5dc1544276bd7473df6d082de0c6fc6d39a25e256462671c96242dd156f7"
+checksum = "a068db0797da1f9b5cbd08d81296120bf06c882df23c136fa3ed8c1edf26bfae"
 dependencies = [
  "async-trait",
  "hex",
  "neotales-retry",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tokio",
  "tracing",
  "uuid",
@@ -3465,9 +3419,9 @@ dependencies = [
 
 [[package]]
 name = "vaelx-audit-core"
-version = "0.0.0-alpha.1"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d00b3e53ac2fda80f1dd007a43dd6b5818130a84cb168b3f8725c8525f44bf6"
+checksum = "d35dbd3f14a3ccb4729c61ad688028adc9ebfb05e79b29c8aaccc87978d3c15f"
 dependencies = [
  "async-trait",
  "serde",
@@ -3480,12 +3434,13 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-verify"
-version = "0.0.0-alpha.1"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0dd6be88f876fa4ab0af0a0bfc110c160d0fdf3d3e3a378ef1d4ae189c3ec878"
+checksum = "edf86ed17e0b201a1ae4f9d3e5eb555f4b5ac815d157f6d0af28be4b40a3ae08"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
+ "p384",
  "serde",
  "serde_json",
  "time",
@@ -3815,19 +3770,8 @@ dependencies = [
  "lazy_static",
  "nom",
  "oid-registry",
- "ring",
  "rusticata-macros",
  "thiserror",
- "time",
-]
-
-[[package]]
-name = "yasna"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
-dependencies = [
- "bit-vec",
  "time",
 ]
 

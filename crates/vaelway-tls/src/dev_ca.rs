@@ -6,8 +6,8 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use neotales_x509::{
-    CertificateBuilder, DistinguishedName, ExtendedKeyUsage, IssuerMaterial, KeyUsage,
-    SubjectAltName, pem,
+    Certificate, CertificateBuilder, DistinguishedName, ExtendedKeyUsage, Issuer, KeyUsage,
+    PrivateKey, SubjectAltName, Validity, pem,
 };
 use time::{Duration, OffsetDateTime};
 use vaelway_core::config::DevCaConfig;
@@ -50,27 +50,23 @@ impl DevCa {
         let not_before = now - Duration::minutes(5);
         let not_after = now + Duration::days(i64::from(config.validity_days));
 
-        let built = CertificateBuilder::new()
-            .subject(
-                DistinguishedName::new()
-                    .common_name(&config.common_name)
-                    .organization("Vaelway Local Dev CA"),
-            )
-            .validity(not_before, not_after)
-            .ca(Some(0))
-            .key_usage(
-                KeyUsage::KEY_CERT_SIGN | KeyUsage::CRL_SIGN | KeyUsage::DIGITAL_SIGNATURE,
-                true,
-            )
-            .generate_ecdsa_p256()
-            .map_err(|err| VaelwayError::Tls(format!("failed to generate Dev CA key: {err}")))?
-            .build()
-            .map_err(|err| VaelwayError::Tls(format!("failed to build Dev CA cert: {err}")))?;
+        let key = PrivateKey::generate_p256()
+            .map_err(|err| VaelwayError::Tls(format!("failed to generate Dev CA key: {err}")))?;
+        let certificate = CertificateBuilder::new(
+            DistinguishedName::new()
+                .common_name(&config.common_name)
+                .organization("Vaelway Local Dev CA"),
+            Validity::new(not_before, not_after).map_err(tls_builder_error)?,
+        )
+        .ca_with_path_len(Some(0))
+        .key_usage(KeyUsage::KEY_CERT_SIGN | KeyUsage::CRL_SIGN | KeyUsage::DIGITAL_SIGNATURE)
+        .self_sign(&key)
+        .map_err(|err| VaelwayError::Tls(format!("failed to build Dev CA cert: {err}")))?;
 
         Ok(Self {
-            ca_cert_pem: built.certificate.pem,
-            ca_cert_der: built.certificate.der,
-            ca_key_der: built.private_key.der,
+            ca_cert_pem: certificate.to_pem().map_err(tls_builder_error)?,
+            ca_cert_der: certificate.into_der(),
+            ca_key_der: key.to_pkcs8_der().map_err(tls_builder_error)?,
             ca_not_after: not_after,
             config: config.clone(),
         })
@@ -167,25 +163,25 @@ impl DevCa {
             requested_end
         };
 
-        let issuer = IssuerMaterial::from_der(self.ca_cert_der.clone(), self.ca_key_der.to_vec());
-        let built = CertificateBuilder::new()
-            .subject(DistinguishedName::new().common_name(&primary))
-            .validity(not_before, not_after)
-            .not_ca()
-            .key_usage(
-                KeyUsage::DIGITAL_SIGNATURE | KeyUsage::KEY_ENCIPHERMENT,
-                true,
-            )
-            .extended_key_usage(&[ExtendedKeyUsage::ServerAuth], false)
-            .san(&sans)
-            .issuer(issuer)
-            .map_err(|err| VaelwayError::Tls(format!("invalid Dev CA issuer material: {err}")))?
-            .generate_ecdsa_p256()
-            .map_err(|err| VaelwayError::Tls(format!("failed to generate leaf key: {err}")))?
-            .build()
+        let issuer = Issuer::new(
+            Certificate::from_der(&self.ca_cert_der).map_err(tls_builder_error)?,
+            PrivateKey::from_pkcs8_der(&self.ca_key_der).map_err(tls_builder_error)?,
+        )
+        .map_err(tls_builder_error)?;
+        let key = PrivateKey::generate_p256().map_err(tls_builder_error)?;
+        let builder = CertificateBuilder::new(
+            DistinguishedName::new().common_name(&primary),
+            Validity::new(not_before, not_after).map_err(tls_builder_error)?,
+        )
+        .not_ca()
+        .key_usage(KeyUsage::DIGITAL_SIGNATURE)
+        .extended_key_usage(vec![ExtendedKeyUsage::ServerAuth])
+        .san(sans);
+        let certificate = issuer
+            .issue(&builder, &key.public_key())
             .map_err(|err| VaelwayError::Tls(format!("failed to sign leaf cert: {err}")))?;
 
-        let mut cert_chain_pem = built.certificate.pem;
+        let mut cert_chain_pem = certificate.to_pem().map_err(tls_builder_error)?;
         if !cert_chain_pem.ends_with('\n') {
             cert_chain_pem.push('\n');
         }
@@ -195,7 +191,7 @@ impl DevCa {
         Ok(StoredCertificate {
             metadata,
             cert_chain_pem,
-            private_key_pem: built.private_key.pem,
+            private_key_pem: key.to_pkcs8_pem().map_err(tls_builder_error)?,
         })
     }
 
@@ -211,33 +207,31 @@ impl DevCa {
         let not_before = now - Duration::minutes(5);
         let not_after = now + Duration::days(i64::from(days.max(1)));
 
-        let built = CertificateBuilder::new()
-            .subject(DistinguishedName::new().common_name(&primary))
-            .validity(not_before, not_after)
-            .not_ca()
-            .key_usage(
-                KeyUsage::DIGITAL_SIGNATURE | KeyUsage::KEY_ENCIPHERMENT,
-                true,
-            )
-            .extended_key_usage(&[ExtendedKeyUsage::ServerAuth], false)
-            .san(&sans)
-            .generate_ecdsa_p256()
-            .map_err(|err| VaelwayError::Tls(format!("failed to generate self-signed key: {err}")))?
-            .build()
-            .map_err(|err| VaelwayError::Tls(format!("failed to build self-signed cert: {err}")))?;
+        let key = PrivateKey::generate_p256().map_err(tls_builder_error)?;
+        let certificate = CertificateBuilder::new(
+            DistinguishedName::new().common_name(&primary),
+            Validity::new(not_before, not_after).map_err(tls_builder_error)?,
+        )
+        .not_ca()
+        .key_usage(KeyUsage::DIGITAL_SIGNATURE)
+        .extended_key_usage(vec![ExtendedKeyUsage::ServerAuth])
+        .san(sans)
+        .self_sign(&key)
+        .map_err(|err| VaelwayError::Tls(format!("failed to build self-signed cert: {err}")))?;
 
-        let metadata = parse_cert_metadata(
-            primary,
-            &built.certificate.pem,
-            CertSource::SelfSigned,
-            false,
-        )?;
+        let cert_chain_pem = certificate.to_pem().map_err(tls_builder_error)?;
+        let metadata =
+            parse_cert_metadata(primary, &cert_chain_pem, CertSource::SelfSigned, false)?;
         Ok(StoredCertificate {
             metadata,
-            cert_chain_pem: built.certificate.pem,
-            private_key_pem: built.private_key.pem,
+            cert_chain_pem,
+            private_key_pem: key.to_pkcs8_pem().map_err(tls_builder_error)?,
         })
     }
+}
+
+fn tls_builder_error(err: neotales_x509::BuilderError) -> VaelwayError {
+    VaelwayError::Tls(format!("certificate construction failed: {err}"))
 }
 
 /// Converts domain/IP strings into `neotales_x509::SubjectAltName` entries.

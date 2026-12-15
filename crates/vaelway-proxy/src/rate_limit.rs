@@ -51,7 +51,7 @@ impl BoundedRateLimitStore {
             for key in expired {
                 // Explicit removal keeps the hard ceiling even if the wall clock used by
                 // the wrapped store moves backwards relative to our monotonic deadlines.
-                self.inner.forget(&key).await?;
+                self.inner.delete(&key).await?;
                 entries.remove(&key);
             }
         }
@@ -94,13 +94,13 @@ impl RateLimitStore for BoundedRateLimitStore {
         })
     }
 
-    fn forget<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Result<(), RateLimitStoreError>> {
+    fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Result<(), RateLimitStoreError>> {
         Box::pin(async move {
             let mut entries = self.admitted.lock().await;
             let key = self.key(key, &mut entries).await?;
             // One overflow client must never clear the shared penalty bucket.
             if key != OVERFLOW {
-                self.inner.forget(&key).await?;
+                self.inner.delete(&key).await?;
                 entries.remove(&key);
             }
             Ok(())
@@ -111,7 +111,7 @@ impl RateLimitStore for BoundedRateLimitStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neotales_resilience::{GcraRateLimiter, RateLimit};
+    use neotales_resilience::{GcraLimit, GcraRateLimiter, RateLimitDecision};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -135,10 +135,10 @@ mod tests {
                     if limiter
                         .attempt(
                             &format!("{task}:{n}"),
-                            RateLimit::per(1, Duration::from_hours(24)).unwrap(),
+                            GcraLimit::per(1, Duration::from_hours(24)).unwrap(),
                         )
                         .await
-                        .is_ok_and(|r| r.is_ok())
+                        .is_ok_and(|r| matches!(r, RateLimitDecision::Allowed(_)))
                     {
                         allowed.fetch_add(1, Ordering::Relaxed);
                     }
@@ -154,7 +154,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_admissions_are_reclaimed_before_overflow_and_forget_cannot_clear_overflow() {
+    async fn expired_admissions_are_reclaimed_before_overflow_and_delete_cannot_clear_overflow() {
         let store = BoundedRateLimitStore {
             capacity: 2,
             ..Default::default()
@@ -186,7 +186,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        store.forget("overflow-b").await.unwrap();
+        store.delete("overflow-b").await.unwrap();
         assert_eq!(
             store.get("overflow-c").await.unwrap().as_deref(),
             Some("penalty")

@@ -97,14 +97,14 @@ getrandom = { version = "0.4.4", features = ["sys_rng"] }
 tempfile = "3.27.0"
 
 # Neotales & Vaelx ecosystem
-neotales-config = { version = "0.0.0-alpha.0", default-features = false, features = ["args", "dotenv", "environment", "ini", "json", "reload", "toml", "yaml"] }
-neotales-env = "0.0.0-alpha.1"
-neotales-dotenv = "0.0.0-alpha.1"
-neotales-x509 = "0.0.0-alpha.6"
-neotales-age = "0.0.0-alpha.6"
-neotales-resilience = "0.0.0-alpha.2"
-neotales-resilience-http = "0.0.0-alpha.2"
-neotales-retry = "0.0.0-alpha.2"
-vaelx-auth-verify = "0.0.0-alpha.1"
-vaelx-audit-core = { version = "0.0.0-alpha.1", default-features = false, features = ["tracing"] }
-vaelx-audit = { version = "0.0.0-alpha.1", default-features = false, features = ["hash-chain", "tracing"] }
+neotales-config = { version = "0.1.0", default-features = false, features = ["args", "dotenv", "environment", "ini", "json", "reload", "toml", "yaml"] }
+neotales-env = "0.1.0"
+neotales-dotenv = "0.1.0"
+neotales-x509 = "0.1.0"
+neotales-age = "0.1.0"
+neotales-resilience = "0.1.0"
+neotales-resilience-http = "0.1.0"
+neotales-retry = "0.1.0"
+vaelx-auth-verify = "0.1.0"
+vaelx-audit-core = { version = "0.1.0", default-features = false, features = ["tracing"] }
+vaelx-audit = { version = "0.1.0", default-features = false, features = ["hash-chain", "tracing"] }

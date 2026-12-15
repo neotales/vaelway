@@ -10,7 +10,9 @@ use std::time::Duration as StdDuration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use neotales_age::AgeFile;
-use neotales_x509::{CertificateBuilder, DistinguishedName, pem};
+use neotales_x509::{
+    CertificateBuilder, DistinguishedName, PrivateKey, RequestBuilder, Validity, pem,
+};
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
@@ -1368,15 +1370,14 @@ fn build_leaf_key_and_csr(
             .map_err(|err| VaelwayError::Acme(format!("failed to encode leaf key PEM: {err}")))?,
     );
 
-    let csr = CertificateBuilder::new()
-        .subject(DistinguishedName::new().common_name(&domains[0]))
-        .san(&sans)
-        .private_key_pkcs8_der(pkcs8_der.as_bytes())
-        .map_err(|err| VaelwayError::Acme(format!("failed to attach leaf key to CSR: {err}")))?
-        .build_request()
+    let key = PrivateKey::from_pkcs8_der(pkcs8_der.as_bytes())
+        .map_err(|err| VaelwayError::Acme(format!("failed to attach leaf key to CSR: {err}")))?;
+    let csr = RequestBuilder::new(DistinguishedName::new().common_name(&domains[0]))
+        .san(sans)
+        .sign(&key)
         .map_err(|err| VaelwayError::Acme(format!("failed to build PKCS#10 CSR: {err}")))?;
 
-    Ok((leaf_key_pem, csr.der))
+    Ok((leaf_key_pem, csr.into_der()))
 }
 
 fn build_tls_alpn01_cert(
@@ -1400,17 +1401,27 @@ fn build_tls_alpn01_cert(
     };
 
     let now = OffsetDateTime::now_utc();
-    let built = CertificateBuilder::new()
-        .subject(DistinguishedName::new().common_name(identifier_value))
-        .san(&[san])
-        .validity(now - Duration::minutes(5), now + Duration::hours(24))
-        .extra_extension(OID_ACME_IDENTIFIER, true, der_octet_string)
-        .generate_ecdsa_p256()
-        .map_err(|err| VaelwayError::Acme(format!("failed to generate TLS-ALPN-01 key: {err}")))?
-        .build()
-        .map_err(|err| VaelwayError::Acme(format!("failed to build TLS-ALPN-01 cert: {err}")))?;
+    let key = PrivateKey::generate_p256()
+        .map_err(|err| VaelwayError::Acme(format!("failed to generate TLS-ALPN-01 key: {err}")))?;
+    let validity = Validity::new(now - Duration::minutes(5), now + Duration::hours(24))
+        .map_err(|err| VaelwayError::Acme(format!("invalid TLS-ALPN-01 validity: {err}")))?;
+    let certificate = CertificateBuilder::new(
+        DistinguishedName::new().common_name(identifier_value),
+        validity,
+    )
+    .san(vec![san])
+    .extra_extension(OID_ACME_IDENTIFIER, true, der_octet_string)
+    .map_err(|err| VaelwayError::Acme(format!("invalid TLS-ALPN-01 extension: {err}")))?
+    .self_sign(&key)
+    .map_err(|err| VaelwayError::Acme(format!("failed to build TLS-ALPN-01 cert: {err}")))?;
 
-    Ok((built.certificate.pem, built.private_key.pem))
+    Ok((
+        certificate
+            .to_pem()
+            .map_err(|err| VaelwayError::Acme(err.to_string()))?,
+        key.to_pkcs8_pem()
+            .map_err(|err| VaelwayError::Acme(err.to_string()))?,
+    ))
 }
 
 /// Keeps unused imports quiet if `AcmeClient` directory path helper is needed by callers.

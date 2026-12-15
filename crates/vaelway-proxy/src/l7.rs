@@ -17,7 +17,9 @@ use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use neotales_resilience::{GcraRateLimiter, Permit, RateLimit};
+use neotales_resilience::{
+    GcraLimit, GcraRateLimiter, Permit, SequentialCause, SequentialDecision,
+};
 use neotales_resilience_http::{may_retry_method, retry_after, retry_status};
 use neotales_retry::{Delay, RetryPolicy};
 use time::OffsetDateTime;
@@ -736,8 +738,7 @@ impl Middleware {
         if let Some(audience) = &config.audience {
             verifier = verifier.require_audience(audience);
         }
-        Ok(verifier
-            .clock_skew_secs(i64::try_from(config.clock_skew.0.as_secs()).unwrap_or(i64::MAX)))
+        Ok(verifier.clock_skew_secs(config.clock_skew.0.as_secs()))
     }
 
     async fn security(
@@ -768,7 +769,7 @@ impl Middleware {
             ] {
                 if let Some(count) = count {
                     let spec =
-                        RateLimit::per(count, Duration::from_secs(seconds)).map_err(|_| {
+                        GcraLimit::per(count, Duration::from_secs(seconds)).map_err(|_| {
                             response(StatusCode::SERVICE_UNAVAILABLE, "invalid rate limit")
                         })?;
                     checks.push((format!("{}:{partition}:{seconds}", route.name), spec));
@@ -777,7 +778,7 @@ impl Middleware {
             if let Some(count) = limit.route_limit {
                 checks.push((
                     format!("{}:aggregate", route.name),
-                    RateLimit::per_second(count).map_err(|_| {
+                    GcraLimit::per_second(count).map_err(|_| {
                         response(StatusCode::SERVICE_UNAVAILABLE, "invalid rate limit")
                     })?,
                 ));
@@ -786,9 +787,17 @@ impl Middleware {
                 .iter()
                 .map(|(key, limit)| (key.as_str(), *limit))
                 .collect();
-            match self.limiter.attempt_all(&checks).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
+            match self.limiter.attempt_sequential(&checks).await {
+                Ok(SequentialDecision::Allowed(_)) => {}
+                Ok(SequentialDecision::Incomplete {
+                    failed_index,
+                    cause: SequentialCause::Denied(error),
+                    ..
+                }) => {
+                    // Preserve the alpha API's best-effort refunds on a later denial.
+                    for &(key, limit) in checks[..failed_index].iter().rev() {
+                        let _ = self.limiter.give_back(key, limit).await;
+                    }
                     let mut res = response(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
                     let duration = error.retry_after();
                     let seconds = duration
@@ -798,7 +807,7 @@ impl Middleware {
                     insert(res.headers_mut(), "retry-after", &seconds.to_string());
                     return Err(res);
                 }
-                Err(_) => {
+                _ => {
                     return Err(response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "rate limiter unavailable",
@@ -1367,10 +1376,10 @@ async fn dispatch(
     let attempts = retry.map_or(1, |r| r.max_attempts);
     let policy = RetryPolicy::new(
         attempts,
-        Delay::JitteredExponential {
-            base: retry.map_or(Duration::ZERO, |r| r.base_delay.0),
-            max: retry.map_or(Duration::ZERO, |r| r.max_delay.0),
-        },
+        Delay::decorrelated_jitter(
+            retry.map_or(Duration::ZERO, |r| r.base_delay.0),
+            retry.map_or(Duration::ZERO, |r| r.max_delay.0),
+        ),
     )
     .expect("validated retry count")
     .with_budget(retry.map_or(service.request_timeout, |r| r.budget.0));

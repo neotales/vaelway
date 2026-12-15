@@ -176,7 +176,7 @@ fn build_verifier(jwt: &JwtAuthConfig) -> Result<TokenVerifier, VaelwayError> {
     if let Some(audience) = jwt.audience.as_deref() {
         verifier = verifier.require_audience(audience);
     }
-    let skew = i64::try_from(jwt.clock_skew.as_duration().as_secs()).unwrap_or(i64::MAX);
+    let skew = jwt.clock_skew.as_duration().as_secs();
     Ok(verifier.clock_skew_secs(skew))
 }
 

@@ -1069,42 +1069,41 @@ async fn start_mock_acme_server(
     tokio::task::JoinHandle<()>,
 ) {
     let now = OffsetDateTime::now_utc();
-    let ca_built = CertificateBuilder::new()
-        .subject(DistinguishedName::new().common_name("Mock ACME Root CA"))
-        .validity(now - Duration::minutes(5), now + Duration::days(365))
-        .ca(Some(0))
-        .key_usage(KeyUsage::KEY_CERT_SIGN | KeyUsage::CRL_SIGN, true)
-        .generate_ecdsa_p256()
-        .unwrap()
-        .build()
-        .unwrap();
+    let ca_key = neotales_x509::PrivateKey::generate_p256().unwrap();
+    let ca_certificate = CertificateBuilder::new(
+        DistinguishedName::new().common_name("Mock ACME Root CA"),
+        neotales_x509::Validity::new(now - Duration::minutes(5), now + Duration::days(365))
+            .unwrap(),
+    )
+    .ca_with_path_len(Some(0))
+    .key_usage(KeyUsage::KEY_CERT_SIGN | KeyUsage::CRL_SIGN)
+    .self_sign(&ca_key)
+    .unwrap();
 
-    let server_built = CertificateBuilder::new()
-        .subject(DistinguishedName::new().common_name("127.0.0.1"))
-        .san(&[
-            neotales_x509::SubjectAltName::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            neotales_x509::SubjectAltName::Dns("localhost".to_owned()),
-        ])
-        .validity(now - Duration::minutes(5), now + Duration::days(30))
-        .not_ca()
-        .issuer(&ca_built)
-        .unwrap()
-        .generate_ecdsa_p256()
-        .unwrap()
-        .build()
+    let ca_pem = ca_certificate.to_pem().unwrap();
+    let ca_der = ca_certificate.as_der().to_vec();
+    let ca_signing_key = SigningKey::from_pkcs8_der(&ca_key.to_pkcs8_der().unwrap()).unwrap();
+    let issuer = neotales_x509::Issuer::new(ca_certificate, ca_key).unwrap();
+    let server_private_key = neotales_x509::PrivateKey::generate_p256().unwrap();
+    let server_builder = CertificateBuilder::new(
+        DistinguishedName::new().common_name("127.0.0.1"),
+        neotales_x509::Validity::new(now - Duration::minutes(5), now + Duration::days(30)).unwrap(),
+    )
+    .san(vec![
+        neotales_x509::SubjectAltName::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        neotales_x509::SubjectAltName::Dns("localhost".to_owned()),
+    ])
+    .not_ca();
+    let server_certificate = issuer
+        .issue(&server_builder, &server_private_key.public_key())
         .unwrap();
 
     let ca_pem_path = temp_dir.join("mock-acme-ca.crt.pem");
-    std::fs::write(&ca_pem_path, &ca_built.certificate.pem).unwrap();
-
-    let ca_signing_key = SigningKey::from_pkcs8_der(&ca_built.private_key.der).unwrap();
+    std::fs::write(&ca_pem_path, &ca_pem).unwrap();
 
     let server_key = certified_key_from_pem(
-        &format!(
-            "{}{}",
-            server_built.certificate.pem, ca_built.certificate.pem
-        ),
-        &server_built.private_key.pem,
+        &format!("{}{}", server_certificate.to_pem().unwrap(), ca_pem),
+        &server_private_key.to_pkcs8_pem().unwrap(),
         &provider,
     )
     .unwrap();
@@ -1128,8 +1127,8 @@ async fn start_mock_acme_server(
         dns_fail: AtomicBool::new(false),
         dns_trigger_fail: AtomicBool::new(false),
         base_url,
-        ca_cert_pem: ca_built.certificate.pem,
-        ca_cert_der: ca_built.certificate.der,
+        ca_cert_pem: ca_pem,
+        ca_cert_der: ca_der,
         ca_signing_key,
         http_challenge_addr,
         tls_alpn_addr,
