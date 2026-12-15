@@ -1852,3 +1852,48 @@ async fn cli_live_explain_succeeds_with_redacted_admin_secrets() {
     assert_eq!(explanation["source"], "live", "{explanation}");
     running.shutdown().await.unwrap();
 }
+
+#[test]
+fn doctor_warns_disabled_on_demand_and_oidc_and_explain_reports_disabled_oidc() {
+    let dir = TempDir::new().unwrap();
+    let state = dir.path().join("state");
+    let config = serde_json::json!({
+        "state_dir": state,
+        "tls": {"store": {"type": "memory"}},
+        "listeners": {"http": {"bind": "127.0.0.1:18081", "protocol": "http"}},
+        "services": {"app": {"upstreams": [{"address": "127.0.0.1:9000"}]}},
+        "routes": {"app": {"paths": ["/app"], "service": "app", "oidc": {"enabled": false}}},
+        "acme": {"on_demand": {"enabled": false}},
+        "admin": {"oidc": {"enabled": false}}
+    });
+    fs::write(dir.path().join("cfg.json"), config.to_string()).unwrap();
+    let doctor = parsed(&cli(dir.path(), &["doctor", "-c", "cfg.json", "--json"]), 0);
+    let checks = doctor["checks"].as_array().unwrap();
+    let has_warn = |name: &str| {
+        checks
+            .iter()
+            .any(|c| c["check"] == name && c["status"] == "warn")
+    };
+    assert!(has_warn("acme.on_demand"), "{doctor}");
+    assert!(has_warn("route.app.oidc"), "{doctor}");
+    assert!(has_warn("admin.oidc"), "{doctor}");
+
+    let explain = parsed(
+        &cli(
+            dir.path(),
+            &[
+                "explain",
+                "-c",
+                "cfg.json",
+                "--host",
+                "example.com",
+                "--path",
+                "/app",
+                "--json",
+            ],
+        ),
+        0,
+    );
+    assert_eq!(explain["matched_route"], "app", "{explain}");
+    assert_eq!(explain["middleware"]["oidc"], false, "{explain}");
+}

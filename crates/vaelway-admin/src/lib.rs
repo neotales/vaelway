@@ -23,6 +23,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 ///
 /// The integration test crate can only name this crate and its dev-dependencies. These
 /// re-exports keep the suite on the locked dependency graph.
+#[doc(hidden)]
 pub mod external {
     pub use serde_json;
     pub use time;

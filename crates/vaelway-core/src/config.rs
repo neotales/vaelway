@@ -502,7 +502,7 @@ pub struct Http3Config {
     /// Advertise `Alt-Svc: h3=...` on HTTPS TCP responses (default `true`).
     #[serde(default = "default_true")]
     pub advertise_alt_svc: bool,
-    /// `Alt-Svc` `ma` (max-age seconds) value (default 86400).
+    /// `Alt-Svc` `ma` (max-age) value in seconds (not a duration string; default 86400 seconds).
     #[serde(default = "default_alt_svc_max_age")]
     pub alt_svc_max_age: u32,
     /// Maximum concurrent bidirectional streams per QUIC connection (default 100).
@@ -567,8 +567,8 @@ pub struct ProxyProtocolInboundConfig {
     pub allow_versions: Vec<ProxyProtocolVersion>,
     /// Maximum duration allowed to read the PROXY header before closing the connection.
     pub read_timeout: ConfigDuration,
-    /// Maximum allowed PROXY header size in bytes (`16..=65536`, defaults to `4096`).
-    pub max_header_bytes: usize,
+    /// Maximum allowed PROXY header size as a [`ConfigByteSize`] (`16..=65536` bytes, defaults to `4096`); accepts a bare integer or a string such as `"4kib"`.
+    pub max_header_bytes: ConfigByteSize,
 }
 
 impl Default for ProxyProtocolInboundConfig {
@@ -579,7 +579,7 @@ impl Default for ProxyProtocolInboundConfig {
             trusted_lists: Vec::new(),
             allow_versions: vec![ProxyProtocolVersion::V1, ProxyProtocolVersion::V2],
             read_timeout: ConfigDuration::from_secs(2),
-            max_header_bytes: 4096,
+            max_header_bytes: ConfigByteSize::from_bytes(4096),
         }
     }
 }
@@ -629,7 +629,7 @@ pub struct HttpRouteConfig {
     pub retry: Option<RetryConfig>,
     /// Optional GCRA rate limiting rule.
     pub rate_limit: Option<RateLimitConfig>,
-    /// Optional stateless Ed25519 JWT/JWKS forward-auth verification.
+    /// Optional stateless JWT/JWKS forward-auth verification (RS256/ES256/ES384/EdDSA).
     pub jwt_auth: Option<JwtAuthConfig>,
     /// Optional OIDC Authorization Code + PKCE (`S256`) browser authentication (hot-reloadable).
     #[serde(default)]
@@ -1726,8 +1726,8 @@ pub struct CompressionConfig {
     pub enabled: bool,
     /// Candidate algorithms in server-preference order (default `[Zstd, Br, Gzip]`).
     pub algorithms: Vec<CompressionAlgorithm>,
-    /// Minimum size in bytes before compressing (default `1024`).
-    pub min_bytes: u64,
+    /// Minimum size before compressing as a [`ConfigByteSize`] (default `1024` bytes); accepts a bare integer or a string such as `"1kib"`.
+    pub min_bytes: ConfigByteSize,
     /// gzip effort (`1..=9`, default `4`).
     pub gzip_level: u32,
     /// Brotli quality (`0..=11`, default `4`).
@@ -1752,7 +1752,7 @@ impl Default for CompressionConfig {
         Self {
             enabled: true,
             algorithms: default_compression_algorithms(),
-            min_bytes: 1024,
+            min_bytes: ConfigByteSize::from_bytes(1024),
             gzip_level: 4,
             brotli_quality: 4,
             zstd_level: ZstdLevel::Fastest,
@@ -2422,7 +2422,7 @@ pub struct AdminConfig {
     pub bind: SocketAddr,
     /// Static Bearer / `X-API-Key` tokens permitted on `/api/v1/*`.
     pub bearer_tokens: Vec<SecretString>,
-    /// Optional Ed25519 JWT/JWKS authentication for `/api/v1/*`.
+    /// Optional JWT/JWKS authentication for `/api/v1/*` (RS256/ES256/ES384/EdDSA).
     pub jwt: Option<JwtAuthConfig>,
     /// Optional OIDC Authorization Code + PKCE (`S256`) SSO for the dashboard (startup-only).
     #[serde(default)]
@@ -3002,7 +3002,7 @@ fn validate_listener_proxy_protocol(
             "proxy_protocol.read_timeout must be greater than zero",
         ));
     }
-    if !(16..=65_536).contains(&pp.max_header_bytes) {
+    if !(16..=65_536).contains(&pp.max_header_bytes.as_u64()) {
         issues.push(ValidationIssue::new(
             format!("listeners.{name}.proxy_protocol.max_header_bytes"),
             "proxy_protocol.max_header_bytes must be between 16 and 65536",

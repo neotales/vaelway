@@ -343,7 +343,7 @@ fn proxy_protocol_inbound_validation_rules() {
         pp.trusted_cidrs = vec!["10.0.0.0/8".parse().unwrap()];
         pp.allow_versions.clear();
         pp.read_timeout = ConfigDuration::from_secs(0);
-        pp.max_header_bytes = 15;
+        pp.max_header_bytes = vaelway_core::types::ConfigByteSize::from_bytes(15);
     }
     for prefix in [
         "listeners.http.proxy_protocol.allow_versions",
@@ -357,7 +357,7 @@ fn proxy_protocol_inbound_validation_rules() {
         .get_mut("http")
         .unwrap()
         .proxy_protocol
-        .max_header_bytes = 65_537;
+        .max_header_bytes = vaelway_core::types::ConfigByteSize::from_bytes(65_537);
     assert!(has_issue(
         &bad_bounds,
         "listeners.http.proxy_protocol.max_header_bytes"
@@ -373,14 +373,14 @@ fn proxy_protocol_inbound_validation_rules() {
     );
     let pp = &mut valid_list.listeners.get_mut("http").unwrap().proxy_protocol;
     pp.trusted_lists = vec!["nlb".into()];
-    pp.max_header_bytes = 16;
+    pp.max_header_bytes = vaelway_core::types::ConfigByteSize::from_bytes(16);
     assert!(valid_list.validate().is_ok());
     valid_list
         .listeners
         .get_mut("http")
         .unwrap()
         .proxy_protocol
-        .max_header_bytes = 65_536;
+        .max_header_bytes = vaelway_core::types::ConfigByteSize::from_bytes(65_536);
     assert!(valid_list.validate().is_ok());
 
     let mut inherited = cfg;

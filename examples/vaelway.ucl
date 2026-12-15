@@ -14,6 +14,14 @@ listeners "http" {
   http2 = true
   h2c = false
   redirect_https_port = 443
+
+  # Inbound HAProxy PROXY protocol v1/v2 (disabled here; enable only
+  # behind a trusted proxy that sends it).
+  proxy_protocol {
+    enabled = false
+    trusted_cidrs = ["127.0.0.0/8", "10.0.0.0/8"]
+    max_header_bytes = "4kib"
+  }
 }
 
 listeners "https" {
@@ -22,6 +30,12 @@ listeners "https" {
   tls = true
   http2 = true
   h2c = false
+
+  # HTTP/3 (QUIC/UDP); alt_svc_max_age is in seconds.
+  http3 {
+    enabled = true
+    alt_svc_max_age = 86400
+  }
 }
 
 # Postgres and MySQL are not SNI-dispatchable. One TCP service per listener.
@@ -41,6 +55,18 @@ listeners "redis" {
   bind = 0.0.0.0:6379
   protocol = tcp
   tls = true
+}
+
+# Named IP lists referenced by ip_filter blocks. "bans" is API-managed
+# (dynamic entries with per-entry TTLs via the Admin API).
+ip_lists "bans" {
+  source = api
+  max_entries = 50000
+}
+
+ip_lists "private_allow" {
+  source = inline
+  cidrs = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
 }
 
 services "api" {
@@ -128,7 +154,61 @@ routes "api" {
     budget = 5s
     retry_on_status = true
   }
+
+  ip_filter {
+    allow_lists = ["private_allow"]
+    deny_lists = ["bans"]
+  }
+
+  cors {
+    enabled = true
+    allow_origins = ["https://example.com"]
+    allow_methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+    allow_headers = ["Authorization", "Content-Type"]
+    expose_headers = ["X-Request-Id"]
+    allow_credentials = false
+    max_age = 1h
+  }
+
+  compression {
+    enabled = true
+    algorithms = [zstd, br, gzip]
+    min_bytes = "1kib"
+    gzip_level = 4
+    brotli_quality = 4
+  }
+
+  # JWT forward-auth via JWKS (RS256/ES256/ES384/EdDSA) -- uncomment and
+  # point at your IdP:
+  # jwt_auth {
+  #   jwks_url = "https://auth.example.com/.well-known/jwks.json"
+  #   issuer = "https://auth.example.com"
+  #   audience = "api"
+  # }
+
+  # OIDC browser login for this route -- uncomment with real IdP values:
+  # oidc {
+  #   issuer = "https://auth.example.com"
+  #   client_id = "vaelway-api"
+  #   client_secret = "${OIDC_CLIENT_SECRET}"
+  #   redirect_url = "https://api.example.com/__vaelway/oidc/callback"
+  #   cookie_secret = "${OIDC_COOKIE_SECRET}"
+  # }
+
+  # Traffic mirroring to the staged green slot -- uncomment:
+  # mirror {
+  #   service = api
+  #   slot = green
+  #   percentage = 10.0
+  # }
 }
+
+# Edge-local static files -- uncomment and set a real root:
+# routes "static" {
+#   hosts = ["www.example.com"]
+#   paths = ["/assets/{*rest}"]
+#   file_server { root = "/var/www/assets" fallback = "index.html" }
+# }
 
 tcp_services "postgres" {
   listener = postgres
@@ -209,6 +289,13 @@ acme {
     propagation_delay = 5s
     ttl = 60
   }
+
+  # On-Demand TLS for uncached SNIs -- uncomment with an issuer enabled:
+  # on_demand {
+  #   enabled = true
+  #   ask_url = "https://ask.example.com/check"
+  #   allowed_domain_suffixes = [".example.com"]
+  # }
 }
 
 admin {

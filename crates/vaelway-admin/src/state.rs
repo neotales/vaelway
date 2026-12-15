@@ -175,6 +175,7 @@ pub struct AdminState {
     pub ip_list_ops: Arc<dyn IpListAdminOps>,
     auth: AuthMaterial,
     pub(crate) oidc_client: Arc<vaelway_tls::oidc::OidcClient>,
+    oidc_client_explicit: bool,
     jwks_cache: Arc<JwksCache>,
     pub(crate) sessions: crate::session::Sessions,
 }
@@ -231,6 +232,7 @@ impl AdminState {
             ip_list_ops,
             auth,
             oidc_client,
+            oidc_client_explicit: false,
             jwks_cache,
         })
     }
@@ -238,6 +240,11 @@ impl AdminState {
     /// Replaces the shared JWKS cache backing `admin.jwt` verification and
     /// rebuilds the auth material against it. Called by the runtime with the
     /// `<state_dir>/jwks/`-backed cache shared with the proxy data plane.
+    ///
+    /// If an OIDC client was explicitly injected with [`Self::with_oidc_client`],
+    /// it is preserved verbatim (only the JWKS cache and auth material are
+    /// updated); otherwise the default OIDC client is rebuilt against `cache`.
+    /// Call `with_oidc_client(custom).with_jwks_cache(cache)` to keep `custom`.
     #[must_use]
     pub fn with_jwks_cache(mut self, cache: Arc<JwksCache>) -> Self {
         // Validation is cache-independent and already passed in `try_new`;
@@ -245,7 +252,9 @@ impl AdminState {
         match validate_admin_auth_with_cache(&self.config, cache.clone()) {
             Ok(auth) => {
                 self.auth = auth;
-                self.oidc_client = Arc::new(vaelway_tls::oidc::OidcClient::new(cache.clone()));
+                if !self.oidc_client_explicit {
+                    self.oidc_client = Arc::new(vaelway_tls::oidc::OidcClient::new(cache.clone()));
+                }
                 self.jwks_cache = cache;
             }
             Err(err) => {
@@ -256,9 +265,13 @@ impl AdminState {
     }
 
     /// Replaces the shared OIDC client (e.g. one sharing the runtime JWKS cache).
+    ///
+    /// Marks the client as explicitly injected: a later
+    /// [`Self::with_jwks_cache`] will not silently discard it.
     #[must_use]
     pub fn with_oidc_client(mut self, client: Arc<vaelway_tls::oidc::OidcClient>) -> Self {
         self.oidc_client = client;
+        self.oidc_client_explicit = true;
         self
     }
 

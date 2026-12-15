@@ -350,6 +350,10 @@ impl IpListRegistry {
     }
 
     /// Replaces the compiled matcher for `name` after enforcing entry and catch-all guardrails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaelwayError::Validation`] when the list is unknown, exceeds `max_entries`, or contains a forbidden catch-all network.
     pub fn update_compiled(
         &self,
         name: &str,
@@ -478,6 +482,10 @@ impl IpListRegistry {
     }
 
     /// Inserts or replaces an entry in an `Api` IP list and atomically swaps the compiled matcher.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaelwayError::Validation`] when the list is unknown/not `api`-sourced or already at `max_entries`, and [`VaelwayError::Conflict`] on a duplicate entry.
     pub fn add_api_entry(&self, name: &str, mut entry: ApiIpEntry) -> Result<(), VaelwayError> {
         let map = self.lists.load();
         let handle = map
@@ -523,6 +531,10 @@ impl IpListRegistry {
     }
 
     /// Removes `cidr` from an `Api` IP list and recompiles if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaelwayError::Validation`] when the list is absent.
     pub fn remove_api_entry(&self, name: &str, cidr: IpNet) -> Result<bool, VaelwayError> {
         let map = self.lists.load();
         let handle = map

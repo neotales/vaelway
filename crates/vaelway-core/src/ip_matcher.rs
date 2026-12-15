@@ -156,6 +156,10 @@ pub fn is_catch_all_net(net: IpNet) -> bool {
 /// Parses one CIDR or bare IP address and canonicalizes host bits.
 ///
 /// Rejects catch-all `/0` networks unless `allow_catch_all` is `true`.
+///
+/// # Errors
+///
+/// Returns `Err` when `input` is not a valid IP or CIDR, or is a catch-all network while `allow_catch_all` is `false`.
 pub fn parse_ip_entry(input: &str, allow_catch_all: bool) -> Result<IpNet, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -177,6 +181,10 @@ pub fn parse_ip_entry(input: &str, allow_catch_all: bool) -> Result<IpNet, Strin
 ///
 /// Fails closed on malformed entries, `/0` networks without `allow_catch_all`, or exceeding
 /// `max_entries`.
+///
+/// # Errors
+///
+/// Returns `Err` on the first invalid line, on exceeding `max_entries`, or on a forbidden catch-all network.
 pub fn parse_ip_list_text(
     input: &str,
     max_entries: usize,

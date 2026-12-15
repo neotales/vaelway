@@ -504,10 +504,11 @@ impl CompressionLabelDraft {
             } else {
                 CompressionConfig::default().algorithms
             },
-            min_bytes: self
-                .min_bytes
-                .or_else(|| defaults.and_then(|d| d.min_bytes))
-                .unwrap_or(1024),
+            min_bytes: vaelway_core::types::ConfigByteSize::from_bytes(
+                self.min_bytes
+                    .or_else(|| defaults.and_then(|d| d.min_bytes))
+                    .unwrap_or(1024),
+            ),
             gzip_level: self
                 .gzip_level
                 .or_else(|| defaults.and_then(|d| d.gzip_level))
@@ -647,7 +648,7 @@ impl CollectedContainerLabels {
             }
             "network" => self.network_override = Some(parse_non_empty(&full_key, raw_val)?),
             "lb" => self.lb = Some(parse_lb_algorithm(&full_key, raw_val)?),
-            "service.proxy_protocol_out" => {
+            "proxy_protocol_out" | "service.proxy_protocol_out" => {
                 self.has_l7_markers = true;
                 self.proxy_protocol_out = Some(parse_proxy_protocol_version(&full_key, raw_val)?);
             }
@@ -1822,7 +1823,12 @@ fn is_valid_route_path(pattern: &str) -> bool {
     let mut depth: i32 = 0;
     for ch in pattern.chars() {
         match ch {
-            '{' => depth += 1,
+            '{' => {
+                depth += 1;
+                if depth > 1 {
+                    return false;
+                }
+            }
             '}' => {
                 depth -= 1;
                 if depth < 0 {
@@ -2539,6 +2545,60 @@ mod tests {
     }
 
     #[test]
+    fn nested_brace_route_path_rejected_and_good_container_kept() {
+        assert!(is_valid_route_path("/api/{id}"));
+        assert!(!is_valid_route_path("/api/{a{b}}"));
+        let bad = make_container(
+            "nested1",
+            "nested-bad",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.service", "badsvc"),
+                ("vaelway.host", "bad.example.com"),
+                ("vaelway.path", "/api/{a{b}}"),
+            ],
+            vec![("bridge", "172.17.0.80")],
+            vec![tcp_port(8080, None)],
+        );
+        let good = make_container(
+            "nested2",
+            "nested-good",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.service", "goodsvc"),
+                ("vaelway.host", "good.example.com"),
+                ("vaelway.path", "/api/{id}"),
+            ],
+            vec![("bridge", "172.17.0.81")],
+            vec![tcp_port(8080, None)],
+        );
+        let patch = parse_containers(&[bad, good], &DockerProviderConfig::default());
+        assert!(!patch.services.contains_key("badsvc"), "{patch:?}");
+        assert!(patch.services.contains_key("goodsvc"), "{patch:?}");
+    }
+
+    #[test]
+    fn bare_proxy_protocol_out_label_accepted_for_l7() {
+        let ctr = make_container(
+            "ppbare",
+            "pp-bare",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.service", "api"),
+                ("vaelway.host", "api.example.com"),
+                ("vaelway.proxy_protocol_out", "v2"),
+            ],
+            vec![("bridge", "172.17.0.82")],
+            vec![tcp_port(8080, None)],
+        );
+        let patch = parse_containers(&[ctr], &DockerProviderConfig::default());
+        assert_eq!(
+            patch.services["api"].proxy_protocol_out,
+            Some(ProxyProtocolVersion::V2)
+        );
+    }
+
+    #[test]
     fn route_cors_labels_build_and_validate() {
         let valid = make_container(
             "cors1",
@@ -2652,7 +2712,10 @@ mod tests {
                 CompressionAlgorithm::Zstd
             ]
         );
-        assert_eq!(compression.min_bytes, 512);
+        assert_eq!(
+            compression.min_bytes,
+            vaelway_core::types::ConfigByteSize::from_bytes(512)
+        );
         assert_eq!(compression.gzip_level, 6);
         assert_eq!(compression.brotli_quality, 5);
         assert_eq!(compression.zstd_level, ZstdLevel::Better);

@@ -119,6 +119,13 @@ echoed into errors. A timeout kills and reaps the child. `vaelway doctor`
 checks the program exists, is a regular file, and (Unix) has an execute bit,
 without running it.
 
+> **Environment-variable casing:** `VAELWAY_` overrides lowercase their nested
+> map keys (`Case::Lower`), so a case-sensitive subprocess variable cannot be
+> injected reliably via `VAELWAY_ACME__DNS__ENV__HOOK_TOKEN`. For `acme.dns.env`
+> in `exec`, declare the exact-cased key in the config file instead, e.g.
+> `env = { HOOK_TOKEN = "${HOOK_TOKEN}" }` in TOML (or the UCL/JSON equivalent),
+> where `${HOOK_TOKEN}` is expanded from the process environment or `.env`.
+
 Porkbun clamps TTL to 600 seconds. Set an explicit Porkbun zone for public suffixes
 such as `co.uk`. Route53 defaults to `us-east-1`. Azure and Google OAuth tokens
 are cached with an expiry margin; supplied bearer tokens are not refreshed.

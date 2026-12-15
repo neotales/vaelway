@@ -178,7 +178,7 @@ fn explain(config: VaelwayConfig, request: &Explain, origin: &str) -> Result<Val
         report["rewritten_path"] = json!(rewrite(&path, route.rewrite.as_ref()));
         report["middleware"] = json!({
             "cidr": route.ip_filter, "rate_limit": route.rate_limit,
-            "jwt": route.jwt_auth.is_some(), "oidc": route.oidc.is_some(),
+            "jwt": route.jwt_auth.is_some(), "oidc": route.oidc.as_ref().is_some_and(|c| c.enabled),
             "max_body_bytes": route.max_body_bytes,
             "effective_max_body_bytes": if route.max_body_bytes == 0 { json!("unlimited") } else { json!(route.max_body_bytes) },
             "forward_auth": route.forward_auth,

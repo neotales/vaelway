@@ -1068,6 +1068,12 @@ async fn password_login_session_cookie_csrf_and_logout() {
             )
             .await;
         assert_eq!(result.status, 401);
+        assert_eq!(result.json["error"]["code"], "unauthorized");
+        assert!(
+            result.json["error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty())
+        );
     }
     let login = harness
         .client
@@ -1232,6 +1238,7 @@ async fn password_login_session_cookie_csrf_and_logout() {
 
 #[tokio::test]
 async fn login_rate_limit_blocks_excessive_attempts() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let harness = Harness::start(false, password_admin(), DashboardConfig::default()).await;
     for _ in 0..10 {
         assert_eq!(
@@ -1255,6 +1262,13 @@ async fn login_rate_limit_blocks_excessive_attempts() {
         .unwrap();
     assert_eq!(response.status().as_u16(), 429);
     assert_eq!(response.headers()["retry-after"], "60");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "rate_limited");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty())
+    );
     harness.shutdown().await;
 }
 
@@ -2662,4 +2676,150 @@ async fn oidc_admin_login_flow_issues_session_and_audits() {
         h2.shutdown().await;
     }
     drop(server);
+}
+
+#[tokio::test]
+async fn auth_and_oidc_errors_use_error_envelope() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // No OIDC configured: login/callback must be enveloped 404s, wrong
+    // password an enveloped 401.
+    let harness = Harness::start(false, password_admin(), DashboardConfig::default()).await;
+    let wrong = harness
+        .send(
+            "POST",
+            "/api/v1/auth/login",
+            &json!({"username": "admin", "password": "wrong"}),
+        )
+        .await;
+    assert_eq!(wrong.status, 401);
+    assert_eq!(wrong.json["error"]["code"], "unauthorized");
+
+    for path in ["/api/v1/auth/oidc/login", "/api/v1/auth/oidc/callback"] {
+        let response = harness
+            .client
+            .get(format!("{}{path}", harness.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 404, "{path}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "not_found", "{path}: {body}");
+    }
+    harness.shutdown().await;
+
+    // No users configured: password login is an enveloped 404.
+    let harness = Harness::start(
+        false,
+        AdminConfig {
+            enabled: true,
+            bearer_tokens: vec![SecretString::new("correct-token")],
+            ..AdminConfig::default()
+        },
+        DashboardConfig::default(),
+    )
+    .await;
+    let login = harness
+        .send(
+            "POST",
+            "/api/v1/auth/login",
+            &json!({"username": "admin", "password": "x"}),
+        )
+        .await;
+    assert_eq!(login.status, 404);
+    assert_eq!(login.json["error"]["code"], "not_found");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn ip_list_entries_rejects_out_of_range_limit() {
+    use vaelway_admin::external::vaelway_core::ip_lists::IpListSourceKind;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let harness = Harness::start(
+        false,
+        AdminConfig {
+            enabled: true,
+            bearer_tokens: vec![SecretString::new("correct-token")],
+            ..AdminConfig::default()
+        },
+        DashboardConfig {
+            enabled: false,
+            ..DashboardConfig::default()
+        },
+    )
+    .await;
+    harness
+        .state
+        .ip_lists
+        .upsert_list("bans", IpListSourceKind::Api, 10, false);
+    for limit in [0, 1001] {
+        let result = harness
+            .authed(
+                &format!("/api/v1/ip-lists/bans/entries?limit={limit}"),
+                "correct-token",
+            )
+            .await;
+        assert_eq!(result.status, 400, "limit={limit}: {}", result.json);
+        assert_eq!(result.json["error"]["code"], "bad_request");
+    }
+    let ok = harness
+        .authed("/api/v1/ip-lists/bans/entries?limit=1000", "correct-token")
+        .await;
+    assert_eq!(ok.status, 200);
+    harness.shutdown().await;
+}
+
+#[test]
+fn admin_with_oidc_client_preserved_after_with_jwks_cache() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let deployments = Arc::new(DeploymentManager::in_memory());
+    let mut config = sample_config();
+    config
+        .admin
+        .bearer_tokens
+        .push(SecretString::new("super-secret-token"));
+    let book = Arc::new(Mutex::new(Vec::new()));
+    let state = AdminState::try_new(
+        AdminConfig {
+            enabled: true,
+            bearer_tokens: vec![SecretString::new("correct-token")],
+            ..AdminConfig::default()
+        },
+        DashboardConfig::default(),
+        AdminDependencies {
+            runtime: Arc::new(FakeRuntime {
+                config: Mutex::new(config),
+                deployments: Arc::clone(&deployments),
+            }),
+            proxy_status: Arc::new(FakeProxy {
+                started_at: OffsetDateTime::now_utc(),
+                listening: Arc::new(AtomicBool::new(true)),
+            }),
+            deployments,
+            health_checker: Arc::new(FakeHealth {
+                healthy: Arc::new(AtomicBool::new(false)),
+            }),
+            cert_store: Arc::new(FakeCerts {
+                book: Arc::clone(&book),
+            }),
+            acme: Arc::new(FakeAcme { book }),
+            metrics: PrometheusRecorder::new().handle(),
+            audit: Arc::new(VaelwayAuditLog::new(None, "vaelway-admin").expect("audit")),
+            ready: Arc::new(AtomicBool::new(false)),
+            started_at: OffsetDateTime::now_utc(),
+        },
+    )
+    .expect("admin state");
+    let custom = Arc::new(vaelway_admin::external::vaelway_tls::oidc::OidcClient::new(
+        Arc::new(vaelway_admin::external::vaelway_tls::jwt::JwksCache::new(
+            None,
+        )),
+    ));
+    let cache = Arc::new(vaelway_admin::external::vaelway_tls::jwt::JwksCache::new(
+        None,
+    ));
+    let state = state
+        .with_oidc_client(custom.clone())
+        .with_jwks_cache(cache);
+    assert!(Arc::ptr_eq(&state.oidc_client(), &custom));
 }

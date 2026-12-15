@@ -398,7 +398,7 @@ pub(crate) fn apply(
         }
     }
     if let Some(length) = known_content_length(response.headers(), response.body())
-        && (length == 0 || length < config.min_bytes)
+        && (length == 0 || length < config.min_bytes.as_u64())
     {
         return;
     }
@@ -488,7 +488,7 @@ mod tests {
         let inner = http_body_util::StreamBody::new(futures_util::stream::iter(frames)).boxed();
         let config = CompressionConfig {
             algorithms: vec![CompressionAlgorithm::Gzip],
-            min_bytes: 1,
+            min_bytes: vaelway_core::types::ConfigByteSize::from_bytes(1),
             ..CompressionConfig::default()
         };
         let mut response = Response::new(inner);

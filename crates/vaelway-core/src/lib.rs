@@ -1281,7 +1281,10 @@ mod tests {
         // Serde defaults: present block enables with documented defaults; alias parses.
         let parsed: CompressionConfig = serde_json::from_str("{}").unwrap();
         assert!(parsed.enabled);
-        assert_eq!(parsed.min_bytes, 1024);
+        assert_eq!(
+            parsed.min_bytes,
+            crate::types::ConfigByteSize::from_bytes(1024)
+        );
         assert_eq!(
             parsed.algorithms,
             vec![

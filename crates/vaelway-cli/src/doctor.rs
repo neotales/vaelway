@@ -273,6 +273,7 @@ async fn inspect(config: &VaelwayConfig, upstreams: bool, checks: &mut Vec<Value
     if !config.ip_lists.is_empty() {
         inspect_ip_lists(config, checks);
     }
+    inspect_on_demand_and_oidc(config, checks);
     inspect_file_servers(config, checks);
     if upstreams {
         let mut addresses = std::collections::BTreeSet::new();
@@ -333,6 +334,69 @@ fn writable(path: &Path) -> std::io::Result<()> {
         .open(&probe)?;
     drop(file);
     fs::remove_file(probe)
+}
+
+fn inspect_on_demand_and_oidc(config: &VaelwayConfig, checks: &mut Vec<Value>) {
+    if let Some(od) = &config.acme.on_demand {
+        if od.enabled {
+            let mut warned = false;
+            if !config.acme.enabled && !config.tls.dev_ca.enabled {
+                warned = true;
+                checks.push(check(
+                    "acme.on_demand",
+                    "warn",
+                    "acme.on_demand is enabled but neither acme.enabled nor tls.dev_ca is enabled",
+                    "Enable acme.enabled (with a configured issuer) or tls.dev_ca.enabled so on-demand certificates can be issued.",
+                ));
+            }
+            let has_ask = od
+                .ask_url
+                .as_ref()
+                .is_some_and(|url| !url.trim().is_empty());
+            if !has_ask && od.allowed_domain_suffixes.is_empty() {
+                warned = true;
+                checks.push(check(
+                    "acme.on_demand",
+                    "warn",
+                    "acme.on_demand is enabled without ask_url or allowed_domain_suffixes",
+                    "Set acme.on_demand.ask_url and/or acme.on_demand.allowed_domain_suffixes to bound on-demand issuance.",
+                ));
+            }
+            if !warned {
+                checks.push(check(
+                    "acme.on_demand",
+                    "pass",
+                    "on-demand TLS is enabled with an issuer and an approval guard",
+                    "",
+                ));
+            }
+        } else {
+            checks.push(check(
+                "acme.on_demand",
+                "warn",
+                "acme.on_demand is configured but enabled = false",
+                "Set acme.on_demand.enabled = true, or remove the block if on-demand TLS is not wanted.",
+            ));
+        }
+    }
+    if config.admin.oidc.as_ref().is_some_and(|oidc| !oidc.enabled) {
+        checks.push(check(
+            "admin.oidc",
+            "warn",
+            "admin.oidc is configured but enabled = false",
+            "Set admin.oidc.enabled = true with issuer/client_id/redirect_url/cookie_secret, or remove the block.",
+        ));
+    }
+    for (name, route) in &config.routes {
+        if route.oidc.as_ref().is_some_and(|oidc| !oidc.enabled) {
+            checks.push(check(
+                &format!("route.{name}.oidc"),
+                "warn",
+                format!("routes.{name}.oidc is configured but enabled = false"),
+                "Set routes.<name>.oidc.enabled = true with issuer/client_id/redirect_url/cookie_secret, or remove the block.",
+            ));
+        }
+    }
 }
 
 fn inspect_ip_lists(config: &VaelwayConfig, checks: &mut Vec<Value>) {

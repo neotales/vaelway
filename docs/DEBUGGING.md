@@ -114,7 +114,7 @@ vaelway status --json
 
 `provider_health` for source `docker` shows degraded when the socket is missing. The process keeps serving the file config. A bad label is a warning and that container is skipped; other containers still apply.
 
-If a labeled service "lost" `auto_rollback` or pinning, the Docker patch replaced the whole named service (priority 200). Use a different service name, or accept that label-built services only carry fields the label parser sets (protocol, lb, health path/interval, slot, route matchers, rate limit, body cap, websocket, TCP mode).
+If a labeled service "lost" `auto_rollback` or pinning, the Docker patch replaced the whole named service (priority 200). Use a different service name, or accept that label-built services only carry fields the label parser sets (protocol, lb, health path/interval/host, slot, route matchers, rate limit, body cap, websocket, preserve/upstream host, CORS, compression, IP filters, outbound PROXY protocol, TCP mode).
 
 The listener named by `vaelway.tcp.listener` must already exist and be `protocol = tcp`. Discovery does not create listeners.
 

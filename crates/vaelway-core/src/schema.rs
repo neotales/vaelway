@@ -170,7 +170,7 @@ fn schema_defs_scalars_and_listeners() -> Value {
                 "enabled": { "type": "boolean", "default": true },
                 "udp_bind": { "type": ["string", "null"], "default": null, "description": "UDP socket address; defaults to listener.bind." },
                 "advertise_alt_svc": { "type": "boolean", "default": true },
-                "alt_svc_max_age": { "type": "integer", "minimum": 0, "default": 86400 },
+                "alt_svc_max_age": { "type": "integer", "minimum": 0, "default": 86400, "description": "Alt-Svc max-age in seconds." },
                 "max_concurrent_bidi_streams": { "type": "integer", "minimum": 1, "default": 100 },
                 "max_idle_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "30s" },
                 "enable_0rtt": { "type": "boolean", "default": false },
@@ -193,7 +193,7 @@ fn schema_defs_scalars_and_listeners() -> Value {
                 "trusted_lists": { "type": "array", "items": { "type": "string" }, "default": [] },
                 "allow_versions": { "type": "array", "items": { "$ref": "#/$defs/ProxyProtocolVersion" }, "default": ["v1", "v2"] },
                 "read_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "2s" },
-                "max_header_bytes": { "type": "integer", "minimum": 16, "maximum": 65536, "default": 4096 }
+                "max_header_bytes": { "$ref": "#/$defs/ConfigByteSize", "default": "4kib", "description": "16..=65536 bytes; bare integer or byte-size string." }
             }
         }
     })
@@ -515,7 +515,10 @@ fn schema_defs_resilience_and_security() -> Value {
         "OidcConfig": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["issuer", "client_id", "redirect_url", "cookie_secret"],
+            "oneOf": [
+                {"required": ["enabled"], "properties": {"enabled": {"const": false}}},
+                {"required": ["issuer", "client_id", "redirect_url", "cookie_secret"], "properties": {"enabled": {"enum": [true]}, "cookie_secret": {"type": "string", "format": "password", "writeOnly": true, "minLength": 32}}}
+            ],
             "properties": {
                 "enabled": { "type": "boolean", "default": true },
                 "issuer": { "type": "string", "pattern": "^https?://[^/\\s]+", "description": "IdP issuer URL (https unless allow_insecure_http)." },
@@ -583,7 +586,7 @@ fn schema_def_compression() -> Value {
                 "items": { "$ref": "#/$defs/CompressionAlgorithm" },
                 "default": ["zstd", "br", "gzip"]
             },
-            "min_bytes": { "type": "integer", "minimum": 0, "default": 1024 },
+            "min_bytes": { "$ref": "#/$defs/ConfigByteSize", "default": "1kib" },
             "gzip_level": { "type": "integer", "minimum": 1, "maximum": 9, "default": 4 },
             "brotli_quality": { "type": "integer", "minimum": 0, "maximum": 11, "default": 4 },
             "zstd_level": { "$ref": "#/$defs/ZstdLevel", "default": "fastest" },
@@ -646,7 +649,7 @@ fn schema_def_ip_list() -> Value {
                     "timeout": { "$ref": "#/$defs/ConfigDuration", "default": "30s" },
                     "headers": {
                         "type": "object",
-                        "additionalProperties": { "type": "string", "format": "password" },
+                        "additionalProperties": { "type": "string", "format": "password", "writeOnly": true },
                         "default": {}
                     },
                     "allow_insecure_http": { "type": "boolean", "default": false },
@@ -794,7 +797,7 @@ fn schema_defs_tls() -> Value {
                 "check_interval": { "$ref": "#/$defs/ConfigDuration", "default": "6h" },
                 "custom_ca_pem": { "type": ["string", "null"], "default": null },
                 "eab_kid": { "type": ["string", "null"], "default": null },
-                "eab_hmac_key": { "type": ["string", "null"], "format": "password", "default": null },
+                "eab_hmac_key": { "type": ["string", "null"], "format": "password", "writeOnly": true, "default": null },
                 "on_demand": { "oneOf": [{ "$ref": "#/$defs/OnDemandTlsConfig" }, { "type": "null" }], "default": null }
             }
         },
@@ -872,7 +875,7 @@ fn schema_dns() -> Value {
         properties.insert("propagation_delay".into(), json!({"$ref":"#/$defs/ConfigDuration","default":"5s"}));
         properties.insert("ttl".into(), json!({"type":"integer","minimum":0,"maximum":4_294_967_295_u64,"default":60,"description":"TXT TTL; Porkbun automatically enforces minimum 600 seconds."}));
         for name in secrets {
-            properties.insert(name.into(), if required.contains(&name) { json!({"type":"string","minLength":1,"format":"password"}) } else { json!({"type":["string","null"],"minLength":1,"format":"password","default":null}) });
+            properties.insert(name.into(), if required.contains(&name) { json!({"type":"string","minLength":1,"format":"password","writeOnly":true}) } else { json!({"type":["string","null"],"minLength":1,"format":"password","writeOnly":true,"default":null}) });
         }
         for name in strings {
             properties.insert(name.into(), if required.contains(&name) { json!({"type":"string","minLength":1}) } else if name == "region" { json!({"type":"string","default":"us-east-1"}) } else { json!({"type":["string","null"],"default":null}) });
@@ -904,10 +907,10 @@ fn schema_dns() -> Value {
             "present_url":{"type":["string","null"],"default":null},
             "cleanup_url":{"type":["string","null"],"default":null},
             "auth_header":{"type":["string","null"],"default":null,"description":"Header carrying auth_token; defaults to Authorization when auth_token is set."},
-            "auth_token":{"type":["string","null"],"minLength":1,"format":"password","default":null},
+            "auth_token":{"type":["string","null"],"minLength":1,"format":"password","writeOnly":true,"default":null},
             "username":{"type":["string","null"],"default":null},
-            "password":{"type":["string","null"],"minLength":1,"format":"password","default":null},
-            "headers":{"type":"object","additionalProperties":{"type":"string","format":"password"},"default":{}},
+            "password":{"type":["string","null"],"minLength":1,"format":"password","writeOnly":true,"default":null},
+            "headers":{"type":"object","additionalProperties":{"type":"string","format":"password","writeOnly":true},"default":{}},
             "allow_insecure_http":{"type":"boolean","default":false},
             "allow_private_ips":{"type":"boolean","default":true,"description":"Link-local metadata ranges remain blocked regardless."},
             "timeout":{"$ref":"#/$defs/ConfigDuration","default":"15s"}
@@ -923,7 +926,7 @@ fn schema_dns() -> Value {
             "args":{"type":"array","items":{"type":"string"},"default":[],"description":"Static prefix args before action, fqdn, and value."},
             "timeout":{"$ref":"#/$defs/ConfigDuration","default":"30s"},
             "env_allowlist":{"type":"array","items":{"type":"string"},"default":[],"description":"Only these parent env vars are copied to the child."},
-            "env":{"type":"object","additionalProperties":{"type":"string","format":"password"},"default":{}}
+            "env":{"type":"object","additionalProperties":{"type":"string","format":"password","writeOnly":true},"default":{}}
         }
     }));
     json!({"description":"DNS-01 provider credentials (always redacted in API responses), TTL and propagation delay. Explicit zones are recommended for multi-label public suffixes.","oneOf":providers})
@@ -963,7 +966,7 @@ fn schema_defs_admin_and_observability() -> Value {
                 "session_ttl": {"$ref": "#/$defs/ConfigDuration", "default": "8h", "description": "60s through 30d inclusive."},
                 "trusted_proxy": {"oneOf": [{"$ref": "#/$defs/TrustedProxyAuthConfig"}, {"type": "null"}], "default": null},
                 "bind": { "type": "string", "default": "127.0.0.1:9090" },
-                "bearer_tokens": { "type": "array", "items": { "type": "string", "format": "password" }, "default": [] },
+                "bearer_tokens": { "type": "array", "items": { "type": "string", "format": "password", "writeOnly": true }, "default": [] },
                 "jwt": { "oneOf": [{ "$ref": "#/$defs/JwtAuthConfig" }, { "type": "null" }], "default": null },
                 "oidc": { "oneOf": [{ "$ref": "#/$defs/OidcConfig" }, { "type": "null" }], "default": null },
                 "ip_filter": { "oneOf": [{ "$ref": "#/$defs/IpFilterConfig" }, { "type": "null" }], "default": null },
@@ -1027,4 +1030,86 @@ fn schema_defs_admin_and_observability() -> Value {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn walk_password_format(value: &Value, found: &mut usize) {
+        match value {
+            Value::Object(map) => {
+                if map.get("format").is_some_and(|f| f == "password") {
+                    *found += 1;
+                    assert_eq!(
+                        map.get("writeOnly"),
+                        Some(&Value::Bool(true)),
+                        "password-formatted schema must be writeOnly: {map:?}"
+                    );
+                }
+                for v in map.values() {
+                    walk_password_format(v, found);
+                }
+            }
+            Value::Array(items) => {
+                for v in items {
+                    walk_password_format(v, found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_password_format_is_write_only() {
+        let schema = vaelway_config_json_schema();
+        let mut found = 0;
+        walk_password_format(&schema, &mut found);
+        assert!(found >= 8, "expected password fields, found {found}");
+    }
+
+    #[test]
+    fn oidc_config_schema_allows_disabled_without_required_fields() {
+        let schema = vaelway_config_json_schema();
+        let oidc = &schema["$defs"]["OidcConfig"];
+        let one_of = oidc["oneOf"].as_array().expect("OidcConfig oneOf");
+        assert_eq!(one_of.len(), 2);
+        assert_eq!(one_of[0]["properties"]["enabled"]["const"], json!(false));
+        let required = one_of[1]["required"].as_array().expect("active required");
+        for field in ["issuer", "client_id", "redirect_url", "cookie_secret"] {
+            assert!(
+                required.iter().any(|v| v == field),
+                "active branch must require {field}: {required:?}"
+            );
+        }
+        assert_eq!(
+            one_of[1]["properties"]["cookie_secret"]["minLength"],
+            json!(32)
+        );
+        assert_eq!(oidc["properties"]["cookie_secret"]["minLength"], json!(32));
+        // Top level must not unconditionally require active fields.
+        assert!(
+            oidc.get("required").is_none(),
+            "disabled OIDC must be valid"
+        );
+    }
+
+    #[test]
+    fn byte_size_fields_reference_config_byte_size() {
+        let schema = vaelway_config_json_schema();
+        assert_eq!(
+            schema["$defs"]["CompressionConfig"]["properties"]["min_bytes"]["$ref"],
+            json!("#/$defs/ConfigByteSize")
+        );
+        assert_eq!(
+            schema["$defs"]["ProxyProtocolInboundConfig"]["properties"]["max_header_bytes"]["$ref"],
+            json!("#/$defs/ConfigByteSize")
+        );
+        assert!(
+            schema["$defs"]["Http3Config"]["properties"]["alt_svc_max_age"]["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("seconds")),
+            "alt_svc_max_age must state seconds"
+        );
+    }
 }

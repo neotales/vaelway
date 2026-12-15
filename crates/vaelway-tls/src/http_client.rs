@@ -104,6 +104,10 @@ impl Resolve for SsrfSafeResolver {
 }
 
 /// Validates a destination IP address (canonicalizing IPv4-mapped IPv6 first) against `policy`.
+///
+/// # Errors
+///
+/// Returns `Err` when `ip` is blocked by `policy` (unspecified, multicast, private/link-local/metadata ranges unless allowed).
 pub fn validate_outbound_ip(policy: &OutboundPolicy, ip: IpAddr) -> Result<(), String> {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
@@ -185,6 +189,10 @@ impl SafeOutboundClient {
     /// Builds a [`SafeOutboundClient`] enforcing `policy` with `rustls` + `ring`,
     /// `Policy::none()` redirects, `no_proxy()`, and [`SsrfSafeResolver`].
     #[allow(deprecated)]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaelwayError::Tls`] when the TLS configuration cannot be built (e.g. an unreadable/invalid `custom_ca_pem`).
     pub fn build(policy: OutboundPolicy) -> Result<Self, VaelwayError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let tls_cfg = if policy.custom_ca_pem.is_none() {
@@ -303,6 +311,10 @@ impl SafeOutboundClient {
     /// `POST`s a JSON body to `url` under the same scheme/SSRF/redirect/size
     /// policy as [`Self::get_bounded`], returning the bounded response body on
     /// `2xx`. Request/response bodies and header values never appear in errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaelwayError::Proxy`] when the URL violates `policy`, the request fails, or the response exceeds the byte cap; error messages never contain secret headers or response bodies.
     pub async fn post_json_bounded(
         &self,
         url: &str,
@@ -330,6 +342,10 @@ impl SafeOutboundClient {
     /// scheme/SSRF/redirect/size policy as [`Self::get_bounded`], returning the
     /// bounded response body on `2xx`. Form values and header secrets never
     /// appear in errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaelwayError::Proxy`] when the URL violates `policy`, the request fails, or the response exceeds the byte cap; error messages never contain secret form values or response bodies.
     pub async fn post_form_bounded(
         &self,
         url: &str,
@@ -379,6 +395,10 @@ impl SafeOutboundClient {
 
     /// Performs a conditional `GET` to `url`, validating scheme and IP targets before connecting
     /// and streaming at most `policy.max_response_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaelwayError::Proxy`] when the URL violates `policy`, the request fails, or the response exceeds the byte cap.
     pub async fn get_bounded(
         &self,
         url: &str,

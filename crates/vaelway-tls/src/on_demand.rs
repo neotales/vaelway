@@ -449,6 +449,10 @@ impl OnDemandController {
     /// Fast path (warm cert) is a lock-free resolver lookup. Cold path is
     /// single-flight: concurrent callers for the same SNI share one `ask`
     /// call and one issuance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OnDemandError`] when on-demand TLS is disabled, the SNI is invalid or denied by the ask hook/suffix guard, or issuance fails/times out.
     pub async fn ensure_cert_for_sni(&self, sni: &str) -> Result<(), OnDemandError> {
         if self.resolver.has_cert_for_sni(sni) {
             Self::record_outcome("hit");

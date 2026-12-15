@@ -53,6 +53,14 @@ impl ApiError {
         }
     }
 
+    pub(crate) fn rate_limited(message: impl Into<String>) -> Self {
+        Self::Http {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "rate_limited",
+            message: message.into(),
+        }
+    }
+
     pub(crate) fn not_found(message: impl Into<String>) -> Self {
         Self::Http {
             status: StatusCode::NOT_FOUND,

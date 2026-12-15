@@ -126,7 +126,7 @@ fn base_config(
     );
     let mut app = HttpRouteConfig::for_service("app");
     app.compression = Some(CompressionConfig {
-        min_bytes: 1,
+        min_bytes: vaelway_core::types::ConfigByteSize::from_bytes(1),
         ..CompressionConfig::default()
     });
     config.routes.insert("app".into(), app);

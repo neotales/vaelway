@@ -134,8 +134,9 @@ log currently require filesystem storage.
 ## Key features (`0.0.0-alpha.1`)
 
 - **Config.** UCL (nginx-style, pure Rust, `.include`), TOML, YAML, JSON, `conf.d/`, `.env`, and `${VAR}` / `${VAR:-default}` interpolation. Hot reload. `VAELWAY_` environment overrides use `__` as the nesting separator (`VAELWAY_ADMIN__BIND`).
-- **L7.** HTTP/1.1, HTTP/2, h2c/gRPC, WebSockets, GCRA rate limiting, Ed25519 JWT forward-auth, circuit breaker, bulkhead, idempotent retries, active and passive health checks.
-- **L4.** Plain TCP, SNI passthrough, raw TLS, Redis/Valkey TLS, PostgreSQL (`SSLRequest`, `GSSENCRequest`, PG17 direct TLS with ALPN `postgresql`), MySQL (`HandshakeV10` + `SSLRequest` STARTTLS, sequence-ID sync).
+- **L7.** HTTP/1.1, HTTP/2 (and HTTP/3 / QUIC over UDP on HTTPS listeners), h2c/gRPC, WebSockets, GCRA rate limiting, JWT forward-auth verification (RS256/ES256/ES384/EdDSA via JWKS), OIDC Authorization Code + PKCE for routes and the Admin UI, CORS, static `file_server` routes, gzip/brotli/zstd dynamic compression, bounded traffic mirroring, circuit breaker, bulkhead, idempotent retries, active and passive health checks.
+- **L4.** Plain TCP, SNI passthrough, raw TLS, Redis/Valkey TLS, PostgreSQL (`SSLRequest`, `GSSENCRequest`, PG17 direct TLS with ALPN `postgresql`), MySQL (`HandshakeV10` + `SSLRequest` STARTTLS, sequence-ID sync). Inbound and outbound HAProxy PROXY protocol v1/v2 (`proxy_protocol` on listeners, `proxy_protocol_out` on L7/TCP services).
+- **IP lists.** Named `ip_lists` (inline, file, HTTP pull, or API-managed) referenced by route/global/TCP `ip_filter` blocks and trusted-proxy settings; API bans support per-entry TTLs via `/api/v1/ip-lists/{name}/entries`.
 
   PostgreSQL TLS termination with `upstream_tls.enabled = false` works with default
   `psql`. When re-encrypting to a TLS backend using `scram-sha-256`, clients must
@@ -143,10 +144,10 @@ log currently require filesystem storage.
   forging `tls-server-end-point` channel binding. For end-to-end
   `SCRAM-SHA-256-PLUS`, use `mode = "sni_passthrough"` with PG17
   `sslnegotiation=direct`.
-- **Certificates.** RFC 8555 ACME `http-01`, `tls-alpn-01`, and `dns-01`. Built-in DNS providers: Cloudflare, Porkbun, AWS Route53, Azure DNS, Google Cloud DNS. EAB for ZeroSSL, Google Trust Services, and Sectigo. Local Dev CA (`neotales-x509`). Atomic filesystem store, private keys mode `0600`, optional `neotales-age` encryption. `VaelguardStore` is a documented seam only.
+- **Certificates.** RFC 8555 ACME `http-01`, `tls-alpn-01`, and `dns-01`. Built-in DNS providers: Cloudflare, Porkbun, AWS Route53, Azure DNS, Google Cloud DNS, plus `httpreq` webhook and `exec` DNS-01 hooks. EAB for ZeroSSL, Google Trust Services, and Sectigo. On-Demand TLS for uncached SNIs (`acme.on_demand` ask hook / allowed suffixes). Local Dev CA (`neotales-x509`). Atomic filesystem store, private keys mode `0600`, optional `neotales-age` encryption. `VaelguardStore` is a documented seam only.
 - **Blue/green.** Named slots, canary weights, header/cookie pinning, health-gated promotion, automatic error-rate and consecutive-failure rollback, immutable revision ledger, whole-config rollback.
 - **Docker labels.** Live `vaelway.*` discovery. A missing daemon degrades the provider; it does not stop the process.
-- **Admin and dashboard.** Optional Admin REST API (OpenAPI 3.1), Bearer, Ed25519 JWT, DB-less Argon2id accounts, or trusted-proxy auth, tamper-evident `vaelx-audit` hash chain, CSP-hardened dashboard at `/ui` in the same binary. See [dashboard authentication](docs/DASHBOARD-AUTH.md).
+- **Admin and dashboard.** Optional Admin REST API (OpenAPI 3.1), Bearer, JWT (RS256/ES256/ES384/EdDSA), OIDC, DB-less Argon2id accounts, or trusted-proxy auth, tamper-evident `vaelx-audit` hash chain, CSP-hardened dashboard at `/ui` in the same binary. See [dashboard authentication](docs/DASHBOARD-AUTH.md).
 - **Observability.** Prometheus `/metrics`, W3C `traceparent` plus OTLP/HTTP export, rotating access and error logs.
 - **Agent and human CLI.** `--json` on every command. `vaelway schema` (JSON Schema 2020-12 and OpenAPI 3.1). `vaelway explain` dry-run route debugger. `vaelway doctor`.
 
@@ -271,8 +272,12 @@ Set `acme.challenge` to `dns-01` and one tagged `acme.dns` block. `propagation_d
 | `route53` | `aws_route53`, `aws` | `access_key_id`, `secret_access_key` | `session_token`, `hosted_zone_id`, `region` (default `us-east-1`), `api_base_url` |
 | `azure_dns` | `azure` | `subscription_id`, `resource_group`, `zone_name`, plus `access_token` **or** `tenant_id` + `client_id` + `client_secret` | `api_base_url`, `token_base_url` |
 | `google_cloud_dns` | `gcp`, `google_dns`, `gcp_dns` | `project`, `managed_zone`, plus `access_token` **or** `service_account_json` **or** `service_account_file` | `api_base_url`, `token_url` |
+| `httpreq` | `webhook` | `endpoint`, or both `present_url` and `cleanup_url` | `auth_token`/`auth_header`, `username`/`password`, secret `headers`, `allow_insecure_http`, `allow_private_ips`, `timeout` |
+| `exec` | | `program` | `args`, `timeout`, `env_allowlist`, secret `env` |
 
 Porkbun clamps TTL to at least 600. Set an explicit Porkbun `zone` for suffixes such as `co.uk`. Zone fields that are omitted are discovered (Cloudflare parent zone, Porkbun last two labels, Route53 exact-name parent). Azure and Google bearer tokens are not refreshed; client-credentials and service-account tokens are cached with an expiry margin.
+
+`VAELWAY_` environment overrides lowercase nested map keys (`Case::Lower`), so case-sensitive subprocess variables for the `exec` DNS-01 provider should be declared in the config file with their exact casing — e.g. `acme.dns.env = { HOOK_TOKEN = "${HOOK_TOKEN}" }` — rather than via `VAELWAY_ACME__DNS__ENV__*`.
 
 EAB: `eab_kid` and `eab_hmac_key` (base64url HMAC). Use them for ZeroSSL, GTS, and Sectigo. Let's Encrypt does not need EAB.
 
@@ -315,6 +320,15 @@ Prefix defaults to `vaelway`. `vaelway.enable=true` is required unless `docker.e
 | `vaelway.tcp.upstream_tls.postgres_direct` | Use PostgreSQL direct TLS upstream |
 | `vaelway.tcp.require_tls` | Reject plaintext clients |
 | `vaelway.tcp.<name>.<field>` | Named TCP service on one container |
+| `vaelway.preserve_host` | Preserve the client `Host` header upstream |
+| `vaelway.upstream_host` | Override the upstream `Host` header |
+| `vaelway.healthcheck.host` | `Host` header sent on active health probes |
+| `vaelway.proxy_protocol_out` / `vaelway.service.proxy_protocol_out` | Outbound PROXY protocol (`v1`/`v2`) for an L7 service |
+| `vaelway.tcp.proxy_protocol_out` | Outbound PROXY protocol for a TCP service |
+| `vaelway.cors.*` | Route CORS policy (`enabled`, `allow_origins`, `allow_methods`, `allow_headers`, `expose_headers`, `allow_credentials`, `max_age`, `allow_private_network`) |
+| `vaelway.compression.*` | Dynamic compression (`enabled`, `algorithms`, `min_bytes`, `gzip_level`, `brotli_quality`, `zstd_level`, `exclude_content_types`) |
+| `vaelway.ip_filter.*` | Route IP filter (`allow`, `deny`, `allow_lists`, `deny_lists`) |
+| `vaelway.tcp.ip_filter.*` | TCP IP filter (`allow`, `deny`, `allow_lists`, `deny_lists`) |
 
 File patches are priority 100. Docker patches are priority 200 and **replace** the named service, route, or TCP service. They do not deep-merge `auto_rollback`, pinning, or breakers.
 
@@ -376,7 +390,5 @@ Shipped in `0.0.0-alpha.0`: the feature list above, including five DNS-01 provid
 Not in this alpha:
 
 - Vaelguard vault storage and automated central cert rotation
-- DNS-01 webhook or exec hooks
 - Kubernetes Ingress / Gateway API provider
-- HTTP/3 / QUIC
 - Distributed GCRA store

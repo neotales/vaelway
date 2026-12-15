@@ -1009,7 +1009,7 @@ fn deployment_and_cert_schemas() -> Map<String, Value> {
             "required": ["cidr"],
             "properties": {
                 "cidr": { "type": "string" },
-                "ttl": { "type": ["string", "integer", "null"] },
+                "ttl": { "oneOf": [{ "$ref": "#/components/schemas/ConfigDuration" }, { "type": "null" }] },
                 "reason": { "type": ["string", "null"] }
             }
         }),

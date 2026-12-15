@@ -93,6 +93,7 @@ pub struct ProxyEngine {
     pub(crate) middleware: Middleware,
     /// Shared OIDC client (same JWKS cache as route JWT verification).
     pub oidc: Arc<vaelway_tls::oidc::OidcClient>,
+    oidc_explicit: bool,
     pub(crate) on_demand: Option<Arc<OnDemandController>>,
     started_at: OffsetDateTime,
     started: Instant,
@@ -117,6 +118,34 @@ impl ProxyEngine {
     ///
     /// # Errors
     /// Returns routing compilation errors.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use std::collections::BTreeMap;
+    /// use std::sync::Arc;
+    ///
+    /// use vaelway_core::{RuntimeSnapshot, VaelwayConfig};
+    /// use vaelway_deploy::SlotOutcomeRecorder;
+    /// use vaelway_observability::{AccessLogger, OtlpSpanExporter};
+    /// use vaelway_proxy::{HealthRegistry, ProxyEngine};
+    /// use vaelway_tls::{AcmeChallengeRegistry, DynamicCertResolver};
+    ///
+    /// let snapshot = Arc::new(
+    ///     RuntimeSnapshot::compile("doc", 1, VaelwayConfig::default(), &BTreeMap::new()).unwrap(),
+    /// );
+    /// let engine = ProxyEngine::new(
+    ///     snapshot.clone(),
+    ///     Arc::new(DynamicCertResolver::new_ring()),
+    ///     Arc::new(HealthRegistry::new(snapshot)),
+    ///     Arc::new(SlotOutcomeRecorder::new()),
+    ///     Arc::new(AcmeChallengeRegistry::new()),
+    ///     Arc::new(AccessLogger::noop()),
+    ///     Arc::new(OtlpSpanExporter::disabled()),
+    /// )
+    /// .unwrap();
+    /// let _ = engine.oidc_client();
+    /// ```
     pub fn new(
         snapshot: Arc<RuntimeSnapshot>,
         resolver: Arc<DynamicCertResolver>,
@@ -147,6 +176,7 @@ impl ProxyEngine {
                 oidc.clone(),
             ),
             oidc,
+            oidc_explicit: false,
             on_demand: None,
             started_at: OffsetDateTime::now_utc(),
             started: Instant::now(),
@@ -195,10 +225,31 @@ impl ProxyEngine {
 
     /// Replaces the shared JWKS cache used by route `jwt_auth` verification.
     /// [`Self::new`] remains backward-compatible with an in-memory cache.
+    ///
+    /// If an OIDC client was explicitly injected with
+    /// [`Self::with_oidc_client`], it is preserved verbatim in both this
+    /// engine and the middleware; otherwise the default OIDC client is
+    /// rebuilt against `cache`. Call
+    /// `with_oidc_client(custom).with_jwks_cache(cache)` to keep `custom`.
     #[must_use]
     pub fn with_jwks_cache(mut self, cache: Arc<vaelway_tls::jwt::JwksCache>) -> Self {
-        self.oidc = Arc::new(vaelway_tls::oidc::OidcClient::new(cache.clone()));
+        if !self.oidc_explicit {
+            self.oidc = Arc::new(vaelway_tls::oidc::OidcClient::new(cache.clone()));
+        }
         self.middleware = Middleware::new_with_oidc(cache, self.oidc.clone());
+        self
+    }
+
+    /// Replaces the shared OIDC client (e.g. one sharing a runtime JWKS cache).
+    ///
+    /// Marks the client as explicitly injected: a later
+    /// [`Self::with_jwks_cache`] will not silently discard it, and the
+    /// middleware's OIDC client is updated to `oidc` immediately.
+    #[must_use]
+    pub fn with_oidc_client(mut self, oidc: Arc<vaelway_tls::oidc::OidcClient>) -> Self {
+        self.middleware.oidc = oidc.clone();
+        self.oidc = oidc;
+        self.oidc_explicit = true;
         self
     }
 
@@ -209,6 +260,7 @@ impl ProxyEngine {
     }
 
     /// Returns the shared [`IpListRegistry`].
+    #[must_use]
     pub fn ip_lists(&self) -> Arc<IpListRegistry> {
         self.ip_lists.clone()
     }
@@ -967,5 +1019,35 @@ mod hardening_tests {
         });
         assert!(task.await.unwrap_err().is_panic());
         assert!(!state.listening.load(Ordering::Acquire));
+    }
+    #[test]
+    fn with_oidc_client_preserved_after_with_jwks_cache() {
+        let mut cfg = vaelway_core::VaelwayConfig::default();
+        cfg.listeners.insert(
+            "test".into(),
+            vaelway_core::config::ListenerConfig::default(),
+        );
+        let snapshot = Arc::new(
+            RuntimeSnapshot::compile("test", 1, cfg, &std::collections::BTreeMap::new()).unwrap(),
+        );
+        let engine = ProxyEngine::new(
+            snapshot.clone(),
+            Arc::new(vaelway_tls::DynamicCertResolver::new_ring()),
+            Arc::new(HealthRegistry::new(snapshot)),
+            Arc::new(SlotOutcomeRecorder::new()),
+            Arc::new(vaelway_tls::AcmeChallengeRegistry::new()),
+            Arc::new(AccessLogger::noop()),
+            Arc::new(OtlpSpanExporter::disabled()),
+        )
+        .unwrap();
+        let custom = Arc::new(vaelway_tls::oidc::OidcClient::new(Arc::new(
+            vaelway_tls::jwt::JwksCache::new(None),
+        )));
+        let cache = Arc::new(vaelway_tls::jwt::JwksCache::new(None));
+        let engine = engine
+            .with_oidc_client(custom.clone())
+            .with_jwks_cache(cache);
+        assert!(Arc::ptr_eq(&engine.oidc_client(), &custom));
+        assert!(Arc::ptr_eq(&engine.middleware.oidc, &custom));
     }
 }

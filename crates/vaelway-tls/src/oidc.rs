@@ -147,6 +147,10 @@ fn validate_azp_claim(claims: &VerifiedJwtClaims, client_id: &str) -> Result<(),
 }
 
 /// Generates `n_bytes` of CSPRNG output as base64url-no-pad (32 bytes -> 43 chars).
+///
+/// # Errors
+///
+/// Returns [`OidcError::Unavailable`] when the CSPRNG fill fails.
 pub fn generate_random_token(n_bytes: usize) -> Result<String, OidcError> {
     let mut buf = vec![0_u8; n_bytes];
     getrandom::fill(&mut buf).map_err(|_| OidcError::unavailable("random generation failed"))?;
@@ -201,6 +205,10 @@ fn aad_bound(cookie_name: &str, purpose: &str, issuer: &str, client_id: &str) ->
 }
 
 /// Seals `plaintext` bound to AAD including `issuer` and `client_id`.
+///
+/// # Errors
+///
+/// Returns [`OidcError::Unavailable`] when the secret is too weak/redacted or key derivation/encryption fails.
 pub fn seal_cookie_bound(
     secret: &str,
     cookie_name: &str,
@@ -217,6 +225,10 @@ pub fn seal_cookie_bound(
 }
 
 /// Opens a cookie sealed by [`seal_cookie_bound`].
+///
+/// # Errors
+///
+/// Returns [`OidcError::Unauthorized`] for malformed or forged cookies and [`OidcError::Unavailable`] when the secret is too weak/redacted.
 pub fn open_cookie_bound(
     secret: &str,
     cookie_name: &str,
@@ -285,6 +297,10 @@ fn open_cookie_aad(secret: &str, aad_bytes: Vec<u8>, encoded: &str) -> Result<Ve
 
 /// Seals `plaintext` as `base64url_nopad(nonce || ciphertext_with_tag)` bound
 /// to AAD `{cookie_name}:{purpose}` (purpose `"tx"` or `"session"`).
+///
+/// # Errors
+///
+/// Returns [`OidcError::Unavailable`] when the secret is too weak/redacted or key derivation/encryption fails.
 pub fn seal_cookie(
     secret: &str,
     cookie_name: &str,
@@ -311,6 +327,10 @@ pub fn seal_cookie(
 
 /// Opens a cookie sealed by [`seal_cookie`]; any tamper or cross-purpose
 /// (`tx` vs `session`) replay is rejected.
+///
+/// # Errors
+///
+/// Returns [`OidcError::Unauthorized`] for malformed or forged cookies and [`OidcError::Unavailable`] when the secret is too weak/redacted.
 pub fn open_cookie(
     secret: &str,
     cookie_name: &str,
@@ -631,6 +651,10 @@ impl OidcClient {
 
     /// Starts a login: fetches discovery, mints state/nonce/PKCE verifier,
     /// seals the transaction cookie, and builds the authorization redirect.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OidcError::Unavailable`] when discovery or token generation fails and [`OidcError::Unauthorized`] when sealing the transaction cookie fails.
     pub async fn start_login(
         &self,
         config: &OidcConfig,
@@ -699,6 +723,10 @@ impl OidcClient {
         clippy::too_many_lines,
         reason = "ordered OIDC callback verification steps"
     )]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OidcError::Unauthorized`] for missing/invalid code, state, transaction cookie, or ID token; [`OidcError::Forbidden`] when a required group is missing; and [`OidcError::Unavailable`] when discovery/token/JWKS endpoints fail.
     pub async fn complete_callback(
         &self,
         config: &OidcConfig,

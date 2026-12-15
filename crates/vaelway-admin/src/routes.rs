@@ -391,7 +391,10 @@ async fn list_ip_list_entries(
     Query(query): Query<IpListEntriesQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let offset = query.offset.unwrap_or(0);
-    let limit = query.limit.unwrap_or(100).min(1000);
+    let limit = query.limit.unwrap_or(100);
+    if limit == 0 || limit > 1000 {
+        return Err(ApiError::bad_request("limit must be between 1 and 1000"));
+    }
     let status = state
         .ip_lists
         .status(&name)

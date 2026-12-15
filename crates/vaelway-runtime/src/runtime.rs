@@ -141,6 +141,27 @@ impl fmt::Debug for RunningVaelway {
 
 impl VaelwayRuntime {
     /// Loads configuration, wires all subsystems, and returns only after all sockets are bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaelwayError`] when configuration loading/merging or
+    /// validation fails, a provider reports an error, state/audit/log files
+    /// cannot be opened, the certificate store cannot be opened, or a
+    /// listener/admin socket cannot be bound. Call
+    /// [`RunningVaelway::shutdown`] on the returned handle to drain and flush.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use vaelway_runtime::{RuntimeOptions, VaelwayRuntime};
+    ///
+    /// async fn example() {
+    ///     let running = VaelwayRuntime::start(RuntimeOptions::default())
+    ///         .await
+    ///         .unwrap();
+    ///     running.shutdown().await.unwrap();
+    /// }
+    /// ```
     pub async fn start(opts: RuntimeOptions) -> Result<RunningVaelway, VaelwayError> {
         Box::pin(Self::start_inner(opts)).await
     }

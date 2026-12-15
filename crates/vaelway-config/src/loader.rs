@@ -981,4 +981,74 @@ mod tests {
         assert!(patch.services.contains_key("app"));
         assert!(patch.routes.contains_key("default"));
     }
+    #[test]
+    fn byte_size_fields_accept_integer_and_string_in_toml_json_ucl() {
+        use vaelway_core::types::ConfigByteSize;
+        let dir = tempdir().unwrap();
+        let cases: [(ConfigFormat, &str, u64, u64); 3] = [
+            (
+                ConfigFormat::Ucl,
+                r#"
+                version = 1
+                state_dir = "/tmp/vaelway-scalar-test"
+                listeners "http" {
+                    bind = 127.0.0.1:18080
+                    protocol = http
+                    proxy_protocol { enabled = true trusted_cidrs = ["127.0.0.1/32"] max_header_bytes = 1024 }
+                }
+                services "api" { upstreams = [{ address = "127.0.0.1:9001" }] }
+                routes "api" { service = api compression { min_bytes = "1kib" } }
+                "#,
+                1024,
+                1024,
+            ),
+            (
+                ConfigFormat::Toml,
+                r#"
+                version = 1
+                state_dir = "/tmp/vaelway-scalar-test"
+                [listeners.http]
+                bind = "127.0.0.1:18080"
+                protocol = "http"
+                [listeners.http.proxy_protocol]
+                enabled = true
+                trusted_cidrs = ["127.0.0.1/32"]
+                max_header_bytes = "4kib"
+                [services.api]
+                upstreams = [{ address = "127.0.0.1:9001" }]
+                [routes.api]
+                service = "api"
+                [routes.api.compression]
+                min_bytes = 2048
+                "#,
+                2048,
+                4096,
+            ),
+            (
+                ConfigFormat::Json,
+                r#"{"version":1,"state_dir":"/tmp/vaelway-scalar-test","listeners":{"http":{"bind":"127.0.0.1:18080","protocol":"http","proxy_protocol":{"enabled":true,"trusted_cidrs":["127.0.0.1/32"],"max_header_bytes":"1kib"}}},"services":{"api":{"upstreams":[{"address":"127.0.0.1:9001"}]}},"routes":{"api":{"service":"api","compression":{"min_bytes":512}}}}"#,
+                512,
+                1024,
+            ),
+        ];
+        for (format, content, min_bytes, max_header) in cases {
+            let path = dir.path().join(format!("vaelway.{format}"));
+            fs::write(&path, content).unwrap();
+            let loaded = ConfigLoader::load(&LoadOptions::for_file(&path).with_env_prefix(None))
+                .unwrap_or_else(|e| panic!("load {format}: {e}"));
+            let route = &loaded.config.routes["api"];
+            assert_eq!(
+                route.compression.as_ref().unwrap().min_bytes,
+                ConfigByteSize::from_bytes(min_bytes),
+                "{format} min_bytes"
+            );
+            assert_eq!(
+                loaded.config.listeners["http"]
+                    .proxy_protocol
+                    .max_header_bytes,
+                ConfigByteSize::from_bytes(max_header),
+                "{format} max_header_bytes"
+            );
+        }
+    }
 }

@@ -61,17 +61,16 @@ pub(crate) async fn login(
 ) -> Result<Response, ApiError> {
     let password = Zeroizing::new(input.password);
     if state.config.users.is_empty() {
-        return Ok(StatusCode::NOT_FOUND.into_response());
+        return Err(ApiError::not_found("password login is not configured"));
     }
     let peer = peer.map(|p| p.0.0.ip());
     if !state.sessions.allow_login(peer) {
         audit(&state, "auth.login", None, peer, false).await;
-        return Ok((
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, "60")],
-            Json(json!({"error": {"message": "too many login attempts"}})),
-        )
-            .into_response());
+        let mut response = ApiError::rate_limited("too many login attempts").into_response();
+        if let Ok(value) = axum::http::HeaderValue::from_str("60") {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return Ok(response);
     }
     let user = state
         .config
@@ -169,7 +168,7 @@ pub(crate) async fn oidc_login(
 ) -> Response {
     let peer_ip = peer.map(|p| p.0.0.ip());
     let Some(config) = state.config.oidc.as_ref().filter(|o| o.enabled) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return ApiError::not_found("OIDC login is not configured").into_response();
     };
     let config = config.clone();
     match state
@@ -191,7 +190,7 @@ pub(crate) async fn oidc_login(
             }
             res
         }
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => ApiError::service_unavailable("OIDC login is unavailable").into_response(),
     }
 }
 
@@ -204,12 +203,12 @@ pub(crate) async fn oidc_callback(
 ) -> Response {
     let peer_ip = peer.map(|p| p.0.0.ip());
     let Some(config) = state.config.oidc.as_ref().filter(|o| o.enabled).cloned() else {
-        return StatusCode::NOT_FOUND.into_response();
+        return ApiError::not_found("OIDC login is not configured").into_response();
     };
     let tx_name = vaelway_tls::oidc::cookie_name_for(&config, "tx");
     let Some(tx_value) = named_cookie(&headers, &tx_name) else {
         audit(&state, "auth.login_oidc", None, peer_ip, false).await;
-        return StatusCode::UNAUTHORIZED.into_response();
+        return ApiError::unauthorized("missing OIDC transaction cookie").into_response();
     };
     let code = vaelway_tls::oidc::parse_query_param(uri.query(), "code").unwrap_or_default();
     let query_state =
@@ -222,10 +221,18 @@ pub(crate) async fn oidc_callback(
         Ok(outcome) => outcome,
         Err(err) => {
             audit(&state, "auth.login_oidc", None, peer_ip, false).await;
-            let status = err.status_code();
-            return StatusCode::from_u16(status)
-                .unwrap_or(StatusCode::UNAUTHORIZED)
-                .into_response();
+            let api_err = match &err {
+                vaelway_tls::oidc::OidcError::Forbidden(message) => {
+                    ApiError::forbidden(message.clone())
+                }
+                vaelway_tls::oidc::OidcError::Unavailable(message) => {
+                    ApiError::service_unavailable(message.clone())
+                }
+                vaelway_tls::oidc::OidcError::Unauthorized(message) => {
+                    ApiError::unauthorized(message.clone())
+                }
+            };
+            return api_err.into_response();
         }
     };
     let subject = outcome
@@ -236,7 +243,7 @@ pub(crate) async fn oidc_callback(
     let now = OffsetDateTime::now_utc().unix_timestamp();
     if outcome.session.exp <= now {
         audit(&state, "auth.login_oidc", None, peer_ip, false).await;
-        return StatusCode::UNAUTHORIZED.into_response();
+        return ApiError::unauthorized("OIDC session has expired").into_response();
     }
     let ttl = (outcome.session.exp - now).clamp(1, 30 * 86_400);
     let Ok((token, _claims)) = state.sessions.issue_oidc(
@@ -246,7 +253,7 @@ pub(crate) async fn oidc_callback(
         &session::oidc_credential_tag(&config),
     ) else {
         audit(&state, "auth.login_oidc", None, peer_ip, false).await;
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return ApiError::service_unavailable("unable to create session").into_response();
     };
     audit(
         &state,
@@ -284,7 +291,7 @@ pub(crate) async fn logout(
     {
         auth::check_csrf(request.headers()).map_err(auth::AuthFailure::into_api_error)?;
         if !state.sessions.revoke(&claims) {
-            return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+            return Err(ApiError::service_unavailable("unable to revoke session"));
         }
         audit(
             &state,

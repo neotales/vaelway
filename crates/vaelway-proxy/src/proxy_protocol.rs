@@ -43,7 +43,7 @@ pub async fn read_inbound_header<S: AsyncRead + Unpin>(
             "no PROXY protocol versions allowed on listener".into(),
         ));
     }
-    if !(16..=65_536).contains(&cfg.max_header_bytes) {
+    if !(16..=65_536).contains(&cfg.max_header_bytes.as_u64()) {
         return Err(VaelwayError::Proxy(
             "proxy_protocol.max_header_bytes must be between 16 and 65536".into(),
         ));
@@ -71,7 +71,7 @@ async fn read_inbound_header_inner<S: AsyncRead + Unpin>(
 ) -> Result<InboundProxyResult, VaelwayError> {
     let allow_v1 = cfg.allow_versions.contains(&ProxyProtocolVersion::V1);
     let allow_v2 = cfg.allow_versions.contains(&ProxyProtocolVersion::V2);
-    let max_bytes = cfg.max_header_bytes;
+    let max_bytes = usize::try_from(cfg.max_header_bytes.as_u64()).unwrap_or(usize::MAX);
     let mut buf = Vec::with_capacity(max_bytes.min(256));
     let mut chunk = [0u8; 512];
     let mut detected = None;
@@ -501,7 +501,7 @@ mod tests {
         oversized.extend_from_slice(&[127, 0, 0, 1, 127, 0, 0, 2, 0, 80, 1, 187]);
 
         let mut cfg = default_cfg();
-        cfg.max_header_bytes = 512;
+        cfg.max_header_bytes = vaelway_core::types::ConfigByteSize::from_bytes(512);
         let err = read_inbound_header(
             &mut Cursor::new(oversized),
             socket_peer(),
