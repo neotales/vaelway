@@ -453,3 +453,82 @@ fn proxy_protocol_rejects_inherited_and_list_catch_alls() {
         "listeners.http.proxy_protocol.trusted_lists"
     ));
 }
+
+#[test]
+fn catch_all_sites_reject_wide_and_split_networks() {
+    use vaelway_core::config::{IpListConfig, ProxyProtocolInboundConfig, TrustedProxyAuthConfig};
+
+    let has_issue = |c: &VaelwayConfig, prefix: &str| {
+        c.validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path.starts_with(prefix))
+    };
+
+    let mut cfg = VaelwayConfig::default();
+    cfg.listeners.insert(
+        "http".into(),
+        ListenerConfig {
+            proxy_protocol: ProxyProtocolInboundConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    for bad_cidr in ["::ffff:0:0/95", "::/1"] {
+        let mut explicit = cfg.clone();
+        explicit
+            .listeners
+            .get_mut("http")
+            .unwrap()
+            .proxy_protocol
+            .trusted_cidrs = vec![bad_cidr.parse().unwrap()];
+        assert!(
+            has_issue(&explicit, "listeners.http.proxy_protocol.trusted_cidrs"),
+            "explicit proxy_protocol.trusted_cidrs must reject {bad_cidr}"
+        );
+
+        let mut inherited = cfg.clone();
+        inherited.security.trusted_proxies = vec![bad_cidr.parse().unwrap()];
+        assert!(
+            has_issue(&inherited, "listeners.http.proxy_protocol"),
+            "inherited security.trusted_proxies must reject {bad_cidr}"
+        );
+
+        let mut admin = VaelwayConfig::default();
+        admin.admin.trusted_proxy = Some(TrustedProxyAuthConfig {
+            enabled: true,
+            trusted_cidrs: vec![bad_cidr.parse().unwrap()],
+            ..Default::default()
+        });
+        assert!(
+            has_issue(&admin, "admin.trusted_proxy.trusted_cidrs"),
+            "admin.trusted_proxy.trusted_cidrs must reject {bad_cidr}"
+        );
+    }
+
+    for split in [vec!["0.0.0.0/1", "128.0.0.0/1"], vec!["::/1", "8000::/1"]] {
+        let mut bad = VaelwayConfig::default();
+        bad.ip_lists.insert(
+            "feed".into(),
+            IpListConfig::Inline {
+                cidrs: split.iter().map(|c| c.parse().unwrap()).collect(),
+                allow_catch_all: false,
+            },
+        );
+        assert!(
+            has_issue(&bad, "ip_lists.feed"),
+            "split-half inline ip_list must be rejected: {split:?}"
+        );
+        bad.ip_lists.insert(
+            "feed".into(),
+            IpListConfig::Inline {
+                cidrs: split.iter().map(|c| c.parse().unwrap()).collect(),
+                allow_catch_all: true,
+            },
+        );
+        assert!(bad.validate().is_ok(), "split-half with opt-in: {split:?}");
+    }
+}

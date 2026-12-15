@@ -480,6 +480,83 @@ async fn blue_green_header_cookie_and_weighted_split() {
 }
 
 #[tokio::test]
+async fn slot_pinning_header_and_cookie_without_retry() {
+    async fn named_backend(
+        label: &'static str,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || async move { label });
+            axum::serve(listener, app).await.unwrap();
+        });
+        (address, task)
+    }
+    let (a, backend_a) = named_backend("blue").await;
+    let (b, backend_b) = named_backend("green").await;
+    let mut config = common::config(a);
+    let service = config.services.get_mut("app").unwrap();
+    service.upstreams.clear();
+    service.slots = BTreeMap::from([
+        (
+            "blue".into(),
+            SlotConfig {
+                weight: 50,
+                upstreams: vec![UpstreamConfig {
+                    address: a.to_string(),
+                    ..UpstreamConfig::default()
+                }],
+            },
+        ),
+        (
+            "green".into(),
+            SlotConfig {
+                weight: 50,
+                upstreams: vec![UpstreamConfig {
+                    address: b.to_string(),
+                    ..UpstreamConfig::default()
+                }],
+            },
+        ),
+    ]);
+    service.slot_pinning = Some(SlotPinningConfig {
+        header: Some("x-vaelway-slot".into()),
+        cookie: Some("slot".into()),
+        allow_unhealthy: false,
+    });
+    // Regression: with retry disabled the request headers were moved out
+    // before slot selection, so pinning saw an empty header map.
+    config.routes.get_mut("app").unwrap().retry = None;
+    let proxy = common::Running::new(config).await;
+    let client = reqwest::Client::new();
+    for _ in 0..5 {
+        let by_header = client
+            .get(proxy.url("/"))
+            .header("x-vaelway-slot", "green")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(by_header, "green");
+        let by_cookie = client
+            .get(proxy.url("/"))
+            .header("cookie", "slot=blue")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(by_cookie, "blue");
+    }
+    proxy.shutdown().await;
+    backend_a.abort();
+    backend_b.abort();
+}
+
+#[tokio::test]
 async fn idempotent_retry_and_circuit_breaker_trip() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let count = Arc::new(AtomicUsize::new(0));

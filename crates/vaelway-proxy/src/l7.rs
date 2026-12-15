@@ -460,6 +460,29 @@ async fn prepare_body(
     Ok((Some((bytes.freeze(), trailers)), None))
 }
 
+/// Copies each header value into its own allocation, detaching it from
+/// hyper's 8 KiB `BytesMut` read slab. Forwarding slab-backed values (e.g. a
+/// changing `Date`) into a downstream HTTP/2 HPACK dynamic table pins whole
+/// slabs per persistent connection; owned copies pin only their own bytes.
+fn detach_header_values(headers: &mut HeaderMap) {
+    for value in headers.values_mut() {
+        if let Ok(mut detached) = HeaderValue::from_bytes(value.as_bytes()) {
+            if value.is_sensitive() {
+                detached.set_sensitive(true);
+            }
+            *value = detached;
+        }
+    }
+}
+
+/// Detaches header values from upstream HTTP/1.x responses (see
+/// [`detach_header_values`]); HTTP/2 responses carry no slab-backed values.
+fn detach_response_headers(res: &mut Response<Incoming>) {
+    if matches!(res.version(), Version::HTTP_10 | Version::HTTP_11) {
+        detach_header_values(res.headers_mut());
+    }
+}
+
 pub(crate) async fn send(
     service: &CompiledService,
     address: &str,
@@ -471,7 +494,9 @@ pub(crate) async fn send(
             UpstreamProtocol::Http1 | UpstreamProtocol::Https
         )
     {
-        return Ok(build_client(service)?.request(request).await?);
+        let mut res = build_client(service)?.request(request).await?;
+        detach_response_headers(&mut res);
+        return Ok(res);
     }
     send_unpooled(service, address, request, None).await
 }
@@ -515,7 +540,9 @@ impl ClientPool {
             let client = cell
                 .get_or_try_init(|| async { build_client(service) })
                 .await?;
-            return Ok(client.request(request).await?);
+            let mut res = client.request(request).await?;
+            detach_response_headers(&mut res);
+            return Ok(res);
         }
         send(service, address, request).await
     }
@@ -601,7 +628,9 @@ async fn send_unpooled(
                 tracing::debug!(%error, "upstream HTTP/1 connection closed");
             }
         });
-        Ok(sender.send_request(request).await?)
+        let mut res = sender.send_request(request).await?;
+        detach_header_values(res.headers_mut());
+        Ok(res)
     }
 }
 
@@ -737,7 +766,9 @@ impl Middleware {
             }
             clients[&key].clone()
         };
-        Ok(client.request(request).await?)
+        let mut res = client.request(request).await?;
+        detach_response_headers(&mut res);
+        Ok(res)
     }
     #[cfg(test)]
     async fn security(
@@ -1758,7 +1789,16 @@ async fn dispatch_post_cors(
     let selected_final = Mutex::new(None);
     let retry_delay = Mutex::new(None);
     let result = policy.run_async(|| {
-        let selected = generation.health.select_slot_and_upstream(service, &parts.headers, ip);
+        // `parts.headers` is empty when retry is disabled (moved above), so
+        // select against the moved holder in that case; otherwise selection
+        // sees `parts.headers` exactly as before (post-hop-header stripping).
+        let selected = {
+            let moved = moved_headers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let headers = moved.as_ref().unwrap_or(&parts.headers);
+            generation.health.select_slot_and_upstream(service, headers, ip)
+        };
         let body = buffered.as_ref().map_or_else(
             || streaming.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_else(|| full("")),
             |(bytes, trailers)| {
@@ -2294,6 +2334,30 @@ mod hardening_tests {
         );
         assert_eq!(client, "192.0.2.10".parse::<IpAddr>().unwrap());
         assert!(("192.0.2.0/24".parse::<ipnet::IpNet>().unwrap()).contains(&client));
+    }
+
+    #[test]
+    fn detach_header_values_preserves_bytes_and_sensitivity() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "date",
+            HeaderValue::from_static("Mon, 01 Jan 2024 00:00:00 GMT"),
+        );
+        let mut secret = HeaderValue::from_static("hunter2");
+        secret.set_sensitive(true);
+        headers.insert("x-secret", secret);
+        headers.append("x-multi", HeaderValue::from_static("a"));
+        headers.append("x-multi", HeaderValue::from_static("b"));
+        detach_header_values(&mut headers);
+        assert_eq!(headers["date"], "Mon, 01 Jan 2024 00:00:00 GMT");
+        assert_eq!(headers["x-secret"], "hunter2");
+        assert!(headers["x-secret"].is_sensitive());
+        let multi: Vec<_> = headers
+            .get_all("x-multi")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(multi, ["a", "b"]);
     }
 
     #[test]

@@ -78,6 +78,14 @@ impl CompiledIpList {
         }
     }
 
+    /// Returns `true` if the coalesced intervals cover the entire IPv4 or IPv6
+    /// address space, including split-half CIDRs that coalesce to a catch-all
+    /// (e.g. `0.0.0.0/1` + `128.0.0.0/1` or `::/1` + `8000::/1`).
+    #[must_use]
+    pub fn is_catch_all(&self) -> bool {
+        self.ipv4 == [(0, u32::MAX)] || self.ipv6 == [(0, u128::MAX)]
+    }
+
     /// Returns the original number of input CIDRs compiled into this list.
     pub fn len_cidrs(&self) -> usize {
         self.count
@@ -348,6 +356,24 @@ mod tests {
         for net in ["::ffff:192.0.2.0/120", "2001:db8::/32", "192.0.2.0/24"] {
             assert!(!is_catch_all_net(net.parse().unwrap()), "{net}");
         }
+    }
+
+    #[test]
+    fn compiled_is_catch_all_detects_split_half_coalescing() {
+        let v4_split: Vec<IpNet> =
+            vec!["0.0.0.0/1".parse().unwrap(), "128.0.0.0/1".parse().unwrap()];
+        assert!(CompiledIpList::new(&v4_split).is_catch_all());
+        let v6_split: Vec<IpNet> = vec!["::/1".parse().unwrap(), "8000::/1".parse().unwrap()];
+        assert!(CompiledIpList::new(&v6_split).is_catch_all());
+        assert!(CompiledIpList::new(&["0.0.0.0/0".parse().unwrap()]).is_catch_all());
+        assert!(CompiledIpList::new(&["::/0".parse().unwrap()]).is_catch_all());
+        // Half alone (IPv4) and ordinary nets are not catch-alls. `::/1`
+        // alone spans the IPv4-mapped range, so it coalesces to an IPv4
+        // catch-all on its own.
+        assert!(!CompiledIpList::new(&v4_split[..1]).is_catch_all());
+        assert!(CompiledIpList::new(&v6_split[..1]).is_catch_all());
+        assert!(!CompiledIpList::new(&["192.0.2.0/24".parse().unwrap()]).is_catch_all());
+        assert!(!CompiledIpList::default().is_catch_all());
     }
 
     #[test]

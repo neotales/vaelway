@@ -385,6 +385,11 @@ impl IpListRegistry {
         }
 
         let compiled = CompiledIpList::new(cidrs);
+        if !meta.allow_catch_all && compiled.is_catch_all() {
+            return Err(VaelwayError::Config(format!(
+                "ip_list '{name}' CIDRs coalesce to a catch-all without allow_catch_all = true"
+            )));
+        }
         handle.compiled.store(Arc::new(compiled));
         meta.raw_cidrs = cidrs.to_vec();
         meta.etag = etag;
@@ -518,10 +523,21 @@ impl IpListRegistry {
             )));
         }
 
+        // Compile the candidate before mutating state so a split-half entry
+        // that coalesces to a catch-all fails cleanly with no partial state.
+        let mut candidate: Vec<IpNet> = meta.api_entries.keys().copied().collect();
+        if !meta.api_entries.contains_key(&entry.cidr) {
+            candidate.push(entry.cidr);
+        }
+        let compiled = CompiledIpList::new(&candidate);
+        if !meta.allow_catch_all && compiled.is_catch_all() {
+            return Err(VaelwayError::Config(format!(
+                "ip_list '{name}' entry would coalesce to a catch-all without allow_catch_all = true"
+            )));
+        }
+
         let updated_at = entry.added_at;
         meta.api_entries.insert(entry.cidr, entry);
-        let cidrs: Vec<IpNet> = meta.api_entries.keys().copied().collect();
-        let compiled = CompiledIpList::new(&cidrs);
         handle.compiled.store(Arc::new(compiled));
         meta.last_updated_at = Some(updated_at);
         meta.last_checked_at = Some(updated_at);
@@ -784,6 +800,91 @@ mod tests {
                 "{cidr} api"
             );
             reg.add_api_entry("bans_permissive", entry).unwrap();
+        }
+    }
+
+    #[test]
+    fn split_half_catch_all_rejected_in_update_compiled_and_api_entry() {
+        let reg = IpListRegistry::new();
+        reg.upsert_list("strict", IpListSourceKind::Inline, 10, false);
+        reg.upsert_list("permissive", IpListSourceKind::Inline, 10, true);
+        reg.upsert_list("bans_strict", IpListSourceKind::Api, 10, false);
+        reg.upsert_list("bans_permissive", IpListSourceKind::Api, 10, true);
+
+        let splits: [(Vec<IpNet>, &str, &str); 2] = [
+            (
+                vec!["0.0.0.0/1".parse().unwrap(), "128.0.0.0/1".parse().unwrap()],
+                "10.0.0.1",
+                "200.0.0.1",
+            ),
+            (
+                vec!["::/1".parse().unwrap(), "8000::/1".parse().unwrap()],
+                "2001:db8::1",
+                "8000::1",
+            ),
+        ];
+        for (cidrs, first_hit, second_hit) in &splits {
+            assert!(
+                reg.update_compiled("strict", cidrs, None, 1).is_err(),
+                "{cidrs:?} update_compiled strict"
+            );
+            reg.update_compiled("permissive", cidrs, None, 1).unwrap();
+            assert!(reg.contains_in_list("permissive", first_hit.parse().unwrap()));
+            assert!(reg.contains_in_list("permissive", second_hit.parse().unwrap()));
+
+            // First half alone is accepted (IPv4 split); the completing half
+            // must fail cleanly without mutating entries or the compiled
+            // matcher. `::/1` alone is already a per-entry catch-all, so for
+            // IPv6 the first add itself is rejected with no state either.
+            let first = reg.add_api_entry(
+                "bans_strict",
+                ApiIpEntry {
+                    cidr: cidrs[0],
+                    added_at: 1,
+                    expires_at: None,
+                    reason: None,
+                },
+            );
+            if first.is_ok() {
+                assert!(
+                    reg.add_api_entry(
+                        "bans_strict",
+                        ApiIpEntry {
+                            cidr: cidrs[1],
+                            added_at: 2,
+                            expires_at: None,
+                            reason: None,
+                        },
+                    )
+                    .is_err(),
+                    "{cidrs:?} add_api_entry strict completing half"
+                );
+                let (total, _) = reg.entries("bans_strict", 0, 10).unwrap();
+                assert_eq!(total, 1, "no partial mutation on rejected completing half");
+                assert!(reg.contains_in_list("bans_strict", first_hit.parse().unwrap()));
+                reg.remove_api_entry("bans_strict", cidrs[0]).unwrap();
+            } else {
+                let (total, _) = reg.entries("bans_strict", 0, 10).unwrap();
+                assert_eq!(total, 0, "no partial mutation on rejected first half");
+            }
+            assert!(!reg.contains_in_list("bans_strict", second_hit.parse().unwrap()));
+
+            for net in cidrs {
+                reg.add_api_entry(
+                    "bans_permissive",
+                    ApiIpEntry {
+                        cidr: *net,
+                        added_at: 1,
+                        expires_at: None,
+                        reason: None,
+                    },
+                )
+                .unwrap();
+            }
+            assert!(reg.contains_in_list("bans_permissive", second_hit.parse().unwrap()));
+            for net in cidrs {
+                reg.remove_api_entry("bans_permissive", *net).unwrap();
+            }
         }
     }
 

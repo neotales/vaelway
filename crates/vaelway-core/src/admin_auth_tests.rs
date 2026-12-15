@@ -92,7 +92,13 @@ fn validates_session_secret_and_ttl_boundaries() {
 #[test]
 fn validates_proxy_trust_and_header_pairs() {
     let config = configured();
-    for cidrs in [vec![], vec!["0.0.0.0/0"], vec!["::/0"]] {
+    for cidrs in [
+        vec![],
+        vec!["0.0.0.0/0"],
+        vec!["::/0"],
+        vec!["::ffff:0:0/95"],
+        vec!["::/1"],
+    ] {
         let mut bad = config.clone();
         bad.admin.trusted_proxy.as_mut().unwrap().trusted_cidrs =
             cidrs.iter().map(|c| c.parse().unwrap()).collect();
