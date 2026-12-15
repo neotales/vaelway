@@ -201,13 +201,19 @@ document.addEventListener("DOMContentLoaded", () => {
     link.href = "/api/v1/auth/oidc/login";
     link.textContent = "Sign in with SSO";
     link.className = "primary";
-    const form = document.querySelector("#login-form");
-    if (form) form.append(link);
+    const actions = document.querySelector(".top-actions");
+    if (actions) actions.append(link);
     else document.querySelector("#main")?.append(link);
     return link;
   }
 
-  function openSignIn() {
+  function setSsoVisible(visible) {
+    ensureSsoLink().hidden = !visible;
+    const tokenLink = document.querySelector("#oidc-signin-token");
+    if (tokenLink) tokenLink.hidden = !visible;
+  }
+
+  function openSignIn(event) {
     if (tokenDialog.open || loginDialog.open || authenticated) return;
     for (const dialog of [
       confirmDialog,
@@ -218,8 +224,12 @@ document.addEventListener("DOMContentLoaded", () => {
       dialog.close();
     if (authMethods.password) loginDialog.showModal();
     else if (authMethods.oidc && !authMethods.bearer && !authMethods.jwt) {
-      ensureSsoLink().hidden = false;
-      showFlash("Sign in with SSO to continue.");
+      setSsoVisible(true);
+      if (event) {
+        window.location.href = "/api/v1/auth/oidc/login";
+      } else {
+        showFlash("Sign in with SSO to continue.");
+      }
     } else if (authMethods.bearer || authMethods.jwt) openTokenDialog();
     else
       showFlash(
@@ -251,9 +261,12 @@ document.addEventListener("DOMContentLoaded", () => {
         authMethods.jwt ||
         authMethods.oidc
       );
-    const ssoLink = ensureSsoLink();
-    ssoLink.hidden = !((info.oidc ?? authMethods.oidc) && !authenticated);
-    tokenButton.textContent = authMethods.password ? "Sign in" : "API token";
+    setSsoVisible(!!(info.oidc ?? authMethods.oidc) && !authenticated);
+    tokenButton.textContent = authMethods.password
+      ? "Sign in"
+      : authMethods.oidc && !authMethods.bearer && !authMethods.jwt
+        ? "Sign in with SSO"
+        : "API token";
     document.querySelector("#login-token").hidden = !(
       authMethods.bearer || authMethods.jwt
     );

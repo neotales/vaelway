@@ -47,6 +47,7 @@
       <div class="top-actions">
         <span id="identity" class="status-pill" hidden></span>
         <button type="button" id="sign-out" hidden>Sign out</button>
+        <a id="oidc-signin" href="/api/v1/auth/oidc/login" hidden>Sign in with SSO</a>
         <button type="button" id="token-button" hidden>Sign in</button>
         <label class="theme-control">
           <select id="theme-select" aria-label="Theme">
@@ -364,6 +365,7 @@
             spellcheck="false"
           />
         </label>
+        <a id="oidc-signin-token" href="/api/v1/auth/oidc/login" hidden>Sign in with SSO</a>
         <div class="dialog-actions">
           <button type="button" id="token-cancel">Cancel</button>
           <button type="button" id="token-password" hidden>Use password</button>

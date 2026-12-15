@@ -2263,6 +2263,11 @@ impl AdminConfig {
     pub fn validate_auth_settings(&self) -> Result<(), Vec<ValidationIssue>> {
         let mut issues = Vec::new();
         validate_admin_sessions(self, &mut issues);
+        if let Some(oidc) = &self.oidc
+            && oidc.enabled
+        {
+            validate_oidc_config(oidc, "admin.oidc", true, &mut issues);
+        }
         if issues.is_empty() {
             Ok(())
         } else {
@@ -3205,10 +3210,12 @@ fn validate_routes(
         if let Some(jwt) = &route.jwt_auth {
             validate_jwt_auth(jwt, &format!("routes.{name}.jwt_auth"), issues);
         }
-        if let Some(oidc) = &route.oidc
-            && oidc.enabled
-        {
-            validate_oidc_config(oidc, &format!("routes.{name}.oidc"), false, issues);
+        if let Some(oidc) = &route.oidc {
+            if oidc.enabled {
+                validate_oidc_config(oidc, &format!("routes.{name}.oidc"), false, issues);
+            } else {
+                validate_oidc_redacted_secrets(oidc, &format!("routes.{name}.oidc"), issues);
+            }
         }
 
         if let Some(cors) = &route.cors
@@ -3475,6 +3482,31 @@ fn oidc_url_path(url: &str) -> Option<String> {
     Some(path.to_owned())
 }
 
+/// Rejects `[REDACTED]` markers on OIDC secrets even when disabled, matching
+/// every other `SecretString` field (a marker is never a credential).
+pub fn validate_oidc_redacted_secrets(
+    oidc: &OidcConfig,
+    base_path: &str,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if oidc.cookie_secret.expose() == REDACTED_SENTINEL {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.cookie_secret"),
+            "redaction marker is not a credential; supply a new cookie_secret",
+        ));
+    }
+    if oidc
+        .client_secret
+        .as_ref()
+        .is_some_and(|s| s.expose() == REDACTED_SENTINEL)
+    {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.client_secret"),
+            "redaction marker is not a credential; supply a new client_secret",
+        ));
+    }
+}
+
 /// Validates an [`OidcConfig`] under `base_path`, pushing any issues. `is_admin`
 /// additionally requires the redirect path to end with `/api/v1/auth/oidc/callback`.
 #[expect(clippy::too_many_lines, reason = "declarative OIDC validation rules")]
@@ -3733,10 +3765,12 @@ fn validate_admin_and_dashboard(
     if let Some(jwt) = &admin.jwt {
         validate_jwt_auth(jwt, "admin.jwt", issues);
     }
-    if let Some(oidc) = &admin.oidc
-        && oidc.enabled
-    {
-        validate_oidc_config(oidc, "admin.oidc", true, issues);
+    if let Some(oidc) = &admin.oidc {
+        if oidc.enabled {
+            validate_oidc_config(oidc, "admin.oidc", true, issues);
+        } else {
+            validate_oidc_redacted_secrets(oidc, "admin.oidc", issues);
+        }
     }
 
     let base = dashboard.base_path.trim_end_matches('/');

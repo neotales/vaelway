@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -151,17 +151,32 @@ pub struct SafeOutboundClient {
     policy: OutboundPolicy,
 }
 
+/// Cached default TLS config so builds do not re-parse native roots
+/// (`/etc/ssl/certs`) on every JWKS/discovery/token call.
+static DEFAULT_TLS_CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+
 impl SafeOutboundClient {
     /// Builds a [`SafeOutboundClient`] enforcing `policy` with `rustls` + `ring`,
     /// `Policy::none()` redirects, `no_proxy()`, and [`SsrfSafeResolver`].
     #[allow(deprecated)]
     pub fn build(policy: OutboundPolicy) -> Result<Self, VaelwayError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let upstream_tls = UpstreamTlsConfig {
-            ca_pem: policy.custom_ca_pem.clone(),
-            ..UpstreamTlsConfig::default()
+        let tls_cfg = if policy.custom_ca_pem.is_none() {
+            DEFAULT_TLS_CONFIG
+                .get_or_init(|| {
+                    build_upstream_tls_config(&UpstreamTlsConfig::default())
+                        .map_err(|e| e.to_string())
+                })
+                .as_ref()
+                .map_err(|msg| VaelwayError::Tls(msg.clone()))?
+                .clone()
+        } else {
+            let upstream_tls = UpstreamTlsConfig {
+                ca_pem: policy.custom_ca_pem.clone(),
+                ..UpstreamTlsConfig::default()
+            };
+            build_upstream_tls_config(&upstream_tls)?
         };
-        let tls_cfg = build_upstream_tls_config(&upstream_tls)?;
 
         let client = reqwest::Client::builder()
             .tls_backend_preconfigured((*tls_cfg).clone())

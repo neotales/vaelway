@@ -363,8 +363,8 @@ async fn rs256_and_es256_via_live_jwks_url_forward_claims_and_reject_forged() {
     }
 
     let mut forged = make_rsa_token("read");
-    forged.pop();
-    forged.push('A');
+    let last = forged.pop().unwrap();
+    forged.push(if last == 'A' { 'Q' } else { 'A' });
     assert_eq!(
         client
             .get(proxy.url("/"))

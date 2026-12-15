@@ -176,6 +176,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "OIDC validation and secret lifecycle coverage"
+    )]
     fn oidc_validation_and_secret_lifecycle() {
         fn oidc() -> OidcConfig {
             OidcConfig {
@@ -234,6 +238,75 @@ mod tests {
                 .iter()
                 .any(|i| i.path.ends_with("oidc.client_secret"))
         );
+
+        // [REDACTED] rejected on OIDC secrets even when disabled (route + admin).
+        {
+            let mut disabled = cfg.clone();
+            let o = disabled
+                .routes
+                .get_mut("api_route")
+                .unwrap()
+                .oidc
+                .as_mut()
+                .unwrap();
+            o.enabled = false;
+            o.cookie_secret = SecretString::new("[REDACTED]");
+            assert!(
+                disabled
+                    .validate()
+                    .unwrap_err()
+                    .iter()
+                    .any(|i| i.path.ends_with("oidc.cookie_secret")),
+                "disabled route redacted cookie_secret"
+            );
+            let mut disabled2 = cfg.clone();
+            let o2 = disabled2
+                .routes
+                .get_mut("api_route")
+                .unwrap()
+                .oidc
+                .as_mut()
+                .unwrap();
+            o2.enabled = false;
+            o2.client_secret = Some(SecretString::new("[REDACTED]"));
+            assert!(
+                disabled2
+                    .validate()
+                    .unwrap_err()
+                    .iter()
+                    .any(|i| i.path.ends_with("oidc.client_secret")),
+                "disabled route redacted client_secret"
+            );
+            // validate_auth_settings on AdminConfig runs full OIDC validation when enabled.
+            let mut admin = AdminConfig::default();
+            let mut ao = oidc();
+            ao.redirect_url = "https://admin.example.com/api/v1/auth/oidc/callback".to_owned();
+            ao.cookie_secret = SecretString::new("short");
+            admin.oidc = Some(ao);
+            assert!(
+                admin
+                    .validate_auth_settings()
+                    .unwrap_err()
+                    .iter()
+                    .any(|i| i.path == "admin.oidc.cookie_secret"),
+                "validate_auth_settings oidc"
+            );
+            let mut admin2 = AdminConfig::default();
+            let mut ao2 = oidc();
+            ao2.enabled = false;
+            ao2.cookie_secret = SecretString::new("[REDACTED]");
+            admin2.oidc = Some(ao2);
+            // Full validate() rejects disabled-admin redacted cookie_secret too.
+            let mut all = minimal_valid_config();
+            all.admin.oidc = admin2.oidc.clone();
+            assert!(
+                all.validate()
+                    .unwrap_err()
+                    .iter()
+                    .any(|i| i.path == "admin.oidc.cookie_secret"),
+                "disabled admin redacted"
+            );
+        }
 
         // Env resolution + redacted preserve roundtrip.
         let mut env_cfg = cfg.clone();

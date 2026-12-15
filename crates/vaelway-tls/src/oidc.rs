@@ -14,12 +14,13 @@ use ring::hkdf::{HKDF_SHA256, Salt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq as _;
 
 use vaelway_core::config::{JwtAuthConfig, OidcConfig};
-use vaelway_core::types::SecretString;
+use vaelway_core::types::{REDACTED_SENTINEL, SecretString};
 
 use crate::http_client::{BoundedFetchResponse, OutboundPolicy, SafeOutboundClient};
-use crate::jwt::{JwksCache, JwtVerifier};
+use crate::jwt::{JwksCache, JwtVerifier, VerifiedJwtClaims};
 
 /// Transaction cookie lifetime in seconds.
 pub const TX_TTL_SECS: i64 = 300;
@@ -78,14 +79,71 @@ fn now_unix() -> i64 {
 /// Constant-time byte equality (lengths are not secret here).
 #[must_use]
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+/// Extracts cookie `name` from a single raw `Cookie` header value.
+#[must_use]
+pub fn parse_cookie_value(raw: &str, name: &str) -> Option<String> {
+    raw.split(';').find_map(|part| {
+        let (key, val) = part.trim().split_once('=')?;
+        (key.trim() == name).then(|| val.trim().to_owned())
+    })
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..=i + 2]).unwrap_or_default();
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b'+' => out.push(b' '),
+            b => out.push(b),
+        }
+        i += 1;
     }
-    let mut diff = 0_u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extracts query parameter `name` (percent- and `+`-decoded) from `query`.
+#[must_use]
+pub fn parse_query_param(query: Option<&str>, name: &str) -> Option<String> {
+    query.and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (percent_decode(k) == name).then(|| percent_decode(v))
+        })
+    })
+}
+
+/// Enforces OIDC Core 1.0 §3.1.3.7 `azp` validation for ID tokens.
+fn validate_azp_claim(claims: &VerifiedJwtClaims, client_id: &str) -> Result<(), OidcError> {
+    match claims.raw_claims.get("azp") {
+        Some(Value::String(azp)) => {
+            if azp != client_id {
+                return Err(OidcError::unauthorized("azp mismatch"));
+            }
+        }
+        Some(_) => return Err(OidcError::unauthorized("azp mismatch")),
+        None => {
+            if claims.aud.len() > 1 {
+                return Err(OidcError::unauthorized(
+                    "azp required for multiple audiences",
+                ));
+            }
+        }
     }
-    diff == 0
+    Ok(())
 }
 
 /// Generates `n_bytes` of CSPRNG output as base64url-no-pad (32 bytes -> 43 chars).
@@ -122,6 +180,9 @@ impl ring::hkdf::KeyType for KeyLen {
 }
 
 fn derive_key(secret: &str) -> Result<[u8; 32], OidcError> {
+    if secret.len() < 32 || secret == REDACTED_SENTINEL {
+        return Err(OidcError::unavailable("cookie secret is too weak"));
+    }
     let salt = Salt::new(HKDF_SHA256, HKDF_INFO);
     let prk = salt.extract(secret.as_bytes());
     let mut okm = [0_u8; 32];
@@ -252,10 +313,12 @@ pub struct OidcDiscoveryDocument {
 
 type DiscoveryEntry = Arc<tokio::sync::Mutex<Option<(OidcDiscoveryDocument, Instant)>>>;
 
-/// Per-issuer discovery cache with single-flight fetches and a 15-minute TTL.
+/// Per-issuer discovery cache keyed by `(issuer, allow_insecure_http,
+/// allow_private_ips)` so stricter policies cannot inherit documents cached
+/// under permissive policies. Single-flight fetches, 15-minute TTL.
 #[derive(Debug, Default)]
 pub struct OidcDiscoveryCache {
-    entries: Mutex<BTreeMap<String, DiscoveryEntry>>,
+    entries: Mutex<BTreeMap<(String, bool, bool), DiscoveryEntry>>,
 }
 
 impl OidcDiscoveryCache {
@@ -265,13 +328,18 @@ impl OidcDiscoveryCache {
         Self::default()
     }
 
-    fn entry_for(&self, issuer: &str) -> DiscoveryEntry {
+    fn entry_for(&self, config: &OidcConfig) -> DiscoveryEntry {
+        let key = (
+            config.issuer.clone(),
+            config.allow_insecure_http,
+            config.allow_private_ips,
+        );
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entries
-            .entry(issuer.to_owned())
+            .entry(key)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
             .clone()
     }
@@ -281,7 +349,7 @@ impl OidcDiscoveryCache {
         &self,
         config: &OidcConfig,
     ) -> Result<OidcDiscoveryDocument, OidcError> {
-        let entry = self.entry_for(&config.issuer);
+        let entry = self.entry_for(config);
         let mut guard = entry.lock().await;
         if let Some((doc, fetched)) = guard.as_ref()
             && fetched.elapsed() < DISCOVERY_TTL
@@ -291,11 +359,6 @@ impl OidcDiscoveryCache {
         let doc = fetch_discovery(config).await?;
         *guard = Some((doc.clone(), Instant::now()));
         Ok(doc)
-    }
-
-    /// Alias for [`Self::get_document`].
-    pub async fn get(&self, config: &OidcConfig) -> Result<OidcDiscoveryDocument, OidcError> {
-        self.get_document(config).await
     }
 }
 
@@ -487,7 +550,7 @@ impl OidcClient {
         return_to: &str,
     ) -> Result<LoginStart, OidcError> {
         let doc = self.discovery.get_document(config).await?;
-        let transaction = OidcTransaction {
+        let mut transaction = OidcTransaction {
             state: generate_random_token(32)?,
             nonce: generate_random_token(32)?,
             pkce_verifier: generate_random_token(32)?,
@@ -496,12 +559,23 @@ impl OidcClient {
         };
         let tx_json = serde_json::to_vec(&transaction)
             .map_err(|_| OidcError::unavailable("transaction encoding failed"))?;
-        let tx_cookie_value = seal_cookie(
+        let mut tx_cookie_value = seal_cookie(
             config.cookie_secret.expose(),
             &config.cookie_name,
             "tx",
             &tx_json,
         )?;
+        if tx_cookie_value.len() >= MAX_SESSION_COOKIE_BYTES && transaction.return_to != "/" {
+            "/".clone_into(&mut transaction.return_to);
+            let tx_json = serde_json::to_vec(&transaction)
+                .map_err(|_| OidcError::unavailable("transaction encoding failed"))?;
+            tx_cookie_value = seal_cookie(
+                config.cookie_secret.expose(),
+                &config.cookie_name,
+                "tx",
+                &tx_json,
+            )?;
+        }
         let scope = config.scopes.join(" ");
         let challenge = pkce_challenge_s256(&transaction.pkce_verifier);
         let separator = if doc.authorization_endpoint.contains('?') {
@@ -555,7 +629,7 @@ impl OidcClient {
         if tx.exp < now_unix() {
             return Err(OidcError::unauthorized("transaction expired"));
         }
-        if !ct_eq(tx.state.as_bytes(), state.as_bytes()) {
+        if !bool::from(tx.state.as_bytes().ct_eq(state.as_bytes())) {
             return Err(OidcError::unauthorized("state mismatch"));
         }
 
@@ -608,25 +682,23 @@ impl OidcClient {
             allow_private_ips: config.allow_private_ips,
             ..JwtAuthConfig::default()
         };
-        let jwks = self
-            .jwks_cache
-            .get_jwks(&jwt_config)
-            .await
-            .map_err(|err| match err {
-                crate::jwt::JwtVerifyError::Unavailable(m) => OidcError::Unavailable(m),
-                other => OidcError::Unauthorized(other.to_string()),
-            })?;
         let verifier = JwtVerifier::new(jwt_config, self.jwks_cache.clone());
         let claims = verifier
-            .verify_with_jwks_json(id_token, &jwks, Some(&tx.nonce))
+            .verify_with_nonce(id_token, Some(&tx.nonce))
+            .await
             .map_err(|err| match err {
                 crate::jwt::JwtVerifyError::Unavailable(m) => OidcError::Unavailable(m),
                 crate::jwt::JwtVerifyError::Forbidden(m) => OidcError::Forbidden(m),
                 crate::jwt::JwtVerifyError::Unauthorized(m) => OidcError::Unauthorized(m),
             })?;
+        validate_azp_claim(&claims, &config.client_id)?;
         // Constant-time nonce equality against the transaction cookie.
-        let nonce_claim = claims.claim_string("nonce").unwrap_or_default();
-        if !ct_eq(nonce_claim.as_bytes(), tx.nonce.as_bytes()) {
+        let nonce_claim = claims
+            .raw_claims
+            .get("nonce")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !bool::from(nonce_claim.as_bytes().ct_eq(tx.nonce.as_bytes())) {
             return Err(OidcError::unauthorized("nonce mismatch"));
         }
         let sub = claims.sub.clone().unwrap_or_default();
@@ -807,5 +879,231 @@ mod tests {
                 .verify_session_cookie(&config, &format!("{value}x"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn derive_key_rejects_short_and_redacted_secrets() {
+        assert!(seal_cookie("short", "vaelway_oidc", "session", b"x").is_err());
+        assert!(seal_cookie(REDACTED_SENTINEL, "vaelway_oidc", "session", b"x").is_err());
+        assert!(seal_cookie(&"a".repeat(31), "vaelway_oidc", "session", b"x").is_err());
+        assert!(seal_cookie(&"a".repeat(32), "vaelway_oidc", "session", b"x").is_ok());
+    }
+
+    #[test]
+    fn azp_claim_validation_covers_multi_audience_cases() {
+        fn claims(aud: Vec<&str>, azp: Option<Value>) -> VerifiedJwtClaims {
+            let mut raw = serde_json::Map::new();
+            if let Some(v) = azp {
+                raw.insert("azp".to_owned(), v);
+            }
+            VerifiedJwtClaims {
+                sub: Some("user-1".to_owned()),
+                iss: Some("https://idp.test".to_owned()),
+                aud: aud.into_iter().map(ToOwned::to_owned).collect(),
+                exp: now_unix() + 600,
+                nbf: None,
+                iat: None,
+                scopes: Vec::new(),
+                raw_claims: raw,
+            }
+        }
+        // (a) multi-aud with matching azp accepted; single-aud without azp accepted.
+        assert!(
+            validate_azp_claim(
+                &claims(vec!["api", "other"], Some(Value::String("app".into()))),
+                "app"
+            )
+            .is_ok()
+        );
+        assert!(validate_azp_claim(&claims(vec!["api"], None), "app").is_ok());
+        // (b) multi-aud missing azp rejected.
+        assert!(matches!(
+            validate_azp_claim(&claims(vec!["api", "other"], None), "app"),
+            Err(OidcError::Unauthorized(_))
+        ));
+        // (c) wrong azp rejected for single and multi-aud.
+        assert!(
+            validate_azp_claim(
+                &claims(vec!["api"], Some(Value::String("evil".into()))),
+                "app"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_azp_claim(
+                &claims(vec!["api", "other"], Some(Value::String("evil".into()))),
+                "app"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_azp_claim(&claims(vec!["api"], Some(Value::Number(1.into()))), "app").is_err()
+        );
+    }
+
+    #[test]
+    fn discovery_cache_keyed_by_policy() {
+        let cache = OidcDiscoveryCache::new();
+        let permissive = OidcConfig {
+            issuer: "https://idp.test".to_owned(),
+            allow_insecure_http: true,
+            allow_private_ips: true,
+            ..OidcConfig::default()
+        };
+        let strict = OidcConfig {
+            issuer: "https://idp.test".to_owned(),
+            allow_insecure_http: false,
+            allow_private_ips: false,
+            ..OidcConfig::default()
+        };
+        let a = cache.entry_for(&permissive);
+        let b = cache.entry_for(&strict);
+        let c = cache.entry_for(&permissive);
+        assert!(
+            !Arc::ptr_eq(&a, &b),
+            "(issuer,true,true) must not be reused for (issuer,false,false)"
+        );
+        assert!(Arc::ptr_eq(&a, &c));
+    }
+
+    #[test]
+    fn cookie_and_query_parsers() {
+        assert_eq!(
+            parse_cookie_value("a=1; vaelway_oidc_tx=xyz; b=2", "vaelway_oidc_tx").as_deref(),
+            Some("xyz")
+        );
+        assert_eq!(parse_cookie_value("a=1", "missing"), None);
+        assert_eq!(
+            parse_query_param(Some("code=abc%20d&state=x+y"), "code").as_deref(),
+            Some("abc d")
+        );
+        assert_eq!(
+            parse_query_param(Some("code=abc&state=x+y"), "state").as_deref(),
+            Some("x y")
+        );
+        assert_eq!(parse_query_param(None, "code"), None);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "mock IdP plus kid-rotation callback flow"
+    )]
+    async fn oidc_callback_succeeds_after_kid_rotation() {
+        use axum::response::IntoResponse as _;
+        use axum::routing::{get, post};
+        use ed25519_dalek::{Signer as _, SigningKey};
+        use serde_json::json;
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Clone)]
+        struct Mock {
+            issuer: String,
+            key1: SigningKey,
+            key2: SigningKey,
+            current: Arc<StdMutex<u8>>,
+            nonce: Arc<StdMutex<String>>,
+        }
+        impl Mock {
+            fn key(&self) -> (SigningKey, &'static str, Vec<u8>) {
+                if *self.current.lock().unwrap() == 1 {
+                    (
+                        self.key1.clone(),
+                        "kid1",
+                        self.key1.verifying_key().to_bytes().to_vec(),
+                    )
+                } else {
+                    (
+                        self.key2.clone(),
+                        "kid2",
+                        self.key2.verifying_key().to_bytes().to_vec(),
+                    )
+                }
+            }
+            fn jwk(&self) -> Value {
+                let (_k, kid, x) = self.key();
+                json!({"kty":"OKP","crv":"Ed25519","kid":kid,"alg":"EdDSA","use":"sig","x":URL_SAFE_NO_PAD.encode(x)})
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}");
+        let mock = Mock {
+            issuer: issuer.clone(),
+            key1: SigningKey::from_bytes(&[3_u8; 32]),
+            key2: SigningKey::from_bytes(&[5_u8; 32]),
+            current: Arc::new(StdMutex::new(1)),
+            nonce: Arc::new(StdMutex::new(String::new())),
+        };
+        let app = axum::Router::new()
+            .route("/.well-known/openid-configuration", get({
+                let m = mock.clone();
+                move || { let m = m.clone(); async move { axum::Json(json!({
+                    "issuer": m.issuer,
+                    "authorization_endpoint": format!("{}/authorize", m.issuer),
+                    "token_endpoint": format!("{}/token", m.issuer),
+                    "jwks_uri": format!("{}/jwks.json", m.issuer),
+                })) } }
+            }))
+            .route("/jwks.json", get({
+                let m = mock.clone();
+                move || { let m = m.clone(); async move { axum::Json(json!({"keys":[m.jwk()]})) } }
+            }))
+            .route("/token", post({
+                let m = mock.clone();
+                move || { let m = m.clone(); async move {
+                    let (key, kid, _x) = m.key();
+                    let now = now_unix();
+                    let header = URL_SAFE_NO_PAD.encode(json!({"alg":"EdDSA","typ":"JWT","kid":kid}).to_string().as_bytes());
+                    let payload = URL_SAFE_NO_PAD.encode(json!({
+                        "iss": m.issuer, "aud": ["test-client", "other"], "azp": "test-client",
+                        "sub": "user-1", "nonce": m.nonce.lock().unwrap().clone(),
+                        "exp": now + 3600, "iat": now,
+                    }).to_string().as_bytes());
+                    let input = format!("{header}.{payload}");
+                    let sig = URL_SAFE_NO_PAD.encode(key.sign(input.as_bytes()).to_bytes());
+                    axum::Json(json!({"access_token":"unused","id_token":format!("{input}.{sig}")})).into_response()
+                } }
+            }));
+        let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let config = OidcConfig {
+            issuer: issuer.clone(),
+            client_id: "test-client".to_owned(),
+            client_secret: Some(SecretString::new("test-secret")),
+            redirect_url: format!("{issuer}/callback"),
+            cookie_secret: SecretString::new(SECRET),
+            allow_insecure_http: true,
+            allow_private_ips: true,
+            ..OidcConfig::default()
+        };
+        let client = OidcClient::new(Arc::new(JwksCache::new(None)));
+        for current in [1_u8, 2_u8] {
+            *mock.current.lock().unwrap() = current;
+            let nonce = format!("nonce-{current}");
+            *mock.nonce.lock().unwrap() = nonce.clone();
+            let tx = OidcTransaction {
+                state: format!("state-{current}"),
+                nonce,
+                pkce_verifier: "verifier".to_owned(),
+                return_to: "/protected".to_owned(),
+                exp: now_unix() + 300,
+            };
+            let tx_value = seal_cookie(
+                SECRET,
+                &config.cookie_name,
+                "tx",
+                &serde_json::to_vec(&tx).unwrap(),
+            )
+            .unwrap();
+            let outcome = client
+                .complete_callback(&config, &tx_value, "code", &format!("state-{current}"))
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("callback failed after rotation to kid{current}: {e:?}")
+                });
+            assert_eq!(outcome.session.sub, "user-1");
+        }
+        handle.abort();
     }
 }

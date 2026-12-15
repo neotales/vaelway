@@ -1,11 +1,14 @@
 //! Public authentication discovery, login and logout endpoints.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use axum::{
     Json,
     extract::{ConnectInfo, Request, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -108,15 +111,7 @@ pub(crate) async fn login(
             user.password_hash.expose(),
         )
         .map_err(|_| ApiError::unauthorized("unable to create session"))?;
-    let secure = uri.scheme_str() == Some("https")
-        || (peer.is_some_and(|ip| {
-            ip.is_loopback()
-                || state.config.trusted_proxy.as_ref().is_some_and(|p| {
-                    p.enabled && crate::auth::is_trusted_admin_proxy_peer(&state, p, ip)
-                })
-        }) && headers
-            .get("x-forwarded-proto")
-            .is_some_and(|h| h == "https"));
+    let secure = request_is_https(&state, &headers, &uri, peer);
     let cookie = format!(
         "{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl}{}",
         session::COOKIE,
@@ -130,57 +125,31 @@ pub(crate) async fn login(
 
 fn named_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get_all(header::COOKIE).iter().find_map(|value| {
-        value.to_str().ok().and_then(|raw| {
-            raw.split(';').find_map(|part| {
-                let (key, val) = part.trim().split_once('=')?;
-                (key == name).then(|| val.trim().to_owned())
-            })
-        })
+        value
+            .to_str()
+            .ok()
+            .and_then(|raw| vaelway_tls::oidc::parse_cookie_value(raw, name))
     })
 }
 
-fn oidc_query_param(query: Option<&str>, name: &str) -> Option<String> {
-    fn decode(value: &str) -> String {
-        let bytes = value.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'%' if i + 2 < bytes.len() => {
-                    let hex = std::str::from_utf8(&bytes[i + 1..=i + 2]).unwrap_or_default();
-                    if let Ok(b) = u8::from_str_radix(hex, 16) {
-                        out.push(b);
-                        i += 3;
-                        continue;
-                    }
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-                b'+' => {
-                    out.push(b' ');
-                    i += 1;
-                }
-                b => {
-                    out.push(b);
-                    i += 1;
-                }
-            }
-        }
-        String::from_utf8_lossy(&out).into_owned()
-    }
-    query.and_then(|q| {
-        q.split('&').find_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            (decode(k) == name).then(|| decode(v))
-        })
-    })
-}
-
-fn oidc_secure(headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
+/// Whether this request arrived over HTTPS: directly, or via
+/// `X-Forwarded-Proto: https` from a loopback or trusted-proxy peer only.
+/// Untrusted peers cannot spoof the `Secure` cookie flag.
+pub(crate) fn request_is_https(
+    state: &AdminState,
+    headers: &HeaderMap,
+    uri: &Uri,
+    peer_ip: Option<IpAddr>,
+) -> bool {
     uri.scheme_str() == Some("https")
-        || headers
+        || (peer_ip.is_some_and(|ip| {
+            ip.is_loopback()
+                || state.config.trusted_proxy.as_ref().is_some_and(|p| {
+                    p.enabled && crate::auth::is_trusted_admin_proxy_peer(state, p, ip)
+                })
+        }) && headers
             .get("x-forwarded-proto")
-            .is_some_and(|h| h == "https")
+            .is_some_and(|h| h == "https"))
 }
 
 fn oidc_redirect(location: &str) -> Response {
@@ -196,19 +165,25 @@ pub(crate) async fn oidc_login(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     uri: axum::http::Uri,
+    peer: Option<axum::extract::Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
+    let peer_ip = peer.map(|p| p.0.0.ip());
     let Some(config) = state.config.oidc.as_ref().filter(|o| o.enabled) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let config = config.clone();
-    match state.oidc_client.start_login(&config, "/ui").await {
+    match state
+        .oidc_client
+        .start_login(&config, &crate::dashboard::dashboard_base(&state.dashboard))
+        .await
+    {
         Ok(start) => {
             let mut res = oidc_redirect(&start.authorization_url);
             let cookie = state.oidc_client.build_set_cookie_header(
                 &config,
                 "tx",
                 &start.tx_cookie_value,
-                oidc_secure(&headers, &uri),
+                request_is_https(&state, &headers, &uri, peer_ip),
                 u64::try_from(vaelway_tls::oidc::TX_TTL_SECS).unwrap_or(300),
             );
             if let Ok(value) = axum::http::HeaderValue::try_from(cookie) {
@@ -236,8 +211,9 @@ pub(crate) async fn oidc_callback(
         audit(&state, "auth.login_oidc", None, peer_ip, false).await;
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let code = oidc_query_param(uri.query(), "code").unwrap_or_default();
-    let query_state = oidc_query_param(uri.query(), "state").unwrap_or_default();
+    let code = vaelway_tls::oidc::parse_query_param(uri.query(), "code").unwrap_or_default();
+    let query_state =
+        vaelway_tls::oidc::parse_query_param(uri.query(), "state").unwrap_or_default();
     let outcome = match state
         .oidc_client
         .complete_callback(&config, &tx_value, &code, &query_state)
@@ -258,7 +234,11 @@ pub(crate) async fn oidc_callback(
         .filter(|e| !e.trim().is_empty())
         .unwrap_or_else(|| outcome.session.sub.clone());
     let now = OffsetDateTime::now_utc().unix_timestamp();
-    let ttl = (outcome.session.exp - now).clamp(60, 30 * 86_400);
+    if outcome.session.exp <= now {
+        audit(&state, "auth.login_oidc", None, peer_ip, false).await;
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let ttl = (outcome.session.exp - now).clamp(1, 30 * 86_400);
     let Ok((token, _claims)) =
         state
             .sessions
@@ -275,7 +255,7 @@ pub(crate) async fn oidc_callback(
         true,
     )
     .await;
-    let secure = oidc_secure(&headers, &uri);
+    let secure = request_is_https(&state, &headers, &uri, peer_ip);
     let session_cookie = format!(
         "{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl}{}",
         session::COOKIE,

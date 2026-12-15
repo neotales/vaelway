@@ -378,6 +378,10 @@ fn is_mutating(method: &Method) -> bool {
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered credential/session/proxy authentication"
+)]
 pub(crate) async fn authenticate_request(
     state: &AdminState,
     headers: &HeaderMap,
@@ -396,6 +400,15 @@ pub(crate) async fn authenticate_request(
             // OIDC-backed session: no admin.users entry required, but the
             // distinct OIDC credential tag must still match.
             if !state.sessions.credentials_match(&claims, "oidc") {
+                return Err(AuthFailure::Unauthorized);
+            }
+            if let Some(oidc) = &state.config.oidc
+                && !oidc.required_groups.is_empty()
+                && !claims
+                    .roles
+                    .iter()
+                    .any(|g| oidc.required_groups.contains(g))
+            {
                 return Err(AuthFailure::Unauthorized);
             }
             if is_mutating(method) {

@@ -1798,12 +1798,10 @@ fn oidc_redirect_path(redirect_url: &str) -> String {
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get_all("cookie").iter().find_map(|value| {
-        value.to_str().ok().and_then(|raw| {
-            raw.split(';').find_map(|part| {
-                let (key, val) = part.trim().split_once('=')?;
-                (key == name).then(|| val.trim().to_owned())
-            })
-        })
+        value
+            .to_str()
+            .ok()
+            .and_then(|raw| vaelway_tls::oidc::parse_cookie_value(raw, name))
     })
 }
 
@@ -1819,42 +1817,29 @@ fn oidc_redirect(location: &str) -> Response<ProxyBody> {
     res
 }
 
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[i + 1..=i + 2]).unwrap_or_default();
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    out.push(b);
-                    i += 3;
-                    continue;
-                }
-                out.push(bytes[i]);
-                i += 1;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
+/// Hostname (no port, case-insensitive) from an authority/Host value.
+fn hostname_of(authority: &str) -> String {
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest).to_ascii_lowercase()
+    } else {
+        host.split(':').next().unwrap_or(host).to_ascii_lowercase()
     }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
-fn query_param(query: Option<&str>, name: &str) -> Option<String> {
-    query.and_then(|q| {
-        q.split('&').find_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            (percent_decode(k) == name).then(|| percent_decode(v))
-        })
-    })
+fn request_hostname(request: &Request<Incoming>) -> String {
+    if let Some(host) = request.uri().host() {
+        return host.to_ascii_lowercase();
+    }
+    header(request.headers(), "host").map_or_default(|h| hostname_of(&h))
+}
+
+fn redirect_hostname(redirect_url: &str) -> String {
+    let Some((_, rest)) = redirect_url.split_once("://") else {
+        return String::new();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    hostname_of(authority)
 }
 
 fn oidc_accepts_browser_redirect(request: &Request<Incoming>) -> bool {
@@ -1877,6 +1862,10 @@ fn oidc_accepts_browser_redirect(request: &Request<Incoming>) -> bool {
 
 /// Step 4i: OIDC Authorization Code + PKCE for a route. Returns `Some(response)`
 /// to short-circuit (login redirect, callback, 401/403) or `None` to proceed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered OIDC steps: callback, session, login redirect"
+)]
 async fn oidc_step(
     middleware: &Middleware,
     route: &CompiledRoute,
@@ -1893,8 +1882,15 @@ async fn oidc_step(
     let callback_path = oidc_redirect_path(&config.redirect_url);
     if request.method() == Method::GET && !callback_path.is_empty() && path == callback_path {
         let query = request.uri().query().map(str::to_owned);
-        let code = query_param(query.as_deref(), "code").unwrap_or_default();
-        let state = query_param(query.as_deref(), "state").unwrap_or_default();
+        // Scope callback interception to the configured redirect host.
+        let expected_host = redirect_hostname(&config.redirect_url);
+        if !expected_host.is_empty() && request_hostname(request) != expected_host {
+            return Some(response(StatusCode::UNAUTHORIZED, "unauthorized"));
+        }
+        let code =
+            vaelway_tls::oidc::parse_query_param(query.as_deref(), "code").unwrap_or_default();
+        let state =
+            vaelway_tls::oidc::parse_query_param(query.as_deref(), "state").unwrap_or_default();
         let tx_name = vaelway_tls::oidc::cookie_name_for(config, "tx");
         let Some(tx_value) = cookie_value(request.headers(), &tx_name) else {
             return Some(response(StatusCode::UNAUTHORIZED, "unauthorized"));
@@ -1935,22 +1931,28 @@ async fn oidc_step(
             },
         );
     }
-    if let Some(cookie) = cookie_value(request.headers(), &config.cookie_name.clone())
-        && let Ok(session) = client.verify_session_cookie(config, &cookie)
-    {
-        for (claim, header_name) in &config.forward_claims_headers {
-            let value = if claim == "sub" {
-                Some(session.sub.clone())
-            } else {
-                session.claims.get(claim).cloned()
-            };
-            if let Some(value) = value
-                && !value.contains(['\r', '\n'])
-            {
-                insert(request.headers_mut(), header_name, &value);
+    if let Some(cookie) = cookie_value(request.headers(), &config.cookie_name.clone()) {
+        match client.verify_session_cookie(config, &cookie) {
+            Err(OidcError::Forbidden(_)) => {
+                return Some(response(StatusCode::FORBIDDEN, "forbidden"));
             }
+            Ok(session) => {
+                for (claim, header_name) in &config.forward_claims_headers {
+                    let value = if claim == "sub" {
+                        Some(session.sub.clone())
+                    } else {
+                        session.claims.get(claim).cloned()
+                    };
+                    if let Some(value) = value
+                        && !value.contains(['\r', '\n'])
+                    {
+                        insert(request.headers_mut(), header_name, &value);
+                    }
+                }
+                return None;
+            }
+            Err(_) => {}
         }
-        return None;
     }
     if config.unauthenticated_action == vaelway_core::config::OidcUnauthAction::Redirect
         && oidc_accepts_browser_redirect(request)

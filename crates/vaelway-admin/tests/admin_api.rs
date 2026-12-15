@@ -297,8 +297,8 @@ async fn rs256_and_es256_jwt_auth_via_live_jwks_url() {
     );
 
     let mut forged = rs_token.clone();
-    forged.pop();
-    forged.push('A');
+    let last = forged.pop().unwrap();
+    forged.push(if last == 'A' { 'Q' } else { 'A' });
     assert_eq!(harness.authed("/api/v1/status", &forged).await.status, 401);
     harness.shutdown().await;
 }
@@ -2277,6 +2277,84 @@ async fn login_sets_secure_cookie_via_trusted_proxy_lists() {
     assert!(!untrusted_cookie.contains("; Secure"), "{untrusted_cookie}");
 
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn oidc_login_tx_cookie_secure_only_for_trusted_https_peer() {
+    use std::io::{Read as _, Write as _};
+    use std::net::SocketAddr;
+
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt as _;
+    use vaelway_core::config::OidcConfig;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Minimal raw-TCP discovery mock (login only needs discovery).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{mock_addr}");
+    let issuer_clone = issuer.clone();
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = vec![0_u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let payload = json!({
+                "issuer": issuer_clone,
+                "authorization_endpoint": format!("{issuer_clone}/authorize"),
+                "token_endpoint": format!("{issuer_clone}/token"),
+                "jwks_uri": format!("{issuer_clone}/jwks.json"),
+            })
+            .to_string();
+            let _ = text;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let admin = AdminConfig {
+        enabled: true,
+        oidc: Some(OidcConfig {
+            issuer: issuer.clone(),
+            client_id: "test-client".to_owned(),
+            redirect_url: "http://127.0.0.1:9090/api/v1/auth/oidc/callback".to_owned(),
+            cookie_secret: SecretString::new("0123456789abcdef0123456789abcdef"),
+            allow_insecure_http: true,
+            allow_private_ips: true,
+            ..OidcConfig::default()
+        }),
+        ..AdminConfig::default()
+    };
+    let harness = Harness::start(false, admin, DashboardConfig::default()).await;
+    let router = vaelway_admin::build_router(harness.state.clone());
+    let login_from = |peer: &str| {
+        let router = router.clone();
+        let peer: SocketAddr = peer.parse().unwrap();
+        async move {
+            let mut req = Request::builder()
+                .method("GET")
+                .uri("/api/v1/auth/oidc/login")
+                .header("x-forwarded-proto", "https")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = router.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), 302, "oidc login should redirect");
+            resp.headers()["set-cookie"].to_str().unwrap().to_owned()
+        }
+    };
+    // Untrusted non-loopback peer cannot spoof Secure via X-Forwarded-Proto.
+    let untrusted = login_from("198.51.100.5:5000").await;
+    assert!(untrusted.starts_with("vaelway_oidc_tx="), "{untrusted}");
+    assert!(!untrusted.contains("; Secure"), "{untrusted}");
+    // Loopback peer is trusted (mirrors password login), so Secure is set.
+    let trusted = login_from("127.0.0.1:5000").await;
+    assert!(trusted.contains("; Secure"), "{trusted}");
+    harness.shutdown().await;
+    drop(server);
 }
 
 #[tokio::test]

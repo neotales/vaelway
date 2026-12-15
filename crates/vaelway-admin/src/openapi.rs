@@ -164,6 +164,7 @@ fn insert_auth_paths(paths: &mut Map<String, Value>) {
         json!({"302": {"description": "Redirect to IdP authorization endpoint; sets tx cookie.", "headers": {"Set-Cookie": {"description": "OIDC transaction cookie.", "schema": {"type": "string"}}, "Location": {"description": "IdP authorization URL.", "schema": {"type": "string"}}}}}),
     );
     oidc_login["responses"]["404"] = error_response("OIDC is not configured.");
+    oidc_login["responses"]["503"] = error_response("Identity provider unavailable.");
     oidc_login["tags"] = json!(["auth"]);
     paths.insert("/api/v1/auth/oidc/login".into(), json!({"get": oidc_login}));
     let mut oidc_callback = public_op(
@@ -178,6 +179,7 @@ fn insert_auth_paths(paths: &mut Map<String, Value>) {
     oidc_callback["responses"]["401"] = error_response("Invalid OIDC callback.");
     oidc_callback["responses"]["403"] = error_response("Missing required group.");
     oidc_callback["responses"]["404"] = error_response("OIDC is not configured.");
+    oidc_callback["responses"]["503"] = error_response("Identity provider unavailable.");
     oidc_callback["tags"] = json!(["auth"]);
     paths.insert(
         "/api/v1/auth/oidc/callback".into(),

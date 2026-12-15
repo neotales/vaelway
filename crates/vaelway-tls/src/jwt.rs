@@ -19,6 +19,7 @@ use ed25519_dalek::Verifier as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq as _;
 
 use vaelway_core::config::{JwtAlgorithm, JwtAuthConfig};
 
@@ -119,6 +120,7 @@ struct CachedJwks {
     json: Arc<String>,
     fetched_at: Instant,
     last_forced_refresh: Option<Instant>,
+    last_failed_refresh: Option<Instant>,
 }
 
 /// Cache key: `(jwks_url, allow_insecure_http, allow_private_ips, custom_ca_pem)`.
@@ -189,9 +191,21 @@ impl JwksCache {
         {
             return Ok(cached.json);
         }
+        // Failed-refresh cooldown: serve LKG immediately without queueing
+        // behind fetch_lock until the minimum refresh interval elapses.
+        if let Some(cached) = entry.cached.read().await.clone()
+            && cached
+                .last_failed_refresh
+                .is_some_and(|t| t.elapsed() < config.jwks_min_refresh_interval.as_duration())
+        {
+            return Ok(cached.json);
+        }
         let _guard = entry.fetch_lock.lock().await;
         if let Some(cached) = entry.cached.read().await.clone()
-            && cached.fetched_at.elapsed() < config.jwks_refresh.as_duration()
+            && (cached.fetched_at.elapsed() < config.jwks_refresh.as_duration()
+                || cached
+                    .last_failed_refresh
+                    .is_some_and(|t| t.elapsed() < config.jwks_min_refresh_interval.as_duration()))
         {
             return Ok(cached.json);
         }
@@ -209,18 +223,23 @@ impl JwksCache {
                     json: json.clone(),
                     fetched_at: Instant::now(),
                     last_forced_refresh: last_forced,
+                    last_failed_refresh: None,
                 });
                 Ok(json)
             }
             Err(err) => {
-                if let Some(cached) = entry.cached.read().await.clone() {
-                    return Ok(cached.json);
+                if let Some(mut cached) = entry.cached.read().await.clone() {
+                    cached.last_failed_refresh = Some(Instant::now());
+                    let json = cached.json.clone();
+                    *entry.cached.write().await = Some(cached);
+                    return Ok(json);
                 }
                 if let Some(disk) = self.load_disk(url) {
                     *entry.cached.write().await = Some(CachedJwks {
                         json: disk.clone(),
                         fetched_at: Instant::now(),
                         last_forced_refresh: None,
+                        last_failed_refresh: Some(Instant::now()),
                     });
                     return Ok(disk);
                 }
@@ -264,6 +283,7 @@ impl JwksCache {
                     json: json.clone(),
                     fetched_at: now,
                     last_forced_refresh: Some(now),
+                    last_failed_refresh: None,
                 });
                 Some(json)
             }
@@ -272,6 +292,7 @@ impl JwksCache {
                 let mut cached = entry.cached.write().await;
                 if let Some(c) = cached.as_mut() {
                     c.last_forced_refresh = Some(now);
+                    c.last_failed_refresh = Some(now);
                     return Some(c.json.clone());
                 }
                 if let Some(disk) = self.load_disk(url) {
@@ -279,6 +300,7 @@ impl JwksCache {
                         json: disk.clone(),
                         fetched_at: now,
                         last_forced_refresh: Some(now),
+                        last_failed_refresh: Some(now),
                     });
                     return Some(disk);
                 }
@@ -469,6 +491,20 @@ impl JwtVerifier {
     /// [`JwtVerifyError::Unavailable`] when remote JWKS cannot be fetched and
     /// no cached copy exists.
     pub async fn verify(&self, token: &str) -> Result<VerifiedJwtClaims, JwtVerifyError> {
+        self.verify_with_nonce(token, None).await
+    }
+
+    /// Like [`Self::verify`] but additionally requires the `nonce` claim to
+    /// equal `expected_nonce` in constant time (OIDC ID tokens). Goes through
+    /// the shared [`JwksCache`], including `kid`-rotation forced refresh.
+    ///
+    /// # Errors
+    /// Same taxonomy as [`Self::verify`].
+    pub async fn verify_with_nonce(
+        &self,
+        token: &str,
+        expected_nonce: Option<&str>,
+    ) -> Result<VerifiedJwtClaims, JwtVerifyError> {
         let header = parse_header(token)?;
         if !self.config.allowed_algorithms.contains(&header.alg) {
             return Err(JwtVerifyError::unauthorized("algorithm not allowed"));
@@ -499,7 +535,7 @@ impl JwtVerifier {
                 }
             }
         }
-        match verify_with_docs(token, &self.config, &docs, None) {
+        match verify_with_docs(token, &self.config, &docs, expected_nonce) {
             Ok(claims) => Ok(claims),
             Err(CoreError::Known(err)) => Err(err),
             Err(CoreError::UnknownKid) => {
@@ -508,14 +544,13 @@ impl JwtVerifier {
                 {
                     let mut refreshed = docs.clone();
                     refreshed.push(fresh);
-                    return verify_with_docs(token, &self.config, &refreshed, None).map_err(
-                        |err| match err {
+                    return verify_with_docs(token, &self.config, &refreshed, expected_nonce)
+                        .map_err(|err| match err {
                             CoreError::Known(e) => e,
                             CoreError::UnknownKid => {
                                 JwtVerifyError::unauthorized("unknown signing key")
                             }
-                        },
-                    );
+                        });
                 }
                 if let Some(err) = remote_error {
                     return Err(err);
@@ -895,10 +930,14 @@ fn validate_and_build_claims(
     {
         return Err(JwtVerifyError::unauthorized("audience mismatch").into());
     }
-    if let Some(expected) = expected_nonce
-        && claims.get("nonce").and_then(Value::as_str) != Some(expected)
-    {
-        return Err(JwtVerifyError::unauthorized("nonce mismatch").into());
+    if let Some(expected) = expected_nonce {
+        let actual = claims
+            .get("nonce")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !bool::from(actual.as_bytes().ct_eq(expected.as_bytes())) {
+            return Err(JwtVerifyError::unauthorized("nonce mismatch").into());
+        }
     }
     let mut scopes: Vec<String> = Vec::new();
     let mut push_scopes = |values: Vec<String>| {
