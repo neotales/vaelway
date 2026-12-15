@@ -45,6 +45,14 @@ impl ApiError {
         }
     }
 
+    pub(crate) fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::Http {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "service_unavailable",
+            message: message.into(),
+        }
+    }
+
     pub(crate) fn not_found(message: impl Into<String>) -> Self {
         Self::Http {
             status: StatusCode::NOT_FOUND,

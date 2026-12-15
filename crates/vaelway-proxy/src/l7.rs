@@ -25,8 +25,8 @@ use neotales_retry::{Delay, RetryPolicy};
 use time::OffsetDateTime;
 use tokio::io::AsyncWriteExt;
 use vaelway_core::config::{
-    HeaderMatch, HeaderMutationConfig, HealthCheckConfig, JwtAuthConfig, RateLimitKeyBy,
-    UpstreamProtocol, host_matches_pattern, normalize_http_path_strict,
+    HeaderMatch, HeaderMutationConfig, HealthCheckConfig, RateLimitKeyBy, UpstreamProtocol,
+    host_matches_pattern, normalize_http_path_strict,
 };
 use vaelway_core::error::VaelwayError;
 use vaelway_core::ip_lists::IpListRegistry;
@@ -34,7 +34,7 @@ use vaelway_core::snapshot::{
     CompiledHostBucket, CompiledListener, CompiledRoute, CompiledService, RuntimeSnapshot,
 };
 use vaelway_observability::{AccessLogEntry, SpanKind, SpanRecord, SpanStatusCode, TraceContext};
-use vaelx_auth_verify::TokenVerifier;
+use vaelway_tls::jwt::{JwksCache, JwtVerifier, JwtVerifyError};
 
 use crate::engine::{ActiveGeneration, ProxyEngine};
 use crate::health::SelectedUpstream;
@@ -684,14 +684,20 @@ fn valid_websocket(headers: &HeaderMap) -> bool {
 pub(crate) struct Middleware {
     clients: Mutex<BTreeMap<(u64, String), PooledClient>>,
     limiter: GcraRateLimiter<BoundedRateLimitStore>,
-    jwks: tokio::sync::Mutex<BTreeMap<String, (Instant, TokenVerifier)>>,
+    jwks_cache: Arc<JwksCache>,
 }
 impl Default for Middleware {
     fn default() -> Self {
+        Self::new(Arc::new(JwksCache::new(None)))
+    }
+}
+
+impl Middleware {
+    pub(crate) fn new(jwks_cache: Arc<JwksCache>) -> Self {
         Self {
             clients: Mutex::new(BTreeMap::new()),
             limiter: GcraRateLimiter::new(BoundedRateLimitStore::default()),
-            jwks: tokio::sync::Mutex::new(BTreeMap::new()),
+            jwks_cache,
         }
     }
 }
@@ -724,83 +730,6 @@ impl Middleware {
         };
         Ok(client.request(request).await?)
     }
-    async fn verifier(&self, config: &JwtAuthConfig) -> Result<TokenVerifier, ()> {
-        let mut verifier = if let Some(json) = &config.jwks_json {
-            TokenVerifier::from_jwks_json(json).map_err(|_| ())?
-        } else {
-            let url = config.jwks_url.as_ref().ok_or(())?;
-            let mut cache = self.jwks.lock().await;
-            if let Some((at, verifier)) = cache.get(url)
-                && at.elapsed() < config.jwks_refresh.0
-            {
-                verifier.clone()
-            } else {
-                let uri: Uri = url.parse().map_err(|_| ())?;
-                let authority = uri.authority().ok_or(())?.clone();
-                let tls = uri.scheme_str() == Some("https");
-                if !tls && uri.scheme_str() != Some("http") {
-                    return Err(());
-                }
-                let address = if authority.port().is_some() {
-                    authority.to_string()
-                } else {
-                    format!("{}:{}", authority.host(), if tls { 443 } else { 80 })
-                };
-                let config_service = CompiledService {
-                    preserve_host: true,
-                    upstream_host: None,
-                    name: "jwks".into(),
-                    protocol: if tls {
-                        UpstreamProtocol::Https
-                    } else {
-                        UpstreamProtocol::Http1
-                    },
-                    lb: vaelway_core::config::LbAlgorithm::RoundRobin,
-                    slots: BTreeMap::new(),
-                    slot_pinning: None,
-                    auto_rollback: None,
-                    health_check: None,
-                    passive_health: None,
-                    circuit_breaker: None,
-                    bulkhead: None,
-                    tls_upstream: vaelway_core::config::UpstreamTlsConfig::default(),
-                    proxy_protocol_out: None,
-                    connect_timeout: Duration::from_secs(5),
-                    request_timeout: Duration::from_secs(5),
-                };
-                let mut request = Request::new(full(""));
-                *request.uri_mut() = uri;
-                insert(request.headers_mut(), "host", authority.as_str());
-                let fetched = tokio::time::timeout(Duration::from_secs(5), async {
-                    let response = send(&config_service, &address, request)
-                        .await
-                        .map_err(|_| ())?;
-                    if !response.status().is_success() {
-                        return Err(());
-                    }
-                    let bytes = Limited::new(response.into_body(), 1_000_000)
-                        .collect()
-                        .await
-                        .map_err(|_| ())?
-                        .to_bytes();
-                    TokenVerifier::from_jwks_json(std::str::from_utf8(&bytes).map_err(|_| ())?)
-                        .map_err(|_| ())
-                })
-                .await
-                .map_err(|_| ())??;
-                cache.insert(url.clone(), (Instant::now(), fetched.clone()));
-                fetched
-            }
-        };
-        if let Some(issuer) = &config.issuer {
-            verifier = verifier.require_issuer(issuer);
-        }
-        if let Some(audience) = &config.audience {
-            verifier = verifier.require_audience(audience);
-        }
-        Ok(verifier.clock_skew_secs(config.clock_skew.0.as_secs()))
-    }
-
     #[cfg(test)]
     async fn security(
         &self,
@@ -889,25 +818,21 @@ impl Middleware {
             let token = header(headers, "authorization")
                 .and_then(|v| v.strip_prefix("Bearer ").map(str::to_owned))
                 .ok_or_else(|| response(StatusCode::UNAUTHORIZED, "unauthorized"))?;
-            let verifier = self
-                .verifier(auth)
-                .await
-                .map_err(|()| response(StatusCode::UNAUTHORIZED, "unauthorized"))?;
-            let claims = verifier
-                .verify(&token, OffsetDateTime::now_utc())
-                .map_err(|_| response(StatusCode::UNAUTHORIZED, "unauthorized"))?;
-            if !auth
-                .required_scopes
-                .iter()
-                .all(|scope| claims.has_scope(scope))
-            {
-                return Err(response(StatusCode::FORBIDDEN, "insufficient scope"));
-            }
-            let claims = serde_json::to_value(claims)
-                .map_err(|_| response(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+            let verifier = JwtVerifier::new(auth.clone(), self.jwks_cache.clone());
+            let claims = verifier.verify(&token).await.map_err(|err| match err {
+                JwtVerifyError::Forbidden(_) => {
+                    response(StatusCode::FORBIDDEN, "insufficient scope")
+                }
+                JwtVerifyError::Unavailable(_) => {
+                    response(StatusCode::SERVICE_UNAVAILABLE, "jwks unavailable")
+                }
+                JwtVerifyError::Unauthorized(_) => {
+                    response(StatusCode::UNAUTHORIZED, "unauthorized")
+                }
+            })?;
             for (claim, name) in &auth.forward_claims_headers {
-                if let Some(value) = claims.get(claim).and_then(serde_json::Value::as_str) {
-                    insert(headers, name, value);
+                if let Some(value) = claims.claim_string(claim) {
+                    insert(headers, name, &value);
                 }
             }
         }

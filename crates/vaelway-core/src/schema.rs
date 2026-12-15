@@ -200,6 +200,10 @@ fn schema_defs_routes() -> Value {
         "ZstdLevel".to_owned(),
         json!({"type": "string", "enum": ["fastest", "default", "better"], "default": "fastest"}),
     );
+    defs.insert(
+        "JwtAlgorithm".to_owned(),
+        json!({"type": "string", "enum": ["EdDSA", "ES256", "ES384", "RS256"], "default": "EdDSA", "description": "Asymmetric JWT signing algorithm (`none` and `HS*` are never accepted)."}),
+    );
     let rest = json!({
         "HttpRouteConfig": {
             "type": "object",
@@ -475,6 +479,10 @@ fn schema_defs_resilience_and_security() -> Value {
                 "jwks_json": { "type": ["string", "null"], "default": null },
                 "jwks_url": { "type": ["string", "null"], "default": null },
                 "jwks_refresh": { "$ref": "#/$defs/ConfigDuration", "default": "5m" },
+                "jwks_min_refresh_interval": { "$ref": "#/$defs/ConfigDuration", "default": "10s" },
+                "allowed_algorithms": { "type": "array", "items": { "$ref": "#/$defs/JwtAlgorithm" }, "default": ["EdDSA", "ES384", "ES256", "RS256"] },
+                "allow_insecure_http": { "type": "boolean", "default": false },
+                "allow_private_ips": { "type": "boolean", "default": false },
                 "issuer": { "type": ["string", "null"], "default": null },
                 "audience": { "type": ["string", "null"], "default": null },
                 "required_scopes": { "type": "array", "items": { "type": "string" }, "default": [] },

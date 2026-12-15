@@ -19,7 +19,9 @@ use vaelway_core::types::ConfigDuration;
 use vaelway_deploy::DeploymentManager;
 use vaelway_observability::{PrometheusHandle, VaelwayAuditLog};
 
-use crate::auth::{AuthMaterial, validate_admin_auth};
+use vaelway_tls::jwt::JwksCache;
+
+use crate::auth::{AuthMaterial, validate_admin_auth_with_cache};
 use crate::dashboard::validate_dashboard;
 
 /// Dependencies injected into [`AdminState`] from the control plane.
@@ -172,6 +174,7 @@ pub struct AdminState {
     /// Operations for dynamic API bans and on-demand list refreshes.
     pub ip_list_ops: Arc<dyn IpListAdminOps>,
     auth: AuthMaterial,
+    jwks_cache: Arc<JwksCache>,
     pub(crate) sessions: crate::session::Sessions,
 }
 
@@ -200,7 +203,8 @@ impl AdminState {
         dashboard: DashboardConfig,
         deps: AdminDependencies,
     ) -> Result<Self, VaelwayError> {
-        let auth = validate_admin_auth(&config)?;
+        let jwks_cache = Arc::new(JwksCache::new(None));
+        let auth = validate_admin_auth_with_cache(&config, jwks_cache.clone())?;
         validate_dashboard(&dashboard, &config)?;
         let ip_lists = Arc::new(IpListRegistry::new());
         let ip_list_ops: Arc<dyn IpListAdminOps> = Arc::new(InMemoryIpListAdminOps {
@@ -224,7 +228,33 @@ impl AdminState {
             ip_lists,
             ip_list_ops,
             auth,
+            jwks_cache,
         })
+    }
+
+    /// Replaces the shared JWKS cache backing `admin.jwt` verification and
+    /// rebuilds the auth material against it. Called by the runtime with the
+    /// `<state_dir>/jwks/`-backed cache shared with the proxy data plane.
+    #[must_use]
+    pub fn with_jwks_cache(mut self, cache: Arc<JwksCache>) -> Self {
+        // Validation is cache-independent and already passed in `try_new`;
+        // on the unreachable error path keep the existing auth material.
+        match validate_admin_auth_with_cache(&self.config, cache.clone()) {
+            Ok(auth) => {
+                self.auth = auth;
+                self.jwks_cache = cache;
+            }
+            Err(err) => {
+                tracing::error!(%err, "failed to rebuild admin auth with shared JWKS cache");
+            }
+        }
+        self
+    }
+
+    /// Returns the shared JWKS cache.
+    #[must_use]
+    pub fn jwks_cache(&self) -> Arc<JwksCache> {
+        self.jwks_cache.clone()
     }
 
     /// Replaces the shared [`IpListRegistry`] and sets an in-memory [`IpListAdminOps`] adapter.

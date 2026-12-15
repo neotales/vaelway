@@ -45,7 +45,6 @@ vaelway-deploy.workspace = true
 vaelway-observability.workspace = true
 vaelway-tls.workspace = true
 vaelx-audit-core.workspace = true
-vaelx-auth-verify.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
@@ -55,6 +54,10 @@ ruzstd.workspace = true
 axum.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
+getrandom.workspace = true
 neotales-x509.workspace = true
+p256.workspace = true
 reqwest.workspace = true
+rsa.workspace = true
+sha2.workspace = true
 tempfile.workspace = true

@@ -26,6 +26,7 @@ pub(crate) async fn me(
         &Method::GET,
         auth::peer_addr(&request),
     )
+    .await
     .ok();
     Json(json!({
         "authenticated": actor.is_some(),

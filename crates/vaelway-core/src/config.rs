@@ -1040,7 +1040,71 @@ impl Default for BulkheadConfig {
     }
 }
 
-/// Stateless Ed25519 JWT/JWKS authentication configuration.
+/// Asymmetric JWT signing algorithm accepted by [`JwtAuthConfig`].
+///
+/// `none` and symmetric (`HS*`) algorithms are deliberately not representable:
+/// a token can never verify against a shared secret or without a signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum JwtAlgorithm {
+    /// Ed25519 (`OKP`/`Ed25519` JWKs).
+    #[serde(rename = "EdDSA", alias = "eddsa", alias = "EDDSA", alias = "EdDsa")]
+    EdDsa,
+    /// ECDSA over P-256 with SHA-256 (`EC`/`P-256` JWKs).
+    #[serde(rename = "ES256", alias = "es256")]
+    Es256,
+    /// ECDSA over P-384 with SHA-384 (`EC`/`P-384` JWKs).
+    #[serde(rename = "ES384", alias = "es384")]
+    Es384,
+    /// RSASSA-PKCS1-v1_5 with SHA-256 (`RSA` JWKs, modulus >= 2048 bits).
+    #[serde(rename = "RS256", alias = "rs256")]
+    Rs256,
+}
+
+impl JwtAlgorithm {
+    /// Returns the canonical JWT `alg` header name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EdDsa => "EdDSA",
+            Self::Es256 => "ES256",
+            Self::Es384 => "ES384",
+            Self::Rs256 => "RS256",
+        }
+    }
+
+    /// Parses a canonical JWT `alg` header name; anything else (including
+    /// `none` and `HS*`) returns `None`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "EdDSA" => Some(Self::EdDsa),
+            "ES256" => Some(Self::Es256),
+            "ES384" => Some(Self::Es384),
+            "RS256" => Some(Self::Rs256),
+            _ => None,
+        }
+    }
+}
+
+/// Default `allowed_algorithms` for [`JwtAuthConfig`]: every supported
+/// asymmetric algorithm, so existing Ed25519-only configs keep working.
+#[must_use]
+pub fn default_jwt_algorithms() -> Vec<JwtAlgorithm> {
+    vec![
+        JwtAlgorithm::EdDsa,
+        JwtAlgorithm::Es384,
+        JwtAlgorithm::Es256,
+        JwtAlgorithm::Rs256,
+    ]
+}
+
+/// Default minimum interval between forced JWKS refreshes on an unknown `kid`.
+#[must_use]
+pub fn default_jwks_min_refresh() -> ConfigDuration {
+    ConfigDuration::from_secs(10)
+}
+
+/// Stateless JWT/JWKS authentication configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct JwtAuthConfig {
@@ -1050,6 +1114,19 @@ pub struct JwtAuthConfig {
     pub jwks_url: Option<String>,
     /// Periodic JWKS refresh interval.
     pub jwks_refresh: ConfigDuration,
+    /// Minimum interval between forced JWKS refreshes triggered by an unknown `kid`.
+    #[serde(default = "default_jwks_min_refresh")]
+    pub jwks_min_refresh_interval: ConfigDuration,
+    /// Asymmetric algorithms this verifier accepts (never `none`/`HS*`).
+    #[serde(default = "default_jwt_algorithms")]
+    pub allowed_algorithms: Vec<JwtAlgorithm>,
+    /// Permit cleartext `http://` JWKS URLs (default `false`: `https://` only).
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    /// Permit private/loopback JWKS destinations (default `false`).
+    /// Link-local metadata ranges are always blocked by the fetch client.
+    #[serde(default)]
+    pub allow_private_ips: bool,
     /// Expected `iss` claim.
     pub issuer: Option<String>,
     /// Expected `aud` claim.
@@ -1068,6 +1145,10 @@ impl Default for JwtAuthConfig {
             jwks_json: None,
             jwks_url: None,
             jwks_refresh: ConfigDuration::from_secs(300),
+            jwks_min_refresh_interval: default_jwks_min_refresh(),
+            allowed_algorithms: default_jwt_algorithms(),
+            allow_insecure_http: false,
+            allow_private_ips: false,
             issuer: None,
             audience: None,
             required_scopes: Vec::new(),
@@ -2932,14 +3013,8 @@ fn validate_routes(
             }
         }
 
-        if let Some(jwt) = &route.jwt_auth
-            && jwt.jwks_json.is_none()
-            && jwt.jwks_url.is_none()
-        {
-            issues.push(ValidationIssue::new(
-                format!("routes.{name}.jwt_auth"),
-                "jwt_auth requires either 'jwks_json' or 'jwks_url'",
-            ));
+        if let Some(jwt) = &route.jwt_auth {
+            validate_jwt_auth(jwt, &format!("routes.{name}.jwt_auth"), issues);
         }
 
         if let Some(cors) = &route.cors
@@ -3195,6 +3270,103 @@ fn validate_tcp_services(
     }
 }
 
+/// Validates a [`JwtAuthConfig`] under `base_path`, pushing any issues.
+pub fn validate_jwt_auth(jwt: &JwtAuthConfig, base_path: &str, issues: &mut Vec<ValidationIssue>) {
+    if jwt.allowed_algorithms.is_empty() {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.allowed_algorithms"),
+            "allowed_algorithms must not be empty",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for alg in &jwt.allowed_algorithms {
+        if !seen.insert(*alg) {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.allowed_algorithms"),
+                format!("duplicate allowed_algorithms entry '{}'", alg.as_str()),
+            ));
+        }
+    }
+    let has_json = jwt
+        .jwks_json
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_url = jwt
+        .jwks_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_json && !has_url {
+        issues.push(ValidationIssue::new(
+            base_path.to_owned(),
+            "jwt_auth requires either 'jwks_json' or 'jwks_url'",
+        ));
+    }
+    if let Some(json) = jwt.jwks_json.as_deref().filter(|s| !s.trim().is_empty())
+        && !serde_json::from_str::<serde_json::Value>(json)
+            .ok()
+            .and_then(|v| v.get("keys").cloned())
+            .is_some_and(|keys| keys.is_array())
+    {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.jwks_json"),
+            "jwks_json must be a JSON object with a 'keys' array",
+        ));
+    }
+    if let Some(url) = jwt.jwks_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        if !valid_jwks_url(url, jwt.allow_insecure_http) {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.jwks_url"),
+                if jwt.allow_insecure_http {
+                    "jwks_url must be a valid http:// or https:// URL with a host"
+                } else {
+                    "jwks_url must be a valid https:// URL with a host (set allow_insecure_http = true to permit http://)"
+                },
+            ));
+        }
+        if jwt.jwks_refresh.as_duration().is_zero() {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.jwks_refresh"),
+                "jwks_refresh must be > 0 when jwks_url is set",
+            ));
+        }
+        if jwt.jwks_min_refresh_interval.as_duration().is_zero() {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.jwks_min_refresh_interval"),
+                "jwks_min_refresh_interval must be > 0 when jwks_url is set",
+            ));
+        }
+    } else if jwt.jwks_min_refresh_interval.as_duration().is_zero() {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.jwks_min_refresh_interval"),
+            "jwks_min_refresh_interval must be > 0",
+        ));
+    }
+}
+
+/// Minimal structural JWKS URL check: scheme gate plus a non-empty,
+/// whitespace-free authority. The SSRF-safe fetch client re-validates
+/// scheme, IP literals, and DNS answers before connecting.
+fn valid_jwks_url(url: &str, allow_insecure_http: bool) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let scheme_ok = scheme.eq_ignore_ascii_case("https")
+        || (allow_insecure_http && scheme.eq_ignore_ascii_case("http"));
+    if !scheme_ok || rest.is_empty() {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !authority.is_empty()
+        && authority
+            .chars()
+            .all(|c| !c.is_whitespace() && c.is_ascii_graphic())
+        && !authority.contains("..")
+        && authority
+            .rsplit('@')
+            .next()
+            .is_some_and(|host_port| !host_port.is_empty())
+}
+
 fn validate_admin_and_dashboard(
     admin: &AdminConfig,
     dashboard: &DashboardConfig,
@@ -3233,16 +3405,9 @@ fn validate_admin_and_dashboard(
                 "admin metrics_path must start with '/'",
             ));
         }
-
-        if let Some(jwt) = &admin.jwt
-            && jwt.jwks_json.is_none()
-            && jwt.jwks_url.is_none()
-        {
-            issues.push(ValidationIssue::new(
-                "admin.jwt",
-                "admin jwt config requires either 'jwks_json' or 'jwks_url'",
-            ));
-        }
+    }
+    if let Some(jwt) = &admin.jwt {
+        validate_jwt_auth(jwt, "admin.jwt", issues);
     }
 
     let base = dashboard.base_path.trim_end_matches('/');

@@ -3219,7 +3219,9 @@ dependencies = [
  "getrandom 0.4.4",
  "hmac",
  "metrics",
+ "p256",
  "reqwest",
+ "rsa",
  "rustls",
  "serde",
  "serde_json",
@@ -3240,7 +3242,6 @@ dependencies = [
  "vaelway-tls",
  "vaelx-audit",
  "vaelx-audit-core",
- "vaelx-auth-verify",
  "zeroize",
 ]
 
@@ -3420,6 +3421,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "futures-util",
+ "getrandom 0.4.4",
  "http",
  "http-body",
  "http-body-util",
@@ -3433,13 +3435,16 @@ dependencies = [
  "neotales-resilience-http",
  "neotales-retry",
  "neotales-x509",
+ "p256",
  "ppp",
  "reqwest",
+ "rsa",
  "rustls",
  "rustls-pki-types",
  "ruzstd",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -3451,7 +3456,6 @@ dependencies = [
  "vaelway-observability",
  "vaelway-tls",
  "vaelx-audit-core",
- "vaelx-auth-verify",
 ]
 
 [[package]]
@@ -3490,12 +3494,14 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "ed25519-dalek",
  "getrandom 0.4.4",
  "hmac",
  "metrics",
  "neotales-age",
  "neotales-x509",
  "p256",
+ "p384",
  "reqwest",
  "rsa",
  "rustls",
@@ -3547,20 +3553,6 @@ dependencies = [
  "time",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "vaelx-auth-verify"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edf86ed17e0b201a1ae4f9d3e5eb555f4b5ac815d157f6d0af28be4b40a3ae08"
-dependencies = [
- "base64 0.22.1",
- "ed25519-dalek",
- "p384",
- "serde",
- "serde_json",
- "time",
 ]
 
 [[package]]

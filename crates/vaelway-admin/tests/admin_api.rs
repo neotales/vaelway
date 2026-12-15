@@ -182,6 +182,128 @@ async fn ed25519_jwt_auth_verifies_a_real_signature() {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "live JWKS fixture plus assertions")]
+async fn rs256_and_es256_jwt_auth_via_live_jwks_url() {
+    use std::io::{Read as _, Write as _};
+
+    use rsa::traits::PublicKeyParts as _;
+    use sha2::Sha256;
+
+    fn b64(data: &[u8]) -> String {
+        URL_SAFE_NO_PAD.encode(data)
+    }
+
+    // RSA-2048 and P-256 test keys, served by a live JWKS URL on loopback.
+    let (rsa_signer, rsa_jwk) = tokio::task::spawn_blocking(|| {
+        let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
+        let pub_key = rsa::PublicKey::from(private.clone());
+        let jwk = json!({
+            "kty": "RSA", "kid": "rsa1", "alg": "RS256",
+            "n": b64(&pub_key.n().to_be_bytes_trimmed_vartime()),
+            "e": b64(&pub_key.e().to_be_bytes_trimmed_vartime())
+        });
+        (rsa::pkcs1v15::SigningKey::<Sha256>::new(private), jwk)
+    })
+    .await
+    .unwrap();
+    let es256 = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+    let point = es256.verifying_key().to_sec1_bytes();
+    let ec_jwk = json!({
+        "kty": "EC", "crv": "P-256", "kid": "ec1", "alg": "ES256",
+        "x": b64(&point[1..33]), "y": b64(&point[33..65])
+    });
+    let jwks_body = json!({"keys": [rsa_jwk, ec_jwk]}).to_string();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let jwks_addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                jwks_body.len(),
+                jwks_body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let admin = AdminConfig {
+        enabled: true,
+        jwt: Some(JwtAuthConfig {
+            jwks_url: Some(format!("http://{jwks_addr}/jwks.json")),
+            allow_insecure_http: true,
+            allow_private_ips: true,
+            issuer: Some("https://auth.vaelway.test".to_owned()),
+            audience: Some("vaelway-admin".to_owned()),
+            required_scopes: vec!["admin".to_owned()],
+            ..JwtAuthConfig::default()
+        }),
+        ..AdminConfig::default()
+    };
+    let harness = Harness::start(
+        false,
+        admin,
+        DashboardConfig {
+            enabled: false,
+            ..DashboardConfig::default()
+        },
+    )
+    .await;
+
+    let payload = URL_SAFE_NO_PAD.encode(
+        json!({
+            "iss": "https://auth.vaelway.test",
+            "sub": "user-123",
+            "aud": "vaelway-admin",
+            "exp": 2_000_000_000_i64,
+            "iat": 1_700_000_000_i64,
+            "scope": "admin"
+        })
+        .to_string(),
+    );
+    let rs_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","kid":"rsa1"}"#),
+        payload
+    );
+    let rs_token = {
+        use rsa::signature::{SignatureEncoding as _, Signer as _};
+        format!(
+            "{rs_input}.{}",
+            URL_SAFE_NO_PAD.encode(rsa_signer.sign(rs_input.as_bytes()).to_vec())
+        )
+    };
+    assert_eq!(
+        harness.authed("/api/v1/status", &rs_token).await.status,
+        200
+    );
+
+    let es_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","kid":"ec1"}"#),
+        payload
+    );
+    let es_sig = <p256::ecdsa::SigningKey as p256::ecdsa::signature::Signer<
+        p256::ecdsa::Signature,
+    >>::sign(&es256, es_input.as_bytes());
+    let es_token = format!("{es_input}.{}", URL_SAFE_NO_PAD.encode(es_sig.to_bytes()));
+    assert_eq!(
+        harness.authed("/api/v1/status", &es_token).await.status,
+        200
+    );
+
+    let mut forged = rs_token.clone();
+    forged.pop();
+    forged.push('A');
+    assert_eq!(harness.authed("/api/v1/status", &forged).await.status, 401);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn config_get_masks_secret_strings() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let harness = Harness::start(false, AdminConfig::default(), DashboardConfig::default()).await;

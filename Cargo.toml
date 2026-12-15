@@ -90,6 +90,7 @@ tracing-appender = "0.2.5"
 argon2 = "0.5.3"
 ed25519-dalek = "3.0.0"
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "pkcs8", "std"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 sha2 = "0.11.3"
 hmac = "0.13.0"
 # rsa 0.10 uses `encoding` / `pkcs1v15`; `pkcs8` and `sha2` are not features.
@@ -111,6 +112,5 @@ neotales-age = "0.1.0"
 neotales-resilience = "0.1.0"
 neotales-resilience-http = "0.1.0"
 neotales-retry = "0.1.0"
-vaelx-auth-verify = "0.1.0"
 vaelx-audit-core = { version = "0.1.0", default-features = false, features = ["tracing"] }
 vaelx-audit = { version = "0.1.0", default-features = false, features = ["hash-chain", "tracing"] }

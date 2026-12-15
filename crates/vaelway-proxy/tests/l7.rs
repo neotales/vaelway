@@ -260,6 +260,137 @@ async fn ed25519_jwt_scopes_and_verified_claim_headers() {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "live JWKS fixture plus assertions")]
+async fn rs256_and_es256_via_live_jwks_url_forward_claims_and_reject_forged() {
+    use rsa::traits::PublicKeyParts as _;
+    use sha2::Sha256;
+
+    fn b64(data: &[u8]) -> String {
+        URL_SAFE_NO_PAD.encode(data)
+    }
+    fn claims(scope: &str) -> String {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        serde_json::json!({
+            "iss": "https://idp.test", "sub": "user-1", "aud": "api",
+            "exp": now + 600, "iat": now, "scope": scope
+        })
+        .to_string()
+    }
+
+    // RS256 test key (2048-bit) and ES256 test key, served by a live JWKS URL.
+    let (rsa_signer, rsa_jwk) = tokio::task::spawn_blocking(|| {
+        let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
+        let pub_key = rsa::PublicKey::from(private.clone());
+        let jwk = serde_json::json!({
+            "kty": "RSA", "kid": "rsa1", "alg": "RS256",
+            "n": b64(&pub_key.n().to_be_bytes_trimmed_vartime()),
+            "e": b64(&pub_key.e().to_be_bytes_trimmed_vartime())
+        });
+        (rsa::pkcs1v15::SigningKey::<Sha256>::new(private), jwk)
+    })
+    .await
+    .unwrap();
+    let es256 = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+    let point = es256.verifying_key().to_sec1_bytes();
+    let ec_jwk = serde_json::json!({
+        "kty": "EC", "crv": "P-256", "kid": "ec1", "alg": "ES256",
+        "x": b64(&point[1..33]), "y": b64(&point[33..65])
+    });
+    let jwks_body = serde_json::json!({"keys": [rsa_jwk, ec_jwk]}).to_string();
+    let app = axum::Router::new().route(
+        "/jwks.json",
+        axum::routing::get(move || {
+            let body = jwks_body.clone();
+            async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jwks_addr = listener.local_addr().unwrap();
+    let jwks_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let make_rsa_token = |scope: &str| {
+        use rsa::signature::{SignatureEncoding as _, Signer as _};
+        let header = b64(br#"{"alg":"RS256","kid":"rsa1"}"#);
+        let input = format!("{}.{}", header, b64(claims(scope).as_bytes()));
+        format!(
+            "{input}.{}",
+            b64(&rsa_signer.sign(input.as_bytes()).to_vec())
+        )
+    };
+    let make_ec_token = |scope: &str| {
+        let header = b64(br#"{"alg":"ES256","kid":"ec1"}"#);
+        let input = format!("{}.{}", header, b64(claims(scope).as_bytes()));
+        let sig = <p256::ecdsa::SigningKey as p256::ecdsa::signature::Signer<
+            p256::ecdsa::Signature,
+        >>::sign(&es256, input.as_bytes());
+        format!("{input}.{}", b64(&sig.to_bytes()))
+    };
+
+    let (address, backend) = common::backend().await;
+    let mut config = common::config(address);
+    config.routes.get_mut("app").unwrap().jwt_auth = Some(JwtAuthConfig {
+        jwks_url: Some(format!("http://{jwks_addr}/jwks.json")),
+        allow_insecure_http: true,
+        allow_private_ips: true,
+        issuer: Some("https://idp.test".into()),
+        audience: Some("api".into()),
+        required_scopes: vec!["read".into()],
+        forward_claims_headers: BTreeMap::from([("sub".into(), "x-user".into())]),
+        ..JwtAuthConfig::default()
+    });
+    let proxy = common::Running::new(config).await;
+    let client = reqwest::Client::new();
+
+    for token in [make_rsa_token("read"), make_ec_token("read")] {
+        let response: serde_json::Value = client
+            .get(proxy.url("/"))
+            .bearer_auth(&token)
+            .header("x-user", "spoofed")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(response["headers"]["x-user"], "user-1");
+    }
+
+    let mut forged = make_rsa_token("read");
+    forged.pop();
+    forged.push('A');
+    assert_eq!(
+        client
+            .get(proxy.url("/"))
+            .bearer_auth(forged)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(proxy.url("/"))
+            .bearer_auth(make_ec_token("write"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    proxy.shutdown().await;
+    backend.abort();
+    jwks_server.abort();
+}
+
+#[tokio::test]
 async fn blue_green_header_cookie_and_weighted_split() {
     let (a, backend_a) = common::backend().await;
     let (b, backend_b) = common::backend().await;

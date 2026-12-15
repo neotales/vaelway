@@ -1,9 +1,10 @@
 //! Authentication middleware for the admin API.
 //!
 //! Supports permitted no-auth mode, constant-time bearer / `API` key comparison,
-//! `Ed25519` `JWT` verification, signed local sessions, and trusted identity proxies.
+//! multi-algorithm `JWT` verification, signed local sessions, and trusted identity proxies.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -11,13 +12,12 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use time::OffsetDateTime;
 use vaelway_core::config::{AdminConfig, JwtAuthConfig, TrustedProxyAuthConfig};
 use vaelway_core::error::VaelwayError;
 use vaelway_core::ip_matcher::ip_matches_net;
 use vaelway_observability::TraceContext;
+use vaelway_tls::jwt::{JwksCache, JwtVerifier, JwtVerifyError};
 use vaelx_audit_core::AuditOutcome;
-use vaelx_auth_verify::TokenVerifier;
 
 use crate::error::ApiError;
 use crate::state::AdminState;
@@ -43,7 +43,7 @@ pub enum AuthMode {
 /// Compiled authentication material derived from [`AdminConfig`].
 #[derive(Clone, Debug)]
 pub struct AuthMaterial {
-    verifier: Option<TokenVerifier>,
+    verifier: Option<JwtVerifier>,
     required_scopes: Vec<String>,
     mode: AuthMode,
 }
@@ -78,6 +78,7 @@ pub struct RequestMeta {
 pub(crate) enum AuthFailure {
     Unauthorized,
     Forbidden(String),
+    Unavailable(String),
 }
 
 impl AuthFailure {
@@ -85,6 +86,17 @@ impl AuthFailure {
         match self {
             Self::Unauthorized => ApiError::unauthorized("authentication required"),
             Self::Forbidden(message) => ApiError::forbidden(message),
+            Self::Unavailable(message) => ApiError::service_unavailable(message),
+        }
+    }
+}
+
+impl From<JwtVerifyError> for AuthFailure {
+    fn from(err: JwtVerifyError) -> Self {
+        match err {
+            JwtVerifyError::Unauthorized(_) => Self::Unauthorized,
+            JwtVerifyError::Forbidden(message) => Self::Forbidden(message),
+            JwtVerifyError::Unavailable(message) => Self::Unavailable(message),
         }
     }
 }
@@ -123,6 +135,18 @@ pub fn matches_static_token(config: &AdminConfig, token: &str) -> bool {
 /// `allow_insecure_no_auth`. Returns [`VaelwayError::Validation`] for invalid account,
 /// session, or trusted-proxy settings.
 pub fn validate_admin_auth(config: &AdminConfig) -> Result<AuthMaterial, VaelwayError> {
+    validate_admin_auth_with_cache(config, Arc::new(JwksCache::new(None)))
+}
+
+/// Like [`validate_admin_auth`], but the `JWT` verifier is backed by the
+/// shared `jwks_cache` (remote `jwks_url` fetches and disk fallback).
+///
+/// # Errors
+/// Returns the same errors as [`validate_admin_auth`].
+pub fn validate_admin_auth_with_cache(
+    config: &AdminConfig,
+    jwks_cache: Arc<JwksCache>,
+) -> Result<AuthMaterial, VaelwayError> {
     config
         .validate_auth_settings()
         .map_err(VaelwayError::Validation)?;
@@ -136,7 +160,10 @@ pub fn validate_admin_auth(config: &AdminConfig) -> Result<AuthMaterial, Vaelway
         ));
     }
     let (verifier, required_scopes) = match &config.jwt {
-        Some(jwt) => (Some(build_verifier(jwt)?), jwt.required_scopes.clone()),
+        Some(jwt) => (
+            Some(build_verifier(jwt, jwks_cache)?),
+            jwt.required_scopes.clone(),
+        ),
         None => (None, Vec::new()),
     };
     let has_credentials = !config.bearer_tokens.is_empty()
@@ -160,25 +187,35 @@ pub fn validate_admin_auth(config: &AdminConfig) -> Result<AuthMaterial, Vaelway
     })
 }
 
-fn build_verifier(jwt: &JwtAuthConfig) -> Result<TokenVerifier, VaelwayError> {
-    let Some(jwks_json) = jwt.jwks_json.as_deref() else {
+fn build_verifier(
+    jwt: &JwtAuthConfig,
+    jwks_cache: Arc<JwksCache>,
+) -> Result<JwtVerifier, VaelwayError> {
+    let has_json = jwt
+        .jwks_json
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_url = jwt
+        .jwks_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_json && !has_url {
         return Err(VaelwayError::Auth(
-            "admin.jwt.jwks_json is required for stateless Ed25519 JWT verification".to_owned(),
+            "admin.jwt requires either 'jwks_json' or 'jwks_url'".to_owned(),
         ));
-    };
-    let mut verifier = TokenVerifier::from_jwks_json(jwks_json).map_err(|err| {
-        VaelwayError::Auth(format!(
-            "admin.jwt.jwks_json is not a valid Ed25519 JWKS: {err}"
-        ))
-    })?;
-    if let Some(issuer) = jwt.issuer.as_deref() {
-        verifier = verifier.require_issuer(issuer);
     }
-    if let Some(audience) = jwt.audience.as_deref() {
-        verifier = verifier.require_audience(audience);
+    if let Some(jwks_json) = jwt.jwks_json.as_deref().filter(|s| !s.trim().is_empty()) {
+        let valid = serde_json::from_str::<serde_json::Value>(jwks_json)
+            .ok()
+            .and_then(|v| v.get("keys").cloned())
+            .is_some_and(|keys| keys.is_array());
+        if !valid {
+            return Err(VaelwayError::Auth(
+                "admin.jwt.jwks_json is not a valid JWKS document".to_owned(),
+            ));
+        }
     }
-    let skew = jwt.clock_skew.as_duration().as_secs();
-    Ok(verifier.clock_skew_secs(skew))
+    Ok(JwtVerifier::new(jwt.clone(), jwks_cache))
 }
 
 /// Axum middleware enforcing admin authentication and attaching [`AdminActor`].
@@ -231,7 +268,9 @@ pub(crate) async fn enforce(
         request.headers(),
         &method,
         peer_addr(&request),
-    ) {
+    )
+    .await
+    {
         Ok(actor) => {
             let meta = RequestMeta {
                 actor: actor.clone(),
@@ -330,14 +369,14 @@ fn is_mutating(method: &Method) -> bool {
     )
 }
 
-pub(crate) fn authenticate_request(
+pub(crate) async fn authenticate_request(
     state: &AdminState,
     headers: &HeaderMap,
     method: &Method,
     peer: Option<std::net::IpAddr>,
 ) -> Result<AdminActor, AuthFailure> {
     if let Some(presented) = presented_credential(headers) {
-        return authenticate_credential(&state.config, state.auth(), &presented);
+        return authenticate_credential(&state.config, state.auth(), &presented).await;
     }
     if let Some(token) = crate::session::cookie(headers) {
         let claims = state
@@ -485,7 +524,7 @@ fn split_bearer(value: &str) -> Option<&str> {
     if token.is_empty() { None } else { Some(token) }
 }
 
-fn authenticate_credential(
+async fn authenticate_credential(
     config: &AdminConfig,
     material: &AuthMaterial,
     presented: &Presented<'_>,
@@ -506,7 +545,7 @@ fn authenticate_credential(
     if let Presented::Bearer(jwt) = presented
         && let Some(verifier) = &material.verifier
     {
-        return verify_jwt(verifier, material, jwt);
+        return verify_jwt(verifier, jwt).await;
     }
     Err(AuthFailure::Unauthorized)
 }
@@ -521,29 +560,16 @@ fn bearer_actor_id(token: &str) -> String {
     format!("bearer:{hex}")
 }
 
-fn verify_jwt(
-    verifier: &TokenVerifier,
-    material: &AuthMaterial,
-    token: &str,
-) -> Result<AdminActor, AuthFailure> {
-    let claims = verifier
-        .verify(token, OffsetDateTime::now_utc())
-        .map_err(|err| {
-            tracing::debug!(error = %err, "admin jwt verification failed");
-            AuthFailure::Unauthorized
-        })?;
-    for scope in &material.required_scopes {
-        if !claims.has_scope(scope) {
-            return Err(AuthFailure::Forbidden(format!(
-                "token is missing required scope '{scope}'"
-            )));
-        }
-    }
-    let id = if claims.sub.is_empty() {
-        "jwt".to_owned()
-    } else {
-        claims.sub
-    };
+async fn verify_jwt(verifier: &JwtVerifier, token: &str) -> Result<AdminActor, AuthFailure> {
+    // Required scopes are enforced by the verifier (`403` on a miss).
+    let claims = verifier.verify(token).await.map_err(|err| {
+        tracing::debug!(error = %err, "admin jwt verification failed");
+        AuthFailure::from(err)
+    })?;
+    let id = claims
+        .sub
+        .filter(|sub| !sub.is_empty())
+        .unwrap_or_else(|| "jwt".to_owned());
     Ok(AdminActor {
         id,
         auth_kind: "jwt".to_owned(),

@@ -94,6 +94,7 @@ pub struct RuntimeHandle {
     engine: Arc<ProxyEngine>,
     deployments: Arc<DeploymentManager>,
     certificates: Arc<Certificates>,
+    jwks_cache: Arc<vaelway_tls::jwt::JwksCache>,
     ip_lists: Arc<IpListController>,
     providers: Vec<Arc<dyn ConfigProvider>>,
     file_options: Option<LoadOptions>,
@@ -237,6 +238,9 @@ impl VaelwayRuntime {
         );
         let ip_lists = Arc::new(IpListController::new(&cfg.state_dir));
         ip_lists.sync_config(&cfg).await?;
+        let jwks_cache = Arc::new(vaelway_tls::jwt::JwksCache::new(Some(
+            cfg.state_dir.clone(),
+        )));
         let engine = Arc::new(
             ProxyEngine::new(
                 snapshot,
@@ -247,7 +251,8 @@ impl VaelwayRuntime {
                 access,
                 exporter.clone(),
             )?
-            .with_ip_lists(ip_lists.registry()),
+            .with_ip_lists(ip_lists.registry())
+            .with_jwks_cache(jwks_cache.clone()),
         );
         let (shutdown, shutdown_rx) = watch::channel(false);
         let ready = Arc::new(AtomicBool::new(false));
@@ -256,6 +261,7 @@ impl VaelwayRuntime {
             engine,
             deployments,
             certificates,
+            jwks_cache,
             ip_lists,
             providers,
             file_options,
@@ -561,7 +567,8 @@ impl RunningVaelway {
                         started_at: OffsetDateTime::now_utc(),
                     },
                 )?
-                .with_ip_lists_and_ops(self.handle.ip_lists(), self.handle.ip_lists.clone()),
+                .with_ip_lists_and_ops(self.handle.ip_lists(), self.handle.ip_lists.clone())
+                .with_jwks_cache(self.handle.jwks_cache.clone()),
             );
             let (addr, task) = AdminServer::start(state, shutdown).await?;
             self.admin_addr = Some(addr);

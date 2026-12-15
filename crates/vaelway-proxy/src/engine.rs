@@ -148,6 +148,14 @@ impl ProxyEngine {
         self
     }
 
+    /// Replaces the shared JWKS cache used by route `jwt_auth` verification.
+    /// [`Self::new`] remains backward-compatible with an in-memory cache.
+    #[must_use]
+    pub fn with_jwks_cache(mut self, cache: Arc<vaelway_tls::jwt::JwksCache>) -> Self {
+        self.middleware = Middleware::new(cache);
+        self
+    }
+
     /// Returns the shared [`IpListRegistry`].
     pub fn ip_lists(&self) -> Arc<IpListRegistry> {
         self.ip_lists.clone()

@@ -30,10 +30,10 @@ mod tests {
     use crate::config::{
         AcmeConfig, AdminConfig, AutoRollbackConfig, CompressionAlgorithm, CompressionConfig,
         CorsConfig, DashboardConfig, DockerProviderConfig, FileServerConfig, GlobalSecurityConfig,
-        HttpRouteConfig, IpFilterConfig, IpListConfig, ListenerConfig, ListenerProtocol,
-        ObservabilityConfig, ServiceConfig, SlotConfig, StaticRedirectConfig, StaticResponseConfig,
-        TcpServiceConfig, TlsConfig, TrafficMirrorConfig, TrustedProxyAuthConfig, UpstreamConfig,
-        VaelwayConfig, normalize_http_path,
+        HttpRouteConfig, IpFilterConfig, IpListConfig, JwtAuthConfig, ListenerConfig,
+        ListenerProtocol, ObservabilityConfig, ServiceConfig, SlotConfig, StaticRedirectConfig,
+        StaticResponseConfig, TcpServiceConfig, TlsConfig, TrafficMirrorConfig,
+        TrustedProxyAuthConfig, UpstreamConfig, VaelwayConfig, normalize_http_path,
     };
     use crate::error::VaelwayError;
     use crate::schema::vaelway_config_json_schema;
@@ -345,6 +345,115 @@ mod tests {
     }
 
     #[test]
+    fn jwt_auth_validation_covers_algorithms_url_and_refresh() {
+        use crate::config::JwtAlgorithm;
+        use crate::types::ConfigDuration as CD;
+
+        fn with_jwt(mutate: impl FnOnce(&mut JwtAuthConfig)) -> VaelwayConfig {
+            let mut cfg = minimal_valid_config();
+            let mut jwt = JwtAuthConfig {
+                jwks_json: Some(r#"{"keys":[]}"#.to_owned()),
+                ..JwtAuthConfig::default()
+            };
+            mutate(&mut jwt);
+            cfg.routes.get_mut("api_route").unwrap().jwt_auth = Some(jwt);
+            cfg
+        }
+
+        // Case-insensitive aliases deserialize to the canonical variants.
+        for (raw, expected) in [
+            ("EdDSA", JwtAlgorithm::EdDsa),
+            ("eddsa", JwtAlgorithm::EdDsa),
+            ("EDDSA", JwtAlgorithm::EdDsa),
+            ("es256", JwtAlgorithm::Es256),
+            ("ES384", JwtAlgorithm::Es384),
+            ("rs256", JwtAlgorithm::Rs256),
+        ] {
+            let parsed: JwtAlgorithm = serde_json::from_value(json!(raw)).unwrap();
+            assert_eq!(parsed, expected, "{raw}");
+        }
+        assert!(serde_json::from_value::<JwtAlgorithm>(json!("HS256")).is_err());
+        assert!(serde_json::from_value::<JwtAlgorithm>(json!("none")).is_err());
+
+        assert!(with_jwt(|_| {}).validate().is_ok());
+        assert!(
+            with_jwt(|j| j.allowed_algorithms = Vec::new())
+                .validate()
+                .is_err()
+        );
+        assert!(
+            with_jwt(|j| {
+                j.allowed_algorithms = vec![JwtAlgorithm::Rs256, JwtAlgorithm::Rs256];
+            })
+            .validate()
+            .is_err()
+        );
+        assert!(
+            with_jwt(|j| j.allowed_algorithms = vec![JwtAlgorithm::Rs256])
+                .validate()
+                .is_ok()
+        );
+
+        // http:// JWKS URL requires the insecure opt-in; https:// does not.
+        assert!(
+            with_jwt(|j| {
+                j.jwks_json = None;
+                j.jwks_url = Some("http://idp.example.test/jwks.json".to_owned());
+            })
+            .validate()
+            .is_err()
+        );
+        assert!(
+            with_jwt(|j| {
+                j.jwks_json = None;
+                j.jwks_url = Some("http://idp.example.test/jwks.json".to_owned());
+                j.allow_insecure_http = true;
+            })
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            with_jwt(|j| {
+                j.jwks_json = None;
+                j.jwks_url = Some("https://idp.example.test/jwks.json".to_owned());
+            })
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            with_jwt(|j| {
+                j.jwks_url = Some("https://idp.example.test/jwks.json".to_owned());
+                j.jwks_min_refresh_interval = CD::from_secs(0);
+            })
+            .validate()
+            .is_err()
+        );
+        assert!(
+            with_jwt(|j| {
+                j.jwks_url = Some("https://idp.example.test/jwks.json".to_owned());
+                j.jwks_refresh = CD::from_secs(0);
+            })
+            .validate()
+            .is_err()
+        );
+        assert!(
+            with_jwt(|j| j.jwks_json = Some(r#"{"nope":[]}"#.to_owned()))
+                .validate()
+                .is_err()
+        );
+
+        // admin.jwt gets the same validation.
+        let mut cfg = minimal_valid_config();
+        cfg.admin.jwt = Some(JwtAuthConfig {
+            jwks_url: Some("http://idp.example.test/jwks.json".to_owned()),
+            ..JwtAuthConfig::default()
+        });
+        assert!(cfg.validate().is_err());
+        cfg.admin.jwt.as_mut().unwrap().allow_insecure_http = true;
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate().err());
+    }
+
+    #[test]
     fn runtime_snapshot_compile_applies_authoritative_weights_and_sorts_hosts() {
         let mut cfg = minimal_valid_config();
         let svc = cfg.services.get_mut("api").unwrap();
@@ -440,7 +549,7 @@ mod tests {
         }
 
         let defs = schema["$defs"].as_object().unwrap();
-        let struct_checks: [(&str, serde_json::Value); 17] = [
+        let struct_checks: [(&str, serde_json::Value); 18] = [
             (
                 "ListenerConfig",
                 serde_json::to_value(ListenerConfig::default()).unwrap(),
@@ -508,6 +617,10 @@ mod tests {
             (
                 "TrafficMirrorConfig",
                 serde_json::to_value(TrafficMirrorConfig::default()).unwrap(),
+            ),
+            (
+                "JwtAuthConfig",
+                serde_json::to_value(JwtAuthConfig::default()).unwrap(),
             ),
         ];
 
