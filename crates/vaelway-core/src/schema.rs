@@ -186,6 +186,15 @@ fn schema_defs_routes() -> Value {
     let mut defs = serde_json::Map::new();
     defs.insert("FileServerConfig".to_owned(), schema_def_file_server());
     defs.insert("CorsConfig".to_owned(), schema_def_cors());
+    defs.insert("CompressionConfig".to_owned(), schema_def_compression());
+    defs.insert(
+        "CompressionAlgorithm".to_owned(),
+        json!({"type": "string", "enum": ["zstd", "br", "gzip"], "description": "Dynamic compression algorithm (`brotli` accepted as alias for `br`)."}),
+    );
+    defs.insert(
+        "ZstdLevel".to_owned(),
+        json!({"type": "string", "enum": ["fastest", "default", "better"], "default": "fastest"}),
+    );
     let rest = json!({
         "HttpRouteConfig": {
             "type": "object",
@@ -220,6 +229,7 @@ fn schema_defs_routes() -> Value {
                 "max_body_bytes": { "oneOf": [{ "$ref": "#/$defs/ConfigByteSize" }, { "type": "null" }], "default": null, "description": "Zero means unlimited streaming; null inherits security.default_max_body_bytes (10mb)." },
                 "security_headers": { "oneOf": [{ "$ref": "#/$defs/SecurityHeadersConfig" }, { "type": "null" }], "default": null },
                 "cors": { "oneOf": [{ "$ref": "#/$defs/CorsConfig" }, { "type": "null" }], "default": null },
+                "compression": { "oneOf": [{ "$ref": "#/$defs/CompressionConfig" }, { "type": "null" }], "default": null },
                 "request_headers": { "$ref": "#/$defs/HeaderMutationConfig" },
                 "response_headers": { "$ref": "#/$defs/HeaderMutationConfig" },
                 "websocket": { "type": "boolean", "default": true }
@@ -399,6 +409,7 @@ fn schema_defs_services() -> Value {
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "declarative schema document")]
 fn schema_defs_resilience_and_security() -> Value {
     json!({
         "RetryConfig": {
@@ -496,8 +507,29 @@ fn schema_defs_resilience_and_security() -> Value {
                 "trusted_proxies_lists": { "type": "array", "items": { "type": "string" }, "default": [] },
                 "ip_filter": { "oneOf": [{ "$ref": "#/$defs/IpFilterConfig" }, { "type": "null" }], "default": null },
                 "ip_filter_use_forwarded_ip": { "type": "boolean", "default": false },
-                "default_max_body_bytes": { "$ref": "#/$defs/ConfigByteSize", "default": "10mb" }
+                "default_max_body_bytes": { "$ref": "#/$defs/ConfigByteSize", "default": "10mb" },
+                "compression": { "oneOf": [{ "$ref": "#/$defs/CompressionConfig" }, { "type": "null" }], "default": null }
             }
+        }
+    })
+}
+
+fn schema_def_compression() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "algorithms": {
+                "type": "array",
+                "items": { "$ref": "#/$defs/CompressionAlgorithm" },
+                "default": ["zstd", "br", "gzip"]
+            },
+            "min_bytes": { "type": "integer", "minimum": 0, "default": 1024 },
+            "gzip_level": { "type": "integer", "minimum": 1, "maximum": 9, "default": 4 },
+            "brotli_quality": { "type": "integer", "minimum": 0, "maximum": 11, "default": 4 },
+            "zstd_level": { "$ref": "#/$defs/ZstdLevel", "default": "fastest" },
+            "exclude_content_types": { "type": "array", "items": { "type": "string" }, "default": [] }
         }
     })
 }

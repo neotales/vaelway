@@ -63,6 +63,11 @@ x509-parser = "0.18.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "charset", "http2", "json"] }
 bollard = "0.21.1"
 
+# Dynamic response compression (pure Rust, no C libraries)
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+brotli = { version = "9.1.5", default-features = false, features = ["std"] }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+
 # CLI & Serialization
 clap = { version = "4.6.10", features = ["derive", "env"] }
 serde = { version = "1.0.229", features = ["derive"] }

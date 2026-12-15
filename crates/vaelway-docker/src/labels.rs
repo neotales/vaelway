@@ -8,11 +8,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, warn};
 use vaelway_core::config::{
-    CorsConfig, DockerProviderConfig, HealthCheckConfig, HttpRouteConfig, IpFilterConfig,
-    LbAlgorithm, PathRewriteConfig, ProxyProtocolVersion, RateLimitConfig, RateLimitKeyBy,
-    ServiceConfig, SlotConfig, TcpServiceConfig, TcpTlsMode, UpstreamConfig, UpstreamProtocol,
-    UpstreamTlsConfig, is_valid_cors_origin_pattern, is_valid_http_header_name,
-    is_valid_ip_list_name, validate_cors_policy,
+    CompressionAlgorithm, CompressionConfig, CorsConfig, DockerProviderConfig, HealthCheckConfig,
+    HttpRouteConfig, IpFilterConfig, LbAlgorithm, PathRewriteConfig, ProxyProtocolVersion,
+    RateLimitConfig, RateLimitKeyBy, ServiceConfig, SlotConfig, TcpServiceConfig, TcpTlsMode,
+    UpstreamConfig, UpstreamProtocol, UpstreamTlsConfig, ZstdLevel, is_valid_cors_origin_pattern,
+    is_valid_http_header_name, is_valid_ip_list_name, validate_compression_policy,
+    validate_cors_policy,
 };
 use vaelway_core::traits::ConfigPatch;
 use vaelway_core::types::{ConfigByteSize, ConfigDuration};
@@ -412,6 +413,7 @@ struct RouteLabelBuilder {
     acme: Option<bool>,
     rate_limit: Option<RateLimitDraft>,
     cors: Option<CorsLabelDraft>,
+    compression: Option<CompressionLabelDraft>,
     max_body_bytes: Option<ConfigByteSize>,
     websocket: Option<bool>,
     ip_filter_allow_lists: Vec<String>,
@@ -473,6 +475,58 @@ impl CorsLabelDraft {
             cfg.allow_methods = methods;
         }
         cfg
+    }
+}
+
+#[derive(Default, Clone)]
+struct CompressionLabelDraft {
+    enabled: Option<bool>,
+    algorithms: Vec<CompressionAlgorithm>,
+    algorithms_set: bool,
+    min_bytes: Option<u64>,
+    gzip_level: Option<u32>,
+    brotli_quality: Option<u32>,
+    zstd_level: Option<ZstdLevel>,
+    exclude_content_types: Vec<String>,
+}
+
+impl CompressionLabelDraft {
+    fn merge_into_config(&self, defaults: Option<&Self>) -> CompressionConfig {
+        CompressionConfig {
+            enabled: self
+                .enabled
+                .or_else(|| defaults.and_then(|d| d.enabled))
+                .unwrap_or(true),
+            algorithms: if self.algorithms_set {
+                self.algorithms.clone()
+            } else {
+                defaults.map_or_else(
+                    || CompressionConfig::default().algorithms,
+                    |d| d.algorithms.clone(),
+                )
+            },
+            min_bytes: self
+                .min_bytes
+                .or_else(|| defaults.and_then(|d| d.min_bytes))
+                .unwrap_or(1024),
+            gzip_level: self
+                .gzip_level
+                .or_else(|| defaults.and_then(|d| d.gzip_level))
+                .unwrap_or(4),
+            brotli_quality: self
+                .brotli_quality
+                .or_else(|| defaults.and_then(|d| d.brotli_quality))
+                .unwrap_or(4),
+            zstd_level: self
+                .zstd_level
+                .or_else(|| defaults.and_then(|d| d.zstd_level))
+                .unwrap_or_default(),
+            exclude_content_types: if self.exclude_content_types.is_empty() {
+                defaults.map_or_default(|d| d.exclude_content_types.clone())
+            } else {
+                self.exclude_content_types.clone()
+            },
+        }
     }
 }
 
@@ -954,6 +1008,20 @@ impl RouteLabelBuilder {
             route.cors = Some(cors);
         }
 
+        let default_compression = defaults.and_then(|d| d.compression.as_ref());
+        if let Some(draft) = self.compression.as_ref().or(default_compression) {
+            let compression = draft.merge_into_config(default_compression);
+            let mut issues = Vec::new();
+            validate_compression_policy("compression", &compression, &mut issues);
+            if let Some(issue) = issues.into_iter().next() {
+                return Err(LabelParseError::InvalidLabelValue {
+                    label: issue.path,
+                    reason: issue.message,
+                });
+            }
+            route.compression = Some(compression);
+        }
+
         let tls = self.tls.or_else(|| defaults.and_then(|d| d.tls));
         let acme = self.acme.or_else(|| defaults.and_then(|d| d.acme));
         let mut acme_domains = BTreeSet::new();
@@ -993,6 +1061,13 @@ fn is_route_field(field: &str) -> bool {
             | "cors.allow_credentials"
             | "cors.max_age"
             | "cors.allow_private_network"
+            | "compression.enabled"
+            | "compression.algorithms"
+            | "compression.min_bytes"
+            | "compression.gzip_level"
+            | "compression.brotli_quality"
+            | "compression.zstd_level"
+            | "compression.exclude_content_types"
             | "max_body"
             | "websocket"
             | "ip_filter.allow_lists"
@@ -1000,6 +1075,7 @@ fn is_route_field(field: &str) -> bool {
     )
 }
 
+#[expect(clippy::too_many_lines, reason = "declarative route label dispatch")]
 fn apply_route_label(
     builder: &mut RouteLabelBuilder,
     full_key: &str,
@@ -1068,6 +1144,15 @@ fn apply_route_label(
         | "ratelimit.per_hour"
         | "ratelimit.per_day" => {
             apply_route_ratelimit(builder, full_key, field, raw_val)?;
+        }
+        "compression.enabled"
+        | "compression.algorithms"
+        | "compression.min_bytes"
+        | "compression.gzip_level"
+        | "compression.brotli_quality"
+        | "compression.zstd_level"
+        | "compression.exclude_content_types" => {
+            apply_route_compression(builder, full_key, field, raw_val)?;
         }
         "cors.enabled"
         | "cors.allow_origins"
@@ -1187,6 +1272,74 @@ fn apply_route_cors(
         }
         "cors.allow_private_network" => {
             cors.allow_private_network = Some(parse_bool(full_key, raw_val)?);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_route_compression(
+    builder: &mut RouteLabelBuilder,
+    full_key: &str,
+    field: &str,
+    raw_val: &str,
+) -> Result<(), LabelParseError> {
+    let draft = builder
+        .compression
+        .get_or_insert_with(CompressionLabelDraft::default);
+    match field {
+        "compression.enabled" => draft.enabled = Some(parse_bool(full_key, raw_val)?),
+        "compression.algorithms" => {
+            let mut algorithms = Vec::new();
+            for token in parse_csv(raw_val) {
+                let alg = match token.to_ascii_lowercase().as_str() {
+                    "zstd" => CompressionAlgorithm::Zstd,
+                    "br" | "brotli" => CompressionAlgorithm::Br,
+                    "gzip" => CompressionAlgorithm::Gzip,
+                    _ => {
+                        return Err(LabelParseError::InvalidLabelValue {
+                            label: full_key.to_owned(),
+                            reason: format!("unsupported compression algorithm '{token}'"),
+                        });
+                    }
+                };
+                if algorithms.contains(&alg) {
+                    return Err(LabelParseError::InvalidLabelValue {
+                        label: full_key.to_owned(),
+                        reason: format!("duplicate compression algorithm '{token}'"),
+                    });
+                }
+                algorithms.push(alg);
+            }
+            if algorithms.is_empty() {
+                return Err(LabelParseError::InvalidLabelValue {
+                    label: full_key.to_owned(),
+                    reason: "algorithms cannot be empty".to_owned(),
+                });
+            }
+            draft.algorithms = algorithms;
+            draft.algorithms_set = true;
+        }
+        "compression.min_bytes" => draft.min_bytes = Some(parse_int(full_key, raw_val)?),
+        "compression.gzip_level" => draft.gzip_level = Some(parse_int(full_key, raw_val)?),
+        "compression.brotli_quality" => {
+            draft.brotli_quality = Some(parse_int(full_key, raw_val)?);
+        }
+        "compression.zstd_level" => {
+            draft.zstd_level = Some(match raw_val.trim().to_ascii_lowercase().as_str() {
+                "fastest" => ZstdLevel::Fastest,
+                "default" => ZstdLevel::Default,
+                "better" => ZstdLevel::Better,
+                _ => {
+                    return Err(LabelParseError::InvalidLabelValue {
+                        label: full_key.to_owned(),
+                        reason: format!("unsupported zstd_level '{raw_val}'"),
+                    });
+                }
+            });
+        }
+        "compression.exclude_content_types" => {
+            draft.exclude_content_types.extend(parse_csv(raw_val));
         }
         _ => {}
     }
@@ -2445,5 +2598,69 @@ mod tests {
         assert_eq!(cors.max_age, Some(ConfigDuration::from_secs(3600)));
         assert!(cors.allow_private_network);
         assert!(!patch.services.contains_key("bad_cors"));
+    }
+
+    #[test]
+    fn route_compression_labels_build_and_validate() {
+        let valid = make_container(
+            "cmp1",
+            "cmp-ok",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.service", "api"),
+                ("vaelway.hosts", "api.example.com"),
+                ("vaelway.compression.enabled", "true"),
+                ("vaelway.compression.algorithms", "gzip, br, zstd"),
+                ("vaelway.compression.min_bytes", "512"),
+                ("vaelway.compression.gzip_level", "6"),
+                ("vaelway.compression.brotli_quality", "5"),
+                ("vaelway.compression.zstd_level", "better"),
+                (
+                    "vaelway.compression.exclude_content_types",
+                    "application/json, text/csv",
+                ),
+                ("vaelway.http.alt.compression.enabled", "false"),
+            ],
+            vec![("bridge", "172.17.0.90")],
+            vec![tcp_port(8080, None)],
+        );
+        let invalid = make_container(
+            "cmp2",
+            "cmp-bad",
+            vec![
+                ("vaelway.enable", "true"),
+                ("vaelway.service", "bad"),
+                ("vaelway.hosts", "bad.example.com"),
+                ("vaelway.compression.gzip_level", "99"),
+            ],
+            vec![("bridge", "172.17.0.91")],
+            vec![tcp_port(8080, None)],
+        );
+
+        let patch = parse_containers(&[valid, invalid], &DockerProviderConfig::default());
+        // Top-level labels act as defaults for the multi-route `alt`, whose
+        // own `compression.enabled=false` overrides the inherited `true`.
+        let compression = patch.routes["api.alt"]
+            .compression
+            .as_ref()
+            .expect("compression config present");
+        assert!(!compression.enabled);
+        assert_eq!(
+            compression.algorithms,
+            vec![
+                CompressionAlgorithm::Gzip,
+                CompressionAlgorithm::Br,
+                CompressionAlgorithm::Zstd
+            ]
+        );
+        assert_eq!(compression.min_bytes, 512);
+        assert_eq!(compression.gzip_level, 6);
+        assert_eq!(compression.brotli_quality, 5);
+        assert_eq!(compression.zstd_level, ZstdLevel::Better);
+        assert_eq!(
+            compression.exclude_content_types,
+            vec!["application/json", "text/csv"]
+        );
+        assert!(!patch.services.contains_key("bad"));
     }
 }

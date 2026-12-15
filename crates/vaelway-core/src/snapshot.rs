@@ -8,12 +8,12 @@ use ipnet::IpNet;
 use time::OffsetDateTime;
 
 use crate::config::{
-    AutoRollbackConfig, BulkheadConfig, CircuitBreakerConfig, CorsConfig, HeaderMatch,
-    HeaderMutationConfig, HealthCheckConfig, IpFilterConfig, JwtAuthConfig, LbAlgorithm,
-    ListenerProtocol, PassiveHealthConfig, PathRewriteConfig, ProxyProtocolInboundConfig,
-    ProxyProtocolVersion, RateLimitConfig, RetryConfig, RouteTimeoutsConfig, SecurityHeadersConfig,
-    SlotPinningConfig, TcpHealthCheckConfig, TcpTlsMode, UpstreamProtocol, UpstreamTlsConfig,
-    VaelwayConfig,
+    AutoRollbackConfig, BulkheadConfig, CircuitBreakerConfig, CompressionConfig, CorsConfig,
+    HeaderMatch, HeaderMutationConfig, HealthCheckConfig, IpFilterConfig, JwtAuthConfig,
+    LbAlgorithm, ListenerProtocol, PassiveHealthConfig, PathRewriteConfig,
+    ProxyProtocolInboundConfig, ProxyProtocolVersion, RateLimitConfig, RetryConfig,
+    RouteTimeoutsConfig, SecurityHeadersConfig, SlotPinningConfig, TcpHealthCheckConfig,
+    TcpTlsMode, UpstreamProtocol, UpstreamTlsConfig, VaelwayConfig,
 };
 use crate::error::{VaelwayError, ValidationIssue};
 
@@ -36,6 +36,8 @@ pub struct RuntimeSnapshot {
     pub global_ip_filter: Option<IpFilterConfig>,
     /// Evaluate `global_ip_filter` using forwarded client IP when behind a trusted proxy.
     pub ip_filter_use_forwarded_ip: bool,
+    /// Optional global default dynamic compression policy (`security.compression`).
+    pub compression: Option<CompressionConfig>,
     /// Compiled network listeners.
     pub listeners: Vec<CompiledListener>,
     /// Compiled L7 host buckets (`exact`, `wildcards`, `fallback`).
@@ -71,6 +73,7 @@ impl RuntimeSnapshot {
             trusted_proxies_lists: config.security.trusted_proxies_lists.clone(),
             global_ip_filter: config.security.ip_filter.clone(),
             ip_filter_use_forwarded_ip: config.security.ip_filter_use_forwarded_ip,
+            compression: config.security.compression.clone(),
             config,
             listeners,
             http_hosts,
@@ -172,6 +175,8 @@ pub struct CompiledRoute {
     pub security_headers: Option<SecurityHeadersConfig>,
     /// Optional route-level CORS policy.
     pub cors: Option<CorsConfig>,
+    /// Optional per-route dynamic compression policy.
+    pub compression: Option<CompressionConfig>,
     /// Upstream request header mutations.
     pub request_headers: HeaderMutationConfig,
     /// Client response header mutations.
@@ -446,6 +451,7 @@ fn compile_http_hosts(config: &VaelwayConfig) -> Result<CompiledHttpHosts, Vaelw
                 .as_u64(),
             security_headers: route.security_headers.clone(),
             cors: route.cors.clone(),
+            compression: route.compression.clone(),
             request_headers: route.request_headers.clone(),
             response_headers: route.response_headers.clone(),
             websocket: route.websocket,

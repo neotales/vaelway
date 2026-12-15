@@ -1037,6 +1037,10 @@ fn response_headers(response: &mut Response<ProxyBody>, route: &CompiledRoute, t
     mutate(response.headers_mut(), &route.response_headers);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered per-request pipeline kept together for security ordering review"
+)]
 pub(crate) async fn handle(
     engine: Arc<ProxyEngine>,
     request: Request<Incoming>,
@@ -1057,6 +1061,7 @@ pub(crate) async fn handle(
         return Ok(response(StatusCode::BAD_REQUEST, "invalid path"));
     };
     let mut headers = request.headers().clone();
+    let compress_req_headers = request.headers().clone();
     let ip = forwarded_headers_with_lists(
         &mut headers,
         peer.ip(),
@@ -1072,6 +1077,7 @@ pub(crate) async fn handle(
     let route = router
         .route(&route_host, &path, &method, request.headers())
         .cloned();
+    let snapshot_compression = generation.snapshot.compression.clone();
     let req_origin = crate::cors::extract_origin(request.headers());
     let protocol = format!("{:?}", request.version());
     let mut response = dispatch(
@@ -1091,6 +1097,12 @@ pub(crate) async fn handle(
     let apply_cors = response.extensions_mut().remove::<ApplyCors>().is_some();
     let already_recorded = response.extensions_mut().remove::<Recorded>().is_some();
     if !already_recorded && let Some(route) = &route {
+        // Step 4k: dynamic compression after target dispatch/hop stripping,
+        // before response headers, CORS, and the wire-counting ObservedBody.
+        // (The upstream-service path in `dispatch_post_cors` compresses its
+        // own recorded response before its ObservedBody wrap.)
+        let compression = route.compression.as_ref().or(snapshot_compression.as_ref());
+        crate::compress::apply(&mut response, &method, &compress_req_headers, compression);
         response_headers(&mut response, route, listener.tls);
     }
     if let Some(route) = &route
@@ -1563,6 +1575,8 @@ async fn dispatch_post_cors(
         .as_ref()
         .filter(|_| !upgrade && may_retry_method(request.method(), true));
     let exceeded = Arc::new(AtomicBool::new(false));
+    let compress_method = request.method().clone();
+    let compress_req_headers = request.headers().clone();
     let (parts, body) = request.into_parts();
     let body = LimitedIncoming {
         body: if route.max_body_bytes == 0 {
@@ -1740,14 +1754,24 @@ async fn dispatch_post_cors(
         return Ok(recorded(res));
     }
     hop_headers(res.headers_mut(), false, &[]);
-    let mut res = res.map(|body| {
+    let mut res = res.map(|body| body.map_err(BoxError::from).boxed_unsync());
+    // Step 4k: compress before response headers / ObservedBody so the
+    // completion log counts actual compressed wire bytes.
+    let compression = route.compression.as_ref().or(snapshot.compression.as_ref());
+    crate::compress::apply(
+        &mut res,
+        &compress_method,
+        &compress_req_headers,
+        compression,
+    );
+    response_headers(&mut res, route, tls);
+    let res = res.map(|inner| {
         ObservedBody {
-            inner: body.map_err(BoxError::from).boxed_unsync(),
+            inner,
             completion: Some(completion),
         }
         .boxed_unsync()
     });
-    response_headers(&mut res, route, tls);
     Ok(recorded(res))
 }
 

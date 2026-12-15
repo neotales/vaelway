@@ -159,6 +159,7 @@ fn explain(config: VaelwayConfig, request: &Explain, origin: &str) -> Result<Val
             "effective_max_body_bytes": if route.max_body_bytes == 0 { json!("unlimited") } else { json!(route.max_body_bytes) },
             "forward_auth": route.forward_auth,
             "security_headers": route.security_headers, "cors": route.cors, "retry": route.retry,
+            "compression": route.compression.as_ref().or(snapshot.compression.as_ref()),
             "request_headers": route.request_headers, "response_headers": route.response_headers
         });
         report["service"] = json!(route.service);

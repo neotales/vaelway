@@ -317,6 +317,9 @@ impl VaelwayConfig {
                 "DNS-01 requires a DNS provider",
             ));
         }
+        if let Some(compression) = &self.security.compression {
+            validate_compression_policy("security.compression", compression, &mut issues);
+        }
         validate_ip_lists(&self.ip_lists, &mut issues);
         validate_ip_list_references(self, &mut issues);
         validate_observability(&self.observability, &mut issues);
@@ -477,6 +480,11 @@ pub struct HttpRouteConfig {
     pub security_headers: Option<SecurityHeadersConfig>,
     /// Optional route-level CORS policy.
     pub cors: Option<CorsConfig>,
+    /// Optional per-route dynamic response compression policy (hot-reloadable).
+    ///
+    /// `None` inherits [`GlobalSecurityConfig::compression`]; when both are
+    /// `None`, dynamic compression is off.
+    pub compression: Option<CompressionConfig>,
     /// Upstream request header mutations.
     pub request_headers: HeaderMutationConfig,
     /// Client response header mutations.
@@ -507,6 +515,7 @@ impl Default for HttpRouteConfig {
             max_body_bytes: None,
             security_headers: None,
             cors: None,
+            compression: None,
             request_headers: HeaderMutationConfig::default(),
             response_headers: HeaderMutationConfig::default(),
             websocket: true,
@@ -1301,6 +1310,148 @@ impl Default for CorsConfig {
     }
 }
 
+/// Dynamic response compression algorithms, in server-preference order by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompressionAlgorithm {
+    /// Zstandard (`Content-Encoding: zstd`).
+    Zstd,
+    /// Brotli (`Content-Encoding: br`, alias `brotli`).
+    #[serde(alias = "brotli")]
+    Br,
+    /// gzip (`Content-Encoding: gzip`).
+    Gzip,
+}
+
+impl CompressionAlgorithm {
+    /// Returns the `Content-Encoding` / `Accept-Encoding` token for this algorithm.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::Br => "br",
+            Self::Gzip => "gzip",
+        }
+    }
+}
+
+/// Zstandard effort level for dynamic compression.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZstdLevel {
+    /// Fastest effort (pure-Rust `ruzstd` `Fastest`).
+    #[default]
+    Fastest,
+    /// Default effort (currently mapped to `Fastest` by the pure-Rust encoder).
+    Default,
+    /// Better ratio (currently mapped to `Fastest` by the pure-Rust encoder).
+    Better,
+}
+
+/// Dynamic response compression policy.
+///
+/// Compression is off when the owning `Option<CompressionConfig>` is `None`
+/// (the default on routes and on [`GlobalSecurityConfig`]). When a
+/// `compression` block is present, `enabled` defaults to `true`.
+///
+/// # Warning
+///
+/// Dynamic compression of responses that reflect attacker-controlled input
+/// alongside secrets can enable BREACH-style timing side channels. Prefer
+/// not enabling this on such authenticated endpoints.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompressionConfig {
+    /// Whether dynamic compression is active (default `true` when configured).
+    pub enabled: bool,
+    /// Candidate algorithms in server-preference order (default `[Zstd, Br, Gzip]`).
+    pub algorithms: Vec<CompressionAlgorithm>,
+    /// Minimum size in bytes before compressing (default `1024`).
+    pub min_bytes: u64,
+    /// gzip effort (`1..=9`, default `4`).
+    pub gzip_level: u32,
+    /// Brotli quality (`0..=11`, default `4`).
+    pub brotli_quality: u32,
+    /// Zstandard effort (default `Fastest`).
+    pub zstd_level: ZstdLevel,
+    /// Additional content types (lowercased types or prefixes) never compressed,
+    /// merged with the built-in uncompressible types (default empty).
+    pub exclude_content_types: Vec<String>,
+}
+
+fn default_compression_algorithms() -> Vec<CompressionAlgorithm> {
+    vec![
+        CompressionAlgorithm::Zstd,
+        CompressionAlgorithm::Br,
+        CompressionAlgorithm::Gzip,
+    ]
+}
+
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            algorithms: default_compression_algorithms(),
+            min_bytes: 1024,
+            gzip_level: 4,
+            brotli_quality: 4,
+            zstd_level: ZstdLevel::Fastest,
+            exclude_content_types: Vec::new(),
+        }
+    }
+}
+
+/// Validates a [`CompressionConfig`] policy, pushing any issues under `base_path`.
+pub fn validate_compression_policy(
+    base_path: &str,
+    compression: &CompressionConfig,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if compression.enabled {
+        if compression.algorithms.is_empty() {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.algorithms"),
+                "algorithms cannot be empty when compression is enabled",
+            ));
+        }
+        let mut seen: Vec<CompressionAlgorithm> = Vec::new();
+        for (idx, algorithm) in compression.algorithms.iter().enumerate() {
+            if seen.contains(algorithm) {
+                issues.push(ValidationIssue::new(
+                    format!("{base_path}.algorithms[{idx}]"),
+                    "duplicate compression algorithm",
+                ));
+            } else {
+                seen.push(*algorithm);
+            }
+        }
+    }
+    if !(1..=9).contains(&compression.gzip_level) {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.gzip_level"),
+            "gzip_level must be between 1 and 9",
+        ));
+    }
+    if compression.brotli_quality > 11 {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.brotli_quality"),
+            "brotli_quality must be between 0 and 11",
+        ));
+    }
+    for (idx, entry) in compression.exclude_content_types.iter().enumerate() {
+        if entry.is_empty()
+            || entry
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.exclude_content_types[{idx}]"),
+                "exclude_content_types entries must be non-empty without whitespace",
+            ));
+        }
+    }
+}
+
 /// Parsed `http://` or `https://` origin components (`scheme`, `host`, optional `port`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CorsOrigin<'a> {
@@ -1428,6 +1579,9 @@ pub struct GlobalSecurityConfig {
     pub ip_filter_use_forwarded_ip: bool,
     /// Default request body size limit when a route does not override `max_body_bytes`.
     pub default_max_body_bytes: ConfigByteSize,
+    /// Optional global default dynamic compression policy (hot-reloadable),
+    /// applied when a route's own `compression` is `None`. `None` (default) is off.
+    pub compression: Option<CompressionConfig>,
 }
 
 impl Default for GlobalSecurityConfig {
@@ -1438,6 +1592,7 @@ impl Default for GlobalSecurityConfig {
             ip_filter: None,
             ip_filter_use_forwarded_ip: false,
             default_max_body_bytes: ConfigByteSize::from_bytes(10_000_000),
+            compression: None,
         }
     }
 }
@@ -2742,6 +2897,9 @@ fn validate_routes(
             && cors.enabled
         {
             validate_cors_policy(&format!("routes.{name}.cors"), cors, issues);
+        }
+        if let Some(compression) = &route.compression {
+            validate_compression_policy(&format!("routes.{name}.compression"), compression, issues);
         }
     }
 }

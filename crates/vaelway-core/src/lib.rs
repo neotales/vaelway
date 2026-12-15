@@ -28,11 +28,12 @@ mod tests {
     use serde_json::json;
 
     use crate::config::{
-        AcmeConfig, AdminConfig, AutoRollbackConfig, CorsConfig, DashboardConfig,
-        DockerProviderConfig, FileServerConfig, GlobalSecurityConfig, HttpRouteConfig,
-        IpFilterConfig, IpListConfig, ListenerConfig, ListenerProtocol, ObservabilityConfig,
-        ServiceConfig, SlotConfig, StaticRedirectConfig, StaticResponseConfig, TcpServiceConfig,
-        TlsConfig, TrustedProxyAuthConfig, UpstreamConfig, VaelwayConfig, normalize_http_path,
+        AcmeConfig, AdminConfig, AutoRollbackConfig, CompressionAlgorithm, CompressionConfig,
+        CorsConfig, DashboardConfig, DockerProviderConfig, FileServerConfig, GlobalSecurityConfig,
+        HttpRouteConfig, IpFilterConfig, IpListConfig, ListenerConfig, ListenerProtocol,
+        ObservabilityConfig, ServiceConfig, SlotConfig, StaticRedirectConfig, StaticResponseConfig,
+        TcpServiceConfig, TlsConfig, TrustedProxyAuthConfig, UpstreamConfig, VaelwayConfig,
+        normalize_http_path,
     };
     use crate::error::VaelwayError;
     use crate::schema::vaelway_config_json_schema;
@@ -639,6 +640,79 @@ mod tests {
             ..CorsConfig::default()
         });
         assert!(disabled.validate().is_ok());
+    }
+
+    #[test]
+    fn compression_validation_enforces_levels_and_algorithms() {
+        let mut ok_cfg = minimal_valid_config();
+        ok_cfg.routes.get_mut("api_route").unwrap().compression = Some(CompressionConfig {
+            algorithms: vec![CompressionAlgorithm::Gzip],
+            exclude_content_types: vec!["application/json".to_owned()],
+            ..CompressionConfig::default()
+        });
+        ok_cfg.security.compression = Some(CompressionConfig::default());
+        assert!(ok_cfg.validate().is_ok());
+
+        for (mutate, path) in [
+            (
+                CompressionConfig {
+                    gzip_level: 0,
+                    ..CompressionConfig::default()
+                },
+                "routes.api_route.compression.gzip_level",
+            ),
+            (
+                CompressionConfig {
+                    gzip_level: 10,
+                    ..CompressionConfig::default()
+                },
+                "routes.api_route.compression.gzip_level",
+            ),
+            (
+                CompressionConfig {
+                    brotli_quality: 12,
+                    ..CompressionConfig::default()
+                },
+                "routes.api_route.compression.brotli_quality",
+            ),
+            (
+                CompressionConfig {
+                    algorithms: Vec::new(),
+                    ..CompressionConfig::default()
+                },
+                "routes.api_route.compression.algorithms",
+            ),
+            (
+                CompressionConfig {
+                    algorithms: vec![CompressionAlgorithm::Br, CompressionAlgorithm::Br],
+                    ..CompressionConfig::default()
+                },
+                "routes.api_route.compression.algorithms[1]",
+            ),
+        ] {
+            let mut cfg = minimal_valid_config();
+            cfg.routes.get_mut("api_route").unwrap().compression = Some(mutate);
+            let issues = cfg.validate().expect_err("invalid compression must fail");
+            assert!(
+                issues.iter().any(|i| i.path == path),
+                "missing {path}: {issues:?}"
+            );
+        }
+
+        // Serde defaults: present block enables with documented defaults; alias parses.
+        let parsed: CompressionConfig = serde_json::from_str("{}").unwrap();
+        assert!(parsed.enabled);
+        assert_eq!(parsed.min_bytes, 1024);
+        assert_eq!(
+            parsed.algorithms,
+            vec![
+                CompressionAlgorithm::Zstd,
+                CompressionAlgorithm::Br,
+                CompressionAlgorithm::Gzip
+            ]
+        );
+        let aliased: CompressionAlgorithm = serde_json::from_str("\"brotli\"").unwrap();
+        assert_eq!(aliased, CompressionAlgorithm::Br);
     }
 
     #[test]

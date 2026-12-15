@@ -17,10 +17,11 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use vaelway_core::config::{
-    CircuitBreakerConfig, CorsConfig, FileServerConfig, HttpRouteConfig, IpFilterConfig,
-    IpListConfig, JwtAuthConfig, ListenerProtocol, PathRewriteConfig, ProxyProtocolInboundConfig,
-    ProxyProtocolVersion, RateLimitConfig, RetryConfig, SecurityHeadersConfig, SlotConfig,
-    SlotPinningConfig, UpstreamConfig, UpstreamProtocol, UpstreamTlsConfig,
+    CircuitBreakerConfig, CompressionConfig, CorsConfig, FileServerConfig, HttpRouteConfig,
+    IpFilterConfig, IpListConfig, JwtAuthConfig, ListenerProtocol, PathRewriteConfig,
+    ProxyProtocolInboundConfig, ProxyProtocolVersion, RateLimitConfig, RetryConfig,
+    SecurityHeadersConfig, SlotConfig, SlotPinningConfig, UpstreamConfig, UpstreamProtocol,
+    UpstreamTlsConfig,
 };
 use vaelway_core::ip_lists::IpListSourceKind;
 use vaelway_core::traits::ProxyStatusProvider;
@@ -2051,6 +2052,415 @@ async fn file_server_spa_fallback_method_guard_and_cors_preflight() {
         preflight.headers()["access-control-allow-origin"],
         "https://app.example.com"
     );
+
+    proxy.shutdown().await;
+}
+
+fn compression_payload() -> String {
+    "vaelway-compression-payload/".repeat(150)
+}
+
+fn decompress(encoding: &str, bytes: &[u8]) -> Vec<u8> {
+    use std::io::Read as _;
+    match encoding {
+        "gzip" => {
+            let mut out = Vec::new();
+            flate2::read::GzDecoder::new(bytes)
+                .read_to_end(&mut out)
+                .unwrap();
+            out
+        }
+        "br" => {
+            let mut out = Vec::new();
+            brotli::Decompressor::new(bytes, 4096)
+                .read_to_end(&mut out)
+                .unwrap();
+            out
+        }
+        "zstd" => {
+            // Dynamic zstd emits one frame per inner chunk (ruzstd's
+            // pull-based encoder has no incremental Write API); decode the
+            // concatenated-frame stream frame by frame.
+            let mut source = bytes;
+            let mut decoder = ruzstd::decoding::FrameDecoder::new();
+            let mut out = Vec::new();
+            while !source.is_empty() {
+                decoder.reset(&mut source).unwrap();
+                while !decoder.is_finished() || decoder.can_collect() > 0 {
+                    decoder
+                        .decode_blocks(
+                            &mut source,
+                            ruzstd::decoding::BlockDecodingStrategy::UptoBytes(1024 * 1024),
+                        )
+                        .unwrap();
+                    decoder.collect_to_writer(&mut out).unwrap();
+                }
+            }
+            out
+        }
+        other => panic!("unexpected encoding {other}"),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "table-driven compression fixture backend"
+)]
+async fn spawn_compression_backend() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                    let path = req.uri().path().to_owned();
+                    let payload = Bytes::from(compression_payload());
+                    let mut res = match path.as_str() {
+                        "/stream" => {
+                            let frames = [
+                                Ok::<_, Infallible>(Frame::data(Bytes::from(
+                                    "chunk-one-".repeat(80),
+                                ))),
+                                Ok(Frame::data(Bytes::from("chunk-two-".repeat(80)))),
+                                Ok(Frame::data(Bytes::from("chunk-three-".repeat(80)))),
+                            ];
+                            let mut res = Response::new(
+                                StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync(),
+                            );
+                            res.headers_mut().insert(
+                                "content-type",
+                                http::HeaderValue::from_static("text/plain"),
+                            );
+                            res
+                        }
+                        "/nocontent" => {
+                            let mut res = Response::new(Full::new(Bytes::new()).boxed_unsync());
+                            *res.status_mut() = StatusCode::NO_CONTENT;
+                            res
+                        }
+                        "/notmodified" => {
+                            let mut res = Response::new(Full::new(Bytes::new()).boxed_unsync());
+                            *res.status_mut() = StatusCode::NOT_MODIFIED;
+                            res.headers_mut().insert(
+                                http::header::ETAG,
+                                http::HeaderValue::from_static("\"abc123\""),
+                            );
+                            res
+                        }
+                        "/small" => {
+                            let mut res = Response::new(
+                                Full::new(Bytes::from_static(b"tiny")).boxed_unsync(),
+                            );
+                            res.headers_mut().insert(
+                                http::header::CONTENT_TYPE,
+                                http::HeaderValue::from_static("application/json"),
+                            );
+                            res
+                        }
+                        _ => Response::new(Full::new(payload.clone()).boxed_unsync()),
+                    };
+                    let content_type = match path.as_str() {
+                        "/sse" => "text/event-stream",
+                        "/image" => "image/png",
+                        "/grpc" => "application/grpc",
+                        "/stream" => "text/plain",
+                        _ => "application/json",
+                    };
+                    if path != "/stream" {
+                        res.headers_mut().insert(
+                            http::header::CONTENT_TYPE,
+                            http::HeaderValue::from_static(content_type),
+                        );
+                    }
+                    match path.as_str() {
+                        "/payload" => {
+                            res.headers_mut().insert(
+                                http::header::ETAG,
+                                http::HeaderValue::from_static("\"abc123\""),
+                            );
+                            res.headers_mut().insert(
+                                http::header::VARY,
+                                http::HeaderValue::from_static("Origin"),
+                            );
+                        }
+                        "/no-transform" => {
+                            res.headers_mut().insert(
+                                http::header::CACHE_CONTROL,
+                                http::HeaderValue::from_static("no-transform"),
+                            );
+                        }
+                        "/already" => {
+                            res.headers_mut().insert(
+                                http::header::CONTENT_ENCODING,
+                                http::HeaderValue::from_static("gzip"),
+                            );
+                        }
+                        _ => {}
+                    }
+                    Ok::<_, Infallible>(res)
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (address, task)
+}
+
+fn compression_config(address: std::net::SocketAddr) -> vaelway_core::VaelwayConfig {
+    let mut config = common::config(address);
+    let route = config.routes.get_mut("app").unwrap();
+    route.compression = Some(CompressionConfig::default());
+    route.cors = Some(CorsConfig {
+        allow_origins: vec!["https://app.example.com".to_owned()],
+        ..CorsConfig::default()
+    });
+    config
+}
+
+#[tokio::test]
+async fn dynamic_compression_roundtrip_negotiation_headers_and_head_gate() {
+    let (address, backend) = spawn_compression_backend().await;
+    let proxy = common::Running::new(compression_config(address)).await;
+    let client = reqwest::Client::new();
+    let payload = compression_payload();
+
+    // Default preference: zstd > br > gzip at equal client q.
+    let res = client
+        .get(proxy.url("/payload"))
+        .header("accept-encoding", "gzip, br, zstd")
+        .header("origin", "https://app.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["content-encoding"], "zstd");
+    assert!(!res.headers().contains_key("content-length"));
+    assert_eq!(res.headers()["etag"], "W/\"abc123\"");
+    let vary = res.headers()["vary"].to_str().unwrap();
+    assert!(vary.contains("Accept-Encoding"), "{vary}");
+    assert!(vary.contains("Origin"), "{vary}");
+    let wire = res.bytes().await.unwrap();
+    assert_eq!(decompress("zstd", &wire), payload.as_bytes());
+
+    // br excluded, gzip selected.
+    let res = client
+        .get(proxy.url("/payload"))
+        .header("accept-encoding", "zstd;q=0, gzip;q=1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["content-encoding"], "gzip");
+    assert_eq!(res.headers()["etag"], "W/\"abc123\"");
+    assert_eq!(
+        decompress("gzip", &res.bytes().await.unwrap()),
+        payload.as_bytes()
+    );
+
+    // Higher client q wins over server preference.
+    let res = client
+        .get(proxy.url("/payload"))
+        .header("accept-encoding", "br;q=0.5, gzip;q=0.9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["content-encoding"], "gzip");
+    assert_eq!(
+        decompress("gzip", &res.bytes().await.unwrap()),
+        payload.as_bytes()
+    );
+
+    // Brotli round-trip.
+    let res = client
+        .get(proxy.url("/payload"))
+        .header("accept-encoding", "br")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["content-encoding"], "br");
+    assert_eq!(
+        decompress("br", &res.bytes().await.unwrap()),
+        payload.as_bytes()
+    );
+
+    // No accepted encoding: uncompressed, but Vary: Accept-Encoding present.
+    let res = client
+        .get(proxy.url("/payload"))
+        .header("accept-encoding", "")
+        .send()
+        .await
+        .unwrap();
+    assert!(!res.headers().contains_key("content-encoding"));
+    assert!(
+        res.headers()["vary"]
+            .to_str()
+            .unwrap()
+            .contains("Accept-Encoding")
+    );
+    assert_eq!(res.text().await.unwrap(), payload);
+
+    // HEAD is never compressed.
+    let res = client
+        .head(proxy.url("/payload"))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!res.headers().contains_key("content-encoding"));
+
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn dynamic_compression_streaming_and_skip_gates() {
+    let (address, backend) = spawn_compression_backend().await;
+    let proxy = common::Running::new(compression_config(address)).await;
+    let client = reqwest::Client::new();
+    let payload = compression_payload();
+    let expected_stream = format!(
+        "{}{}{}",
+        "chunk-one-".repeat(80),
+        "chunk-two-".repeat(80),
+        "chunk-three-".repeat(80)
+    );
+
+    for encoding in ["gzip", "br", "zstd"] {
+        let res = client
+            .get(proxy.url("/stream"))
+            .header("accept-encoding", encoding)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.headers()["content-encoding"], encoding, "{encoding}");
+        assert_eq!(
+            decompress(encoding, &res.bytes().await.unwrap()),
+            expected_stream.as_bytes(),
+            "{encoding}"
+        );
+    }
+
+    for (path, expected_status) in [
+        ("/sse", StatusCode::OK),
+        ("/image", StatusCode::OK),
+        ("/grpc", StatusCode::OK),
+        ("/no-transform", StatusCode::OK),
+        ("/small", StatusCode::OK),
+        ("/nocontent", StatusCode::NO_CONTENT),
+        ("/notmodified", StatusCode::NOT_MODIFIED),
+    ] {
+        let res = client
+            .get(proxy.url(path))
+            .header("accept-encoding", "gzip, br, zstd")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), expected_status, "{path}");
+        assert!(
+            !res.headers().contains_key("content-encoding"),
+            "{path}: {:?}",
+            res.headers()
+        );
+        let body = res.bytes().await.unwrap();
+        if expected_status == StatusCode::OK {
+            let expected: &[u8] = if path == "/small" {
+                b"tiny"
+            } else {
+                payload.as_bytes()
+            };
+            assert_eq!(body.as_ref(), expected, "{path}");
+        }
+    }
+
+    // Upstream already-compressed: passes through verbatim.
+    let res = client
+        .get(proxy.url("/already"))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["content-encoding"], "gzip");
+    assert_eq!(res.bytes().await.unwrap().as_ref(), payload.as_bytes());
+
+    proxy.shutdown().await;
+    backend.abort();
+}
+
+#[tokio::test]
+async fn file_server_dynamic_compression_precompressed_and_range_gates() {
+    let root = tempfile::tempdir().unwrap();
+    let payload = "file-server-dynamic-compression-payload/".repeat(120);
+    std::fs::write(root.path().join("data.txt"), &payload).unwrap();
+    std::fs::write(root.path().join("data.txt.zst"), b"ZST-BYTES").unwrap();
+
+    let mut config = file_server_config(
+        vec!["/{*rest}".into()],
+        None,
+        FileServerConfig {
+            root: root.path().to_path_buf(),
+            precompressed: true,
+            ..FileServerConfig::default()
+        },
+    );
+    config.routes.get_mut("app").unwrap().compression = Some(CompressionConfig::default());
+
+    let proxy = common::Running::new(config).await;
+    let client = reqwest::Client::new();
+
+    // Plain file response is dynamically compressed.
+    let res = client
+        .get(proxy.url("/data.txt"))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["content-encoding"], "gzip");
+    assert!(!res.headers().contains_key("content-length"));
+    assert_eq!(
+        decompress("gzip", &res.bytes().await.unwrap()),
+        payload.as_bytes()
+    );
+
+    // Precompressed sidecar wins and is never double-compressed.
+    let res = client
+        .get(proxy.url("/data.txt"))
+        .header("accept-encoding", "zstd")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["content-encoding"], "zstd");
+    assert_eq!(res.bytes().await.unwrap().as_ref(), b"ZST-BYTES");
+
+    // Range responses (206) are never compressed.
+    let res = client
+        .get(proxy.url("/data.txt"))
+        .header("accept-encoding", "gzip")
+        .header("range", "bytes=0-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(!res.headers().contains_key("content-encoding"));
+    assert_eq!(
+        res.bytes().await.unwrap().as_ref(),
+        payload.as_bytes()[..10].to_vec().as_slice()
+    );
+
+    // HEAD is never compressed.
+    let res = client
+        .head(proxy.url("/data.txt"))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!res.headers().contains_key("content-encoding"));
 
     proxy.shutdown().await;
 }
