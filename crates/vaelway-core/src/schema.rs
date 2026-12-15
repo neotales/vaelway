@@ -777,7 +777,25 @@ fn schema_defs_tls() -> Value {
                 "check_interval": { "$ref": "#/$defs/ConfigDuration", "default": "6h" },
                 "custom_ca_pem": { "type": ["string", "null"], "default": null },
                 "eab_kid": { "type": ["string", "null"], "default": null },
-                "eab_hmac_key": { "type": ["string", "null"], "format": "password", "default": null }
+                "eab_hmac_key": { "type": ["string", "null"], "format": "password", "default": null },
+                "on_demand": { "oneOf": [{ "$ref": "#/$defs/OnDemandTlsConfig" }, { "type": "null" }], "default": null }
+            }
+        },
+        "OnDemandTlsConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "ask_url": { "type": ["string", "null"], "default": null },
+                "allowed_domain_suffixes": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "allow_insecure_http": { "type": "boolean", "default": false },
+                "allow_private_ips": { "type": "boolean", "default": true },
+                "ask_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "3s" },
+                "issuance_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "20s" },
+                "negative_cache_ttl": { "$ref": "#/$defs/ConfigDuration", "default": "5m" },
+                "max_certificates": { "type": "integer", "minimum": 1, "default": 10000 },
+                "max_concurrent_issuances": { "type": "integer", "minimum": 1, "default": 4 },
+                "rate_limit_per_minute": { "type": "integer", "minimum": 1, "default": 20 }
             }
         }
     })

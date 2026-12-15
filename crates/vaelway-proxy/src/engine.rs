@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 use vaelway_core::config::ListenerProtocol;
 use vaelway_core::error::VaelwayError;
 use vaelway_core::ip_lists::IpListRegistry;
@@ -23,7 +23,7 @@ use vaelway_core::traits::{
 };
 use vaelway_deploy::SlotOutcomeRecorder;
 use vaelway_observability::{AccessLogger, OtlpSpanExporter};
-use vaelway_tls::DynamicCertResolver;
+use vaelway_tls::{DynamicCertResolver, OnDemandController};
 
 use crate::health::HealthRegistry;
 use crate::l7::{CompiledRouter, Middleware};
@@ -47,6 +47,8 @@ pub(crate) struct ActiveGeneration {
     pub(crate) postgres_tls: tokio::sync::OnceCell<TlsAcceptor>,
     l7_tls: tokio::sync::OnceCell<TlsAcceptor>,
     l7_h2_tls: tokio::sync::OnceCell<TlsAcceptor>,
+    l7_tls_config: tokio::sync::OnceCell<Arc<rustls::ServerConfig>>,
+    l7_h2_tls_config: tokio::sync::OnceCell<Arc<rustls::ServerConfig>>,
 }
 
 impl ActiveGeneration {
@@ -67,6 +69,8 @@ impl ActiveGeneration {
             postgres_tls: tokio::sync::OnceCell::new(),
             l7_tls: tokio::sync::OnceCell::new(),
             l7_h2_tls: tokio::sync::OnceCell::new(),
+            l7_tls_config: tokio::sync::OnceCell::new(),
+            l7_h2_tls_config: tokio::sync::OnceCell::new(),
         }
     }
 }
@@ -87,6 +91,7 @@ pub struct ProxyEngine {
     pub(crate) middleware: Middleware,
     /// Shared OIDC client (same JWKS cache as route JWT verification).
     pub oidc: Arc<vaelway_tls::oidc::OidcClient>,
+    pub(crate) on_demand: Option<Arc<OnDemandController>>,
     started_at: OffsetDateTime,
     started: Instant,
     listeners: Mutex<Vec<Arc<ListenerState>>>,
@@ -138,6 +143,7 @@ impl ProxyEngine {
                 oidc.clone(),
             ),
             oidc,
+            on_demand: None,
             started_at: OffsetDateTime::now_utc(),
             started: Instant::now(),
             listeners: Mutex::new(Vec::new()),
@@ -146,6 +152,20 @@ impl ProxyEngine {
             shutdown: Mutex::new(None),
             apply_lock: Mutex::new(()),
         })
+    }
+
+    /// Attaches an on-demand TLS controller, enabling the `LazyConfigAcceptor`
+    /// cold-SNI path. [`Self::new`] remains unchanged and zero-overhead.
+    #[must_use]
+    pub fn with_on_demand(mut self, ctrl: Arc<OnDemandController>) -> Self {
+        self.on_demand = Some(ctrl);
+        self
+    }
+
+    /// Returns the attached on-demand TLS controller, if any.
+    #[must_use]
+    pub fn on_demand_controller(&self) -> Option<Arc<OnDemandController>> {
+        self.on_demand.clone()
     }
 
     /// Replaces the shared [`IpListRegistry`] before starting listeners.
@@ -423,7 +443,83 @@ impl ProxyEngine {
                 return None;
             }
         };
+        if let Some(ctrl) = &self.on_demand
+            && ctrl.is_enabled()
+        {
+            let cfg_cell = if config.http2 {
+                &generation.l7_h2_tls_config
+            } else {
+                &generation.l7_tls_config
+            };
+            let server_config = match cfg_cell
+                .get_or_try_init(|| async {
+                    server_tls(&self.resolver, &generation.snapshot, config)
+                })
+                .await
+            {
+                Ok(cfg) => cfg.clone(),
+                Err(error) => {
+                    tracing::error!(listener = %config.name, bind = %state.bind, %error, "listener TLS configuration failed");
+                    return None;
+                }
+            };
+            return self
+                .accept_l7_tls_lazy(io, peer, config, state, Arc::clone(ctrl), server_config)
+                .await;
+        }
         match tokio::time::timeout(config.read_timeout, tls.accept(io)).await {
+            Ok(Ok(stream)) => Some(Box::new(stream)),
+            Ok(Err(error)) => {
+                tracing::debug!(listener = %config.name, bind = %state.bind, %peer, %error, "TLS handshake failed");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(listener = %config.name, bind = %state.bind, %peer, "TLS handshake timed out");
+                None
+            }
+        }
+    }
+
+    async fn accept_l7_tls_lazy(
+        &self,
+        io: crate::l4::BoxIo,
+        peer: std::net::SocketAddr,
+        config: &CompiledListener,
+        state: &ListenerState,
+        ctrl: Arc<OnDemandController>,
+        server_config: Arc<rustls::ServerConfig>,
+    ) -> Option<crate::l4::BoxIo> {
+        let start = match tokio::time::timeout(
+            config.read_timeout,
+            LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io),
+        )
+        .await
+        {
+            Ok(Ok(start)) => start,
+            Ok(Err(error)) => {
+                tracing::debug!(listener = %config.name, bind = %state.bind, %peer, %error, "TLS ClientHello failed");
+                return None;
+            }
+            Err(_) => {
+                tracing::debug!(listener = %config.name, bind = %state.bind, %peer, "TLS ClientHello timed out");
+                return None;
+            }
+        };
+        let hello = start.client_hello();
+        let is_acme = hello
+            .alpn()
+            .is_some_and(|mut alpns| alpns.any(|alpn| alpn == vaelway_tls::ACME_TLS_ALPN));
+        let sni = hello.server_name().map(ToOwned::to_owned);
+        if !is_acme
+            && let Some(sni) = sni.as_deref()
+            && !self.resolver.has_cert_for_sni(sni)
+            && !self.resolver.has_alpn_challenge(sni)
+            && let Err(error) = ctrl.ensure_cert_for_sni(sni).await
+        {
+            tracing::debug!(listener = %config.name, bind = %state.bind, %peer, %error, "on-demand TLS denied; closing handshake");
+            return None;
+        }
+        match tokio::time::timeout(config.read_timeout, start.into_stream(server_config)).await {
             Ok(Ok(stream)) => Some(Box::new(stream)),
             Ok(Err(error)) => {
                 tracing::debug!(listener = %config.name, bind = %state.bind, %peer, %error, "TLS handshake failed");

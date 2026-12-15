@@ -747,6 +747,149 @@ async fn https_downstream_and_upstream_http2_security_headers_and_trace_context(
     backend.abort();
 }
 
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one live engine exercises approve+deny"
+)]
+async fn on_demand_tls_ask_approves_and_denies_handshakes() {
+    common::ring();
+    // Local Dev CA (issuer + client trust anchor).
+    let dir = tempfile::TempDir::new().unwrap();
+    let dev_ca = Arc::new(
+        vaelway_tls::DevCa::load_or_create(
+            dir.path(),
+            &vaelway_core::config::DevCaConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let ca_path = dir.path().join("dev-ca.crt.pem");
+
+    // Local `ask` mock: 200 only for tenant.example.com.
+    let ask_count = Arc::new(AtomicUsize::new(0));
+    let ask_counter = ask_count.clone();
+    let ask_app = axum::Router::new().route(
+        "/ask",
+        axum::routing::get(
+            move |axum::extract::Query(q): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| {
+                let counter = ask_counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    if q.get("domain").map(String::as_str) == Some("tenant.example.com") {
+                        axum::http::StatusCode::OK
+                    } else {
+                        axum::http::StatusCode::FORBIDDEN
+                    }
+                }
+            },
+        ),
+    );
+    let ask_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ask_addr = ask_listener.local_addr().unwrap();
+    let ask_server = tokio::spawn(async move {
+        axum::serve(ask_listener, ask_app).await.unwrap();
+    });
+
+    let (backend_addr, backend) = common::backend().await;
+    let mut config = common::config(backend_addr);
+    {
+        let listener = config.listeners.get_mut("test").unwrap();
+        listener.protocol = ListenerProtocol::Https;
+        listener.tls = true;
+        listener.h2c = false;
+        listener.http2 = false;
+    }
+    let resolver = Arc::new(vaelway_tls::DynamicCertResolver::new_ring());
+    let store: Arc<dyn vaelway_core::traits::CertificateStore> =
+        Arc::new(vaelway_tls::MemoryCertificateStore::new());
+    let ctrl = Arc::new(vaelway_tls::OnDemandController::new(
+        resolver.clone(),
+        store,
+    ));
+    ctrl.configure(
+        vaelway_core::config::OnDemandTlsConfig {
+            enabled: true,
+            ask_url: Some(format!("http://{ask_addr}/ask")),
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        Arc::new(vaelway_tls::DevCaOnDemandIssuer::new(dev_ca)),
+        None,
+        true,
+    )
+    .unwrap();
+
+    let snapshot = common::snapshot(config, 1);
+    let health = Arc::new(vaelway_proxy::HealthRegistry::new(snapshot.clone()));
+    let engine = Arc::new(
+        vaelway_proxy::ProxyEngine::new(
+            snapshot,
+            resolver,
+            health,
+            Arc::new(vaelway_deploy::SlotOutcomeRecorder::new()),
+            Arc::new(vaelway_tls::AcmeChallengeRegistry::new()),
+            Arc::new(vaelway_observability::AccessLogger::noop()),
+            Arc::new(vaelway_observability::OtlpSpanExporter::disabled()),
+        )
+        .unwrap()
+        .with_on_demand(ctrl),
+    );
+    let (stop, receiver) = tokio::sync::watch::channel(false);
+    let listeners = engine.start_listeners(receiver).await.unwrap();
+    let proxy_addr = listeners[0].bind;
+
+    let client_cfg = vaelway_tls::build_upstream_tls_config_with_alpn(
+        &UpstreamTlsConfig {
+            ca_pem: Some(ca_path),
+            ..Default::default()
+        },
+        vec![b"http/1.1".to_vec()],
+    )
+    .unwrap();
+    let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+    // Approved SNI: ask (200) -> Dev CA issuance -> verified HTTPS GET.
+    let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut tls_stream = connector
+        .connect(
+            rustls_pki_types::ServerName::try_from("tenant.example.com".to_owned()).unwrap(),
+            tcp,
+        )
+        .await
+        .unwrap();
+    tls_stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: tenant.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out = String::new();
+    tls_stream.read_to_string(&mut out).await.unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+
+    // Denied SNI: ask (403) -> handshake fails cleanly.
+    let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    let denied = connector
+        .connect(
+            rustls_pki_types::ServerName::try_from("denied.example.com".to_owned()).unwrap(),
+            tcp,
+        )
+        .await;
+    assert!(denied.is_err(), "denied SNI must fail the TLS handshake");
+    assert_eq!(ask_count.load(Ordering::SeqCst), 2);
+
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), engine.wait_for_shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    backend.abort();
+    ask_server.abort();
+}
+
 #[test]
 fn routing_priority_methods_headers_and_host_precedence() {
     let mut config = common::config("127.0.0.1:1".parse().unwrap());

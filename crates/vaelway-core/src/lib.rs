@@ -31,8 +31,8 @@ mod tests {
         AcmeConfig, AdminConfig, AutoRollbackConfig, CompressionAlgorithm, CompressionConfig,
         CorsConfig, DashboardConfig, DockerProviderConfig, FileServerConfig, GlobalSecurityConfig,
         HttpRouteConfig, IpFilterConfig, IpListConfig, JwtAuthConfig, ListenerConfig,
-        ListenerProtocol, ObservabilityConfig, OidcConfig, ServiceConfig, SlotConfig,
-        StaticRedirectConfig, StaticResponseConfig, TcpServiceConfig, TlsConfig,
+        ListenerProtocol, ObservabilityConfig, OidcConfig, OnDemandTlsConfig, ServiceConfig,
+        SlotConfig, StaticRedirectConfig, StaticResponseConfig, TcpServiceConfig, TlsConfig,
         TrafficMirrorConfig, TrustedProxyAuthConfig, UpstreamConfig, VaelwayConfig,
         normalize_http_path,
     };
@@ -735,7 +735,7 @@ mod tests {
         }
 
         let defs = schema["$defs"].as_object().unwrap();
-        let struct_checks: [(&str, serde_json::Value); 19] = [
+        let struct_checks: [(&str, serde_json::Value); 20] = [
             (
                 "ListenerConfig",
                 serde_json::to_value(ListenerConfig::default()).unwrap(),
@@ -812,6 +812,10 @@ mod tests {
                 "OidcConfig",
                 serde_json::to_value(OidcConfig::default()).unwrap(),
             ),
+            (
+                "OnDemandTlsConfig",
+                serde_json::to_value(OnDemandTlsConfig::default()).unwrap(),
+            ),
         ];
 
         for (def_name, sample) in struct_checks {
@@ -825,6 +829,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn on_demand_validation_requires_issuer_guard_and_secure_ask() {
+        fn paths(cfg: &VaelwayConfig) -> Vec<String> {
+            cfg.validate()
+                .err()
+                .map_or_default(|issues| issues.iter().map(|i| i.path.clone()).collect())
+        }
+        // Enabled without ACME or Dev CA.
+        let mut cfg = VaelwayConfig::default();
+        cfg.acme.on_demand = Some(OnDemandTlsConfig {
+            enabled: true,
+            ask_url: Some("https://ask.example.com/check".into()),
+            ..Default::default()
+        });
+        assert!(
+            paths(&cfg).iter().any(|p| p == "acme.on_demand"),
+            "{:?}",
+            cfg.validate()
+        );
+        // Dev CA issuer suffices.
+        cfg.tls.dev_ca.enabled = true;
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+        // No ask_url and no suffixes: unbounded issuance rejected.
+        let mut cfg2 = cfg.clone();
+        cfg2.acme.on_demand.as_mut().unwrap().ask_url = None;
+        assert_ne!(paths(&cfg2), Vec::<String>::new());
+        // HTTP ask rejected unless allow_insecure_http.
+        let mut cfg3 = cfg.clone();
+        cfg3.acme.on_demand.as_mut().unwrap().ask_url = Some("http://127.0.0.1:9000/ask".into());
+        assert!(
+            paths(&cfg3).iter().any(|p| p == "acme.on_demand.ask_url"),
+            "{:?}",
+            cfg3.validate()
+        );
+        cfg3.acme.on_demand.as_mut().unwrap().allow_insecure_http = true;
+        assert!(cfg3.validate().is_ok(), "{:?}", cfg3.validate());
+        // Invalid suffix (wildcard / empty label).
+        let mut cfg4 = cfg.clone();
+        cfg4.acme
+            .on_demand
+            .as_mut()
+            .unwrap()
+            .allowed_domain_suffixes = vec!["*.example.com".into(), "a..example.com".into()];
+        assert!(
+            paths(&cfg4)
+                .iter()
+                .filter(|p| p.starts_with("acme.on_demand.allowed_domain_suffixes"))
+                .count()
+                >= 2,
+            "{:?}",
+            cfg4.validate()
+        );
+        // Defaults: disabled and None on AcmeConfig.
+        assert!(VaelwayConfig::default().acme.on_demand.is_none());
+        let od = OnDemandTlsConfig::default();
+        assert!(!od.enabled && od.allow_private_ips && od.max_certificates == 10_000);
     }
 
     #[test]

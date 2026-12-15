@@ -135,6 +135,31 @@ impl DynamicCertResolver {
         Ok(())
     }
 
+    /// Returns `true` when an exact or single-label wildcard certificate
+    /// covers `sni` (lock-free). The fallback certificate never counts as a hit.
+    #[must_use]
+    pub fn has_cert_for_sni(&self, sni: &str) -> bool {
+        let table = self.table.load();
+        let name = sni.trim_end_matches('.').to_ascii_lowercase();
+        if table.exact.contains_key(&name) {
+            return true;
+        }
+        if let Some((label, parent)) = name.split_once('.')
+            && !label.is_empty()
+            && table.wildcards.contains_key(parent)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` when an `acme-tls/1` challenge certificate is installed for `sni`.
+    #[must_use]
+    pub fn has_alpn_challenge(&self, sni: &str) -> bool {
+        let name = sni.trim_end_matches('.').to_ascii_lowercase();
+        self.table.load().alpn_challenges.contains_key(&name)
+    }
+
     /// Returns the current fallback certificate, if any.
     pub fn fallback_cert(&self) -> Option<Arc<CertifiedKey>> {
         self.table.load().fallback.clone()

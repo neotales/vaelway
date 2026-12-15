@@ -252,7 +252,8 @@ impl VaelwayRuntime {
                 exporter.clone(),
             )?
             .with_ip_lists(ip_lists.registry())
-            .with_jwks_cache(jwks_cache.clone()),
+            .with_jwks_cache(jwks_cache.clone())
+            .with_on_demand(certificates.on_demand.clone()),
         );
         let (shutdown, shutdown_rx) = watch::channel(false);
         let ready = Arc::new(AtomicBool::new(false));

@@ -6,6 +6,7 @@ pub mod dns;
 pub mod http_client;
 pub mod jwt;
 pub mod oidc;
+pub mod on_demand;
 pub mod resolver;
 pub mod store;
 
@@ -14,6 +15,10 @@ pub use acme::{
     OID_ACME_IDENTIFIER, TlsAlpn01ChallengeGuard, compute_jwk_and_thumbprint,
 };
 pub use dev_ca::DevCa;
+pub use on_demand::{
+    AcmeOnDemandIssuer, DevCaOnDemandIssuer, OnDemandController, OnDemandError, OnDemandIssuer,
+    domain_matches_suffixes, is_valid_on_demand_sni, normalize_on_demand_sni,
+};
 pub use resolver::{
     ACME_TLS_ALPN, DynamicCertResolver, build_upstream_tls_config,
     build_upstream_tls_config_with_alpn, build_upstream_tls_config_with_provider,

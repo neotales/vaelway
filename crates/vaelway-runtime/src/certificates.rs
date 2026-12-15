@@ -8,9 +8,29 @@ use rustls::sign::CertifiedKey;
 use tokio::sync::{Mutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use vaelway_core::VaelwayError;
-use vaelway_core::config::{TlsConfig, VaelwayConfig};
+use vaelway_core::config::{OnDemandTlsConfig, TlsConfig, VaelwayConfig};
 use vaelway_core::traits::{AcmeAdminController, CertMetadata, CertificateStore};
-use vaelway_tls::{AcmeChallengeRegistry, AcmeClient, AcmeManager, DevCa, DynamicCertResolver};
+use vaelway_tls::{
+    AcmeChallengeRegistry, AcmeClient, AcmeManager, AcmeOnDemandIssuer, DevCa, DevCaOnDemandIssuer,
+    DynamicCertResolver, OnDemandController, OnDemandIssuer,
+};
+
+#[derive(Clone)]
+pub(crate) struct PlanOnDemand {
+    config: OnDemandTlsConfig,
+    issuer: Arc<dyn OnDemandIssuer>,
+    allow_local: bool,
+    custom_ca_pem: Option<std::path::PathBuf>,
+}
+
+impl std::fmt::Debug for PlanOnDemand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanOnDemand")
+            .field("config", &self.config)
+            .field("allow_local", &self.allow_local)
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct CertificatePlan {
@@ -19,12 +39,14 @@ pub(crate) struct CertificatePlan {
     interval: Duration,
     tls: TlsConfig,
     prepared: Arc<DynamicCertResolver>,
+    on_demand: Option<PlanOnDemand>,
 }
 
 pub(crate) struct Certificates {
     current: ArcSwap<AcmeManager>,
     plans: watch::Sender<CertificatePlan>,
     pub(crate) resolver: Arc<DynamicCertResolver>,
+    pub(crate) on_demand: Arc<OnDemandController>,
     pub(crate) store: Arc<dyn CertificateStore>,
     challenges: Arc<AcmeChallengeRegistry>,
     sync: Mutex<()>,
@@ -50,10 +72,20 @@ impl Certificates {
         ensure_fallback(&cfg.tls, &resolver, None)?;
         let plan = make_plan(cfg, &store, &resolver, &challenges)?;
         let (plans, _) = watch::channel(plan.clone());
+        let on_demand = Arc::new(OnDemandController::new(resolver.clone(), store.clone()));
+        if let Some(od) = &plan.on_demand {
+            on_demand.configure(
+                od.config.clone(),
+                od.issuer.clone(),
+                od.custom_ca_pem.as_deref(),
+                od.allow_local,
+            )?;
+        }
         Ok(Self {
             current: ArcSwap::from(plan.manager),
             plans,
             resolver,
+            on_demand,
             store,
             challenges,
             sync: Mutex::new(()),
@@ -79,7 +111,25 @@ impl Certificates {
         let _sync = self.sync.lock().await;
         self.resolver.install_prepared_certificates(&plan.prepared);
         self.current.store(plan.manager.clone());
+        self.sync_on_demand(&plan);
         self.plans.send_replace(plan);
+    }
+
+    fn sync_on_demand(&self, plan: &CertificatePlan) {
+        match &plan.on_demand {
+            Some(od) => {
+                if let Err(error) = self.on_demand.configure(
+                    od.config.clone(),
+                    od.issuer.clone(),
+                    od.custom_ca_pem.as_deref(),
+                    od.allow_local,
+                ) {
+                    tracing::error!(%error, "failed to activate on-demand TLS; disabling it");
+                    self.on_demand.disable();
+                }
+            }
+            None => self.on_demand.disable(),
+        }
     }
 
     async fn sync_store(&self) -> Result<(), VaelwayError> {
@@ -185,6 +235,34 @@ fn make_plan(
     } else {
         None
     };
+    let on_demand = cfg
+        .acme
+        .on_demand
+        .clone()
+        .filter(|od| od.enabled)
+        .and_then(|od_config| {
+            if cfg.acme.enabled
+                && let Some(client) = &client
+            {
+                Some(PlanOnDemand {
+                    config: od_config,
+                    issuer: Arc::new(AcmeOnDemandIssuer::new(client.clone())),
+                    allow_local: false,
+                    custom_ca_pem: cfg.acme.custom_ca_pem.clone(),
+                })
+            } else if cfg.tls.dev_ca.enabled
+                && let Some(dev_ca) = &dev_ca
+            {
+                Some(PlanOnDemand {
+                    config: od_config,
+                    issuer: Arc::new(DevCaOnDemandIssuer::new(dev_ca.clone())),
+                    allow_local: true,
+                    custom_ca_pem: cfg.acme.custom_ca_pem.clone(),
+                })
+            } else {
+                None
+            }
+        });
     Ok(CertificatePlan {
         manager: Arc::new(AcmeManager::new(
             cfg.acme.clone(),
@@ -193,6 +271,7 @@ fn make_plan(
             resolver.clone(),
             dev_ca,
         )),
+        on_demand,
         enabled: cfg.acme.enabled,
         tls: cfg.tls.clone(),
         prepared: resolver.clone(),

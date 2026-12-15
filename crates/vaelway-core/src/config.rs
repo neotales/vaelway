@@ -2140,6 +2140,112 @@ pub enum TlsVersion {
     Tls13,
 }
 
+/// Default for boolean fields that default to `true` (e.g. on-demand `allow_private_ips`).
+#[must_use]
+pub fn default_true() -> bool {
+    true
+}
+
+/// Default `ask_timeout` for on-demand TLS (3s).
+#[must_use]
+pub fn default_ask_timeout() -> ConfigDuration {
+    ConfigDuration::from_secs(3)
+}
+
+/// Default `issuance_timeout` for on-demand TLS (20s).
+#[must_use]
+pub fn default_issuance_timeout() -> ConfigDuration {
+    ConfigDuration::from_secs(20)
+}
+
+/// Default `negative_cache_ttl` for on-demand TLS (5m).
+#[must_use]
+pub fn default_negative_cache_ttl() -> ConfigDuration {
+    ConfigDuration::from_secs(300)
+}
+
+/// Default maximum stored certificates before on-demand issuance is refused (10,000).
+#[must_use]
+#[allow(dead_code)]
+pub const fn default_on_demand_max_certs() -> usize {
+    10_000
+}
+
+/// Default maximum concurrent on-demand issuances (4).
+#[must_use]
+pub const fn default_on_demand_max_concurrent() -> usize {
+    4
+}
+
+/// Default on-demand issuance rate limit per minute (20).
+#[must_use]
+pub const fn default_on_demand_rate_per_min() -> u32 {
+    20
+}
+
+/// On-demand TLS (`ask` hook) settings, hot-reloadable under [`AcmeConfig::on_demand`].
+///
+/// When enabled, an uncached SNI is approved only by the `ask` endpoint
+/// (`GET {ask_url}?domain={sni}`, HTTP 200 only) and/or the static
+/// `allowed_domain_suffixes` guard, then a certificate is issued via ACME
+/// (or the Dev CA) during the TLS handshake. Without at least one of
+/// `ask_url`/`allowed_domain_suffixes`, unbounded open-internet issuance is
+/// impossible by validation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OnDemandTlsConfig {
+    /// Enable on-demand issuance for uncached SNIs (default `false`).
+    pub enabled: bool,
+    /// HTTPS `ask` endpoint queried as `GET {ask_url}?domain={percent-encoded SNI}`.
+    pub ask_url: Option<String>,
+    /// Static domain guard: exact hostnames or leading-dot suffixes (e.g. `".customers.example.com"`).
+    #[serde(default)]
+    pub allowed_domain_suffixes: Vec<String>,
+    /// Permit cleartext `http://` `ask_url` (default `false`).
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    /// Permit private/loopback `ask` destinations (default `true` for local sidecars).
+    /// Link-local metadata (`169.254.0.0/16`, `fe80::/10`) is always blocked.
+    #[serde(default = "default_true")]
+    pub allow_private_ips: bool,
+    /// Timeout for the `ask` HTTP call (default 3s).
+    #[serde(default = "default_ask_timeout")]
+    pub ask_timeout: ConfigDuration,
+    /// Overall budget for `ask` + issuance (default 20s).
+    #[serde(default = "default_issuance_timeout")]
+    pub issuance_timeout: ConfigDuration,
+    /// How long a denied SNI stays negative-cached (default 5m).
+    #[serde(default = "default_negative_cache_ttl")]
+    pub negative_cache_ttl: ConfigDuration,
+    /// Maximum certificates allowed in the store before refusing new on-demand certs (default 10,000).
+    #[serde(default = "default_on_demand_max_certs")]
+    pub max_certificates: usize,
+    /// Maximum concurrent on-demand issuances (default 4).
+    #[serde(default = "default_on_demand_max_concurrent")]
+    pub max_concurrent_issuances: usize,
+    /// Maximum on-demand issuances started per minute (default 20).
+    #[serde(default = "default_on_demand_rate_per_min")]
+    pub rate_limit_per_minute: u32,
+}
+
+impl Default for OnDemandTlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ask_url: None,
+            allowed_domain_suffixes: Vec::new(),
+            allow_insecure_http: false,
+            allow_private_ips: true,
+            ask_timeout: default_ask_timeout(),
+            issuance_timeout: default_issuance_timeout(),
+            negative_cache_ttl: default_negative_cache_ttl(),
+            max_certificates: default_on_demand_max_certs(),
+            max_concurrent_issuances: default_on_demand_max_concurrent(),
+            rate_limit_per_minute: default_on_demand_rate_per_min(),
+        }
+    }
+}
+
 /// ACME RFC 8555 automated certificate management settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2168,6 +2274,9 @@ pub struct AcmeConfig {
     pub eab_kid: Option<String>,
     /// External Account Binding (EAB) base64url HMAC key.
     pub eab_hmac_key: Option<SecretString>,
+    /// Optional on-demand TLS (`ask` hook) settings (hot-reloadable).
+    #[serde(default)]
+    pub on_demand: Option<OnDemandTlsConfig>,
 }
 
 impl Default for AcmeConfig {
@@ -2185,6 +2294,7 @@ impl Default for AcmeConfig {
             custom_ca_pem: None,
             eab_kid: None,
             eab_hmac_key: None,
+            on_demand: None,
         }
     }
 }
@@ -3922,6 +4032,111 @@ fn validate_tls_and_acme(tls: &TlsConfig, acme: &AcmeConfig, issues: &mut Vec<Va
             ));
         }
     }
+
+    validate_on_demand(tls, acme, issues);
+}
+
+fn validate_on_demand(tls: &TlsConfig, acme: &AcmeConfig, issues: &mut Vec<ValidationIssue>) {
+    if let Some(od) = &acme.on_demand
+        && od.enabled
+    {
+        if !(acme.enabled || tls.dev_ca.enabled) {
+            issues.push(ValidationIssue::new(
+                "acme.on_demand",
+                "on-demand TLS requires acme.enabled or tls.dev_ca.enabled",
+            ));
+        }
+        let has_ask = od.ask_url.as_ref().is_some_and(|u| !u.trim().is_empty());
+        if !has_ask && od.allowed_domain_suffixes.is_empty() {
+            issues.push(ValidationIssue::new(
+                "acme.on_demand",
+                "on-demand TLS requires ask_url or non-empty allowed_domain_suffixes (unbounded issuance is not allowed)",
+            ));
+        }
+        if let Some(url) = &od.ask_url {
+            let uri_ok = !url.trim().is_empty()
+                && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+                && url.parse::<http::Uri>().is_ok_and(|uri| {
+                    let scheme_ok = match uri.scheme_str() {
+                        Some("https") => true,
+                        Some("http") => od.allow_insecure_http,
+                        _ => false,
+                    };
+                    scheme_ok && uri.authority().is_some()
+                });
+            if !uri_ok {
+                issues.push(ValidationIssue::new(
+                    "acme.on_demand.ask_url",
+                    if od.allow_insecure_http {
+                        "requires an absolute http:// or https:// URL without whitespace"
+                    } else {
+                        "requires an absolute https:// URL without whitespace (set allow_insecure_http = true to allow http://)"
+                    },
+                ));
+            }
+        }
+        for (idx, suffix) in od.allowed_domain_suffixes.iter().enumerate() {
+            if !is_valid_on_demand_suffix(suffix) {
+                issues.push(ValidationIssue::new(
+                    format!("acme.on_demand.allowed_domain_suffixes[{idx}]"),
+                    "must be a hostname or leading-dot suffix using only [A-Za-z0-9.-], no '*', '..', whitespace or empty labels",
+                ));
+            }
+        }
+        for (field, value) in [
+            ("ask_timeout", od.ask_timeout.0),
+            ("issuance_timeout", od.issuance_timeout.0),
+            ("negative_cache_ttl", od.negative_cache_ttl.0),
+        ] {
+            if value.is_zero() {
+                issues.push(ValidationIssue::new(
+                    format!("acme.on_demand.{field}"),
+                    format!("{field} must be > 0"),
+                ));
+            }
+        }
+        if od.max_certificates == 0 {
+            issues.push(ValidationIssue::new(
+                "acme.on_demand.max_certificates",
+                "max_certificates must be > 0",
+            ));
+        }
+        if od.max_concurrent_issuances == 0 {
+            issues.push(ValidationIssue::new(
+                "acme.on_demand.max_concurrent_issuances",
+                "max_concurrent_issuances must be > 0",
+            ));
+        }
+        if od.rate_limit_per_minute == 0 {
+            issues.push(ValidationIssue::new(
+                "acme.on_demand.rate_limit_per_minute",
+                "rate_limit_per_minute must be > 0",
+            ));
+        }
+    }
+}
+
+/// Checks an on-demand allowed-domain entry: exact hostname or leading-dot
+/// suffix over `[A-Za-z0-9.-]`, no `*`, `..`, whitespace/NUL/control, empty
+/// labels, or labels starting/ending with `-`.
+#[must_use]
+pub fn is_valid_on_demand_suffix(entry: &str) -> bool {
+    if entry.is_empty()
+        || entry.len() > 253
+        || entry.contains("..")
+        || entry
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+    {
+        return false;
+    }
+    let body = entry.strip_prefix('.').unwrap_or(entry);
+    if body.is_empty() || body.starts_with('.') || body.ends_with('.') || body.ends_with('-') {
+        return false;
+    }
+    body.split('.').all(|label| {
+        !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
+    })
 }
 
 /// Checks whether `name` is a valid, path-safe IP list identifier (`[A-Za-z0-9._-]+`, 1..=64 chars, no `..`).
