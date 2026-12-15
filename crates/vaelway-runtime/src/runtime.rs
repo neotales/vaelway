@@ -137,8 +137,12 @@ impl fmt::Debug for RunningVaelway {
 
 impl VaelwayRuntime {
     /// Loads configuration, wires all subsystems, and returns only after all sockets are bound.
-    #[allow(deprecated, clippy::too_many_lines)]
     pub async fn start(opts: RuntimeOptions) -> Result<RunningVaelway, VaelwayError> {
+        Box::pin(Self::start_inner(opts)).await
+    }
+
+    #[allow(deprecated, clippy::too_many_lines)]
+    async fn start_inner(opts: RuntimeOptions) -> Result<RunningVaelway, VaelwayError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let metrics = install_prometheus_recorder();
         metrics::counter!("vaelway_config_reloads_total").increment(0);

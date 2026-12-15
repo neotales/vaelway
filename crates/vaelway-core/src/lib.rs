@@ -3,6 +3,8 @@
 
 pub mod config;
 pub mod error;
+pub mod ip_lists;
+pub mod ip_matcher;
 pub mod schema;
 pub mod snapshot;
 pub mod traits;
@@ -26,9 +28,9 @@ mod tests {
 
     use crate::config::{
         AcmeConfig, AdminConfig, AutoRollbackConfig, DashboardConfig, DockerProviderConfig,
-        GlobalSecurityConfig, HttpRouteConfig, ListenerConfig, ListenerProtocol,
-        ObservabilityConfig, ServiceConfig, SlotConfig, TcpServiceConfig, TlsConfig,
-        UpstreamConfig, VaelwayConfig, normalize_http_path,
+        GlobalSecurityConfig, HttpRouteConfig, IpFilterConfig, IpListConfig, ListenerConfig,
+        ListenerProtocol, ObservabilityConfig, ServiceConfig, SlotConfig, TcpServiceConfig,
+        TlsConfig, TrustedProxyAuthConfig, UpstreamConfig, VaelwayConfig, normalize_http_path,
     };
     use crate::error::VaelwayError;
     use crate::schema::vaelway_config_json_schema;
@@ -359,7 +361,7 @@ mod tests {
         }
 
         let defs = schema["$defs"].as_object().unwrap();
-        let struct_checks: [(&str, serde_json::Value); 11] = [
+        let struct_checks: [(&str, serde_json::Value); 13] = [
             (
                 "ListenerConfig",
                 serde_json::to_value(ListenerConfig::default()).unwrap(),
@@ -404,6 +406,14 @@ mod tests {
                 "GlobalSecurityConfig",
                 serde_json::to_value(GlobalSecurityConfig::default()).unwrap(),
             ),
+            (
+                "IpFilterConfig",
+                serde_json::to_value(IpFilterConfig::default()).unwrap(),
+            ),
+            (
+                "TrustedProxyAuthConfig",
+                serde_json::to_value(TrustedProxyAuthConfig::default()).unwrap(),
+            ),
         ];
 
         for (def_name, sample) in struct_checks {
@@ -417,5 +427,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ip_lists_validation_references_and_secrets_work() {
+        let mut cfg = minimal_valid_config();
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_owned(),
+            SecretString::new("Bearer ${FEED_TOKEN}"),
+        );
+        cfg.ip_lists.insert(
+            "remote_feed".to_owned(),
+            IpListConfig::Http {
+                url: "https://lists.example.org/ips.txt".to_owned(),
+                interval: ConfigDuration::from_secs(900),
+                timeout: ConfigDuration::from_secs(30),
+                headers,
+                allow_insecure_http: false,
+                allow_private_ips: false,
+                max_bytes: ConfigByteSize::from_bytes(8 * 1024 * 1024),
+                max_entries: 1000,
+                min_entries: 1,
+                max_stale: ConfigDuration::from_secs(86_400),
+                allow_catch_all: false,
+            },
+        );
+        cfg.security.trusted_proxies_lists = vec!["remote_feed".to_owned()];
+        cfg.security.ip_filter = Some(IpFilterConfig {
+            deny_lists: vec!["remote_feed".to_owned()],
+            ..IpFilterConfig::default()
+        });
+        cfg.admin.trusted_proxy = Some(TrustedProxyAuthConfig {
+            enabled: true,
+            trusted_lists: vec!["remote_feed".to_owned()],
+            ..TrustedProxyAuthConfig::default()
+        });
+
+        cfg.resolve_secret_env_vars(|k| (k == "FEED_TOKEN").then(|| "secret-val".to_owned()))
+            .unwrap();
+        assert!(cfg.validate().is_ok());
+
+        // Redact & preserve roundtrip
+        let redacted_json = cfg.redacted_json();
+        assert_eq!(
+            redacted_json["ip_lists"]["remote_feed"]["headers"]["Authorization"],
+            "[REDACTED]"
+        );
+        let mut restored: VaelwayConfig = serde_json::from_value(redacted_json).unwrap();
+        assert!(restored.validate().is_err());
+        restored.preserve_redacted_secrets_from(&cfg);
+        assert!(restored.validate().is_ok());
+
+        // Reject unsafe list name, undefined reference, insecure http URL, inline /0
+        let mut bad = cfg.clone();
+        bad.ip_lists.insert(
+            "../bad".to_owned(),
+            IpListConfig::Inline {
+                cidrs: vec!["0.0.0.0/0".parse().unwrap()],
+                allow_catch_all: false,
+            },
+        );
+        bad.ip_lists.insert(
+            "http_plain".to_owned(),
+            IpListConfig::Http {
+                url: "http://lists.example.org/plain.txt".to_owned(),
+                interval: ConfigDuration::from_secs(60),
+                timeout: ConfigDuration::from_secs(10),
+                headers: BTreeMap::new(),
+                allow_insecure_http: false,
+                allow_private_ips: false,
+                max_bytes: ConfigByteSize::from_bytes(1024),
+                max_entries: 10,
+                min_entries: 20,
+                max_stale: ConfigDuration::from_secs(60),
+                allow_catch_all: false,
+            },
+        );
+        bad.routes.get_mut("api_route").unwrap().ip_filter = Some(IpFilterConfig {
+            allow_lists: vec!["missing_list".to_owned()],
+            ..IpFilterConfig::default()
+        });
+        let issues = bad.validate().expect_err("expected validation errors");
+        assert!(issues.iter().any(|i| i.path == "ip_lists.../bad"));
+        assert!(issues.iter().any(|i| i.path == "ip_lists.../bad.cidrs"));
+        assert!(issues.iter().any(|i| i.path == "ip_lists.http_plain.url"));
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "ip_lists.http_plain.min_entries")
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "routes.api_route.ip_filter.allow_lists[0]")
+        );
     }
 }

@@ -125,6 +125,7 @@ async fn cidr_rate_limit_and_body_limit() {
     config.routes.get_mut("app").unwrap().ip_filter = Some(IpFilterConfig {
         allow: vec![],
         deny: vec!["127.0.0.0/8".parse().unwrap()],
+        ..IpFilterConfig::default()
     });
     let proxy = common::Running::new(config.clone()).await;
     let client = reqwest::Client::new();

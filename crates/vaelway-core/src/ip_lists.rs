@@ -1,0 +1,694 @@
+//! Lock-free runtime registry for named IP allow/deny lists (`Inline`, `File`, `Http`, `Api`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, RwLock};
+
+use arc_swap::ArcSwap;
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+
+use crate::config::IpFilterConfig;
+use crate::error::VaelwayError;
+use crate::ip_matcher::{CompiledIpList, ip_matches_net, normalize_ip_net};
+
+/// Origin kind of a named IP list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpListSourceKind {
+    /// Static inline CIDRs from configuration.
+    Inline,
+    /// Local text or JSON CIDR file watched/polled on disk.
+    File,
+    /// Remote HTTP/HTTPS feed with last-known-good persistence.
+    Http,
+    /// Dynamic operator-managed bans via the Admin REST API.
+    Api,
+}
+
+/// Control-plane status summary for a single named IP list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpListStatus {
+    /// Configured list name.
+    pub name: String,
+    /// Feed source kind.
+    pub source: IpListSourceKind,
+    /// Number of active CIDR entries in the list.
+    pub entries: usize,
+    /// Number of coalesced IPv4/IPv6 intervals in the compiled matcher.
+    pub coalesced_ranges: usize,
+    /// Whether the list is stale (e.g., remote refresh failed past `max_stale`).
+    pub stale: bool,
+    /// Unix epoch seconds of the most recent refresh/sync check.
+    pub last_checked_at: Option<i64>,
+    /// Unix epoch seconds of the most recent content update.
+    pub last_updated_at: Option<i64>,
+    /// Last observed HTTP `ETag` header.
+    pub etag: Option<String>,
+    /// Last refresh/validation error, if any.
+    pub last_error: Option<String>,
+}
+
+/// Single entry inside a named IP list (used for API bans and entry inspection).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiIpEntry {
+    /// Canonicalized CIDR entry.
+    pub cidr: IpNet,
+    /// Unix epoch seconds when this entry was added or updated.
+    pub added_at: i64,
+    /// Optional Unix epoch seconds when this entry expires.
+    pub expires_at: Option<i64>,
+    /// Optional operator reason or note.
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct IpListMeta {
+    source: IpListSourceKind,
+    max_entries: usize,
+    allow_catch_all: bool,
+    stale: bool,
+    last_checked_at: Option<i64>,
+    last_updated_at: Option<i64>,
+    etag: Option<String>,
+    last_error: Option<String>,
+    raw_cidrs: Vec<IpNet>,
+    api_entries: BTreeMap<IpNet, ApiIpEntry>,
+}
+
+/// Thread-safe handle to a single named IP list and its lock-free [`CompiledIpList`].
+pub struct IpListHandle {
+    name: String,
+    compiled: ArcSwap<CompiledIpList>,
+    meta: RwLock<IpListMeta>,
+}
+
+impl fmt::Debug for IpListHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let compiled = self.compiled.load();
+        f.debug_struct("IpListHandle")
+            .field("name", &self.name)
+            .field("entries", &compiled.len_cidrs())
+            .field("coalesced_ranges", &compiled.len_ranges())
+            .finish_non_exhaustive()
+    }
+}
+
+impl IpListHandle {
+    fn new(
+        name: String,
+        source: IpListSourceKind,
+        max_entries: usize,
+        allow_catch_all: bool,
+    ) -> Self {
+        Self {
+            name,
+            compiled: ArcSwap::from_pointee(CompiledIpList::default()),
+            meta: RwLock::new(IpListMeta {
+                source,
+                max_entries,
+                allow_catch_all,
+                stale: false,
+                last_checked_at: None,
+                last_updated_at: None,
+                etag: None,
+                last_error: None,
+                raw_cidrs: Vec::new(),
+                api_entries: BTreeMap::new(),
+            }),
+        }
+    }
+
+    /// Returns the list name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Tests whether `ip` is matched by the currently active compiled list.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.compiled.load().contains(ip)
+    }
+
+    /// Loads an immutable snapshot guard of the current [`CompiledIpList`].
+    pub fn compiled(&self) -> Arc<CompiledIpList> {
+        self.compiled.load_full()
+    }
+
+    /// Returns a point-in-time [`IpListStatus`] for this list.
+    pub fn status(&self) -> IpListStatus {
+        let compiled = self.compiled.load();
+        let meta = self
+            .meta
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        IpListStatus {
+            name: self.name.clone(),
+            source: meta.source,
+            entries: compiled.len_cidrs(),
+            coalesced_ranges: compiled.len_ranges(),
+            stale: meta.stale,
+            last_checked_at: meta.last_checked_at,
+            last_updated_at: meta.last_updated_at,
+            etag: meta.etag.clone(),
+            last_error: meta.last_error.clone(),
+        }
+    }
+
+    /// Returns `(total_entries, page)` for paginated entry inspection.
+    pub fn entries(&self, offset: usize, limit: usize) -> (usize, Vec<ApiIpEntry>) {
+        let meta = self
+            .meta
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if meta.source == IpListSourceKind::Api {
+            let total = meta.api_entries.len();
+            let items = meta
+                .api_entries
+                .values()
+                .skip(offset)
+                .take(limit)
+                .cloned()
+                .collect();
+            (total, items)
+        } else {
+            let total = meta.raw_cidrs.len();
+            let added_at = meta.last_updated_at.unwrap_or(0);
+            let items = meta
+                .raw_cidrs
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|&cidr| ApiIpEntry {
+                    cidr,
+                    added_at,
+                    expires_at: None,
+                    reason: None,
+                })
+                .collect();
+            (total, items)
+        }
+    }
+}
+
+/// Shared lock-free registry of named IP lists owned by the runtime/proxy and queried on L7/L4/admin paths.
+pub struct IpListRegistry {
+    lists: ArcSwap<BTreeMap<String, Arc<IpListHandle>>>,
+    write_lock: Mutex<()>,
+}
+
+impl Default for IpListRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for IpListRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.lists.load().len();
+        f.debug_struct("IpListRegistry")
+            .field("list_count", &count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl IpListRegistry {
+    /// Creates an empty [`IpListRegistry`].
+    pub fn new() -> Self {
+        Self {
+            lists: ArcSwap::from_pointee(BTreeMap::new()),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    /// Returns `true` if named list `name` exists and contains `ip`.
+    pub fn contains_in_list(&self, name: &str, ip: IpAddr) -> bool {
+        self.lists
+            .load()
+            .get(name)
+            .is_some_and(|handle| handle.contains(ip))
+    }
+
+    /// Returns `true` if `ip` matches any of the named lists in `lists`.
+    pub fn matches_any_list(&self, lists: &[String], ip: IpAddr) -> bool {
+        if lists.is_empty() {
+            return false;
+        }
+        let map = self.lists.load();
+        lists
+            .iter()
+            .any(|name| map.get(name).is_some_and(|handle| handle.contains(ip)))
+    }
+
+    /// Evaluates an [`IpFilterConfig`] with deny-first semantics.
+    ///
+    /// Returns `Some(reason_or_list)` when `ip` is denied, or `None` when allowed.
+    /// Evaluation order:
+    /// 1. `filter.deny` (returns `Some("deny")`)
+    /// 2. `filter.deny_lists` (returns `Some(list_name)`)
+    /// 3. `filter.allow` + `filter.allow_lists` if either is non-empty (returns `Some("allow")` if unmatched)
+    pub fn matches_filter(&self, filter: &IpFilterConfig, ip: IpAddr) -> Option<String> {
+        if filter.deny.iter().any(|net| ip_matches_net(net, ip)) {
+            return Some("deny".to_owned());
+        }
+
+        let map = if filter.deny_lists.is_empty() && filter.allow_lists.is_empty() {
+            None
+        } else {
+            Some(self.lists.load())
+        };
+
+        if let Some(ref map) = map {
+            for name in &filter.deny_lists {
+                if map.get(name).is_some_and(|handle| handle.contains(ip)) {
+                    return Some(name.clone());
+                }
+            }
+        }
+
+        if !filter.allow.is_empty() || !filter.allow_lists.is_empty() {
+            let in_inline = filter.allow.iter().any(|net| ip_matches_net(net, ip));
+            let in_named = map.as_ref().is_some_and(|map| {
+                filter
+                    .allow_lists
+                    .iter()
+                    .any(|name| map.get(name).is_some_and(|handle| handle.contains(ip)))
+            });
+            if !in_inline && !in_named {
+                return Some("allow".to_owned());
+            }
+        }
+
+        None
+    }
+
+    /// Registers or updates metadata for a named IP list.
+    ///
+    /// If `name` already exists with the same `source`, its existing compiled matcher, entries,
+    /// and sync timestamps are preserved across configuration reloads.
+    pub fn upsert_list(
+        &self,
+        name: &str,
+        source: IpListSourceKind,
+        max_entries: usize,
+        allow_catch_all: bool,
+    ) -> Arc<IpListHandle> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.lists.load();
+        if let Some(existing) = current.get(name) {
+            let mut meta = existing
+                .meta
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if meta.source == source {
+                meta.max_entries = max_entries;
+                meta.allow_catch_all = allow_catch_all;
+                return Arc::clone(existing);
+            }
+        }
+
+        let handle = Arc::new(IpListHandle::new(
+            name.to_owned(),
+            source,
+            max_entries,
+            allow_catch_all,
+        ));
+        let mut next = (**current).clone();
+        next.insert(name.to_owned(), Arc::clone(&handle));
+        self.lists.store(Arc::new(next));
+        handle
+    }
+
+    /// Replaces the compiled matcher for `name` after enforcing entry and catch-all guardrails.
+    pub fn update_compiled(
+        &self,
+        name: &str,
+        cidrs: &[IpNet],
+        etag: Option<String>,
+        updated_at: i64,
+    ) -> Result<(), VaelwayError> {
+        let map = self.lists.load();
+        let handle = map
+            .get(name)
+            .ok_or_else(|| VaelwayError::NotFound(format!("ip_list '{name}'")))?;
+
+        let mut meta = handle
+            .meta
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if cidrs.len() > meta.max_entries {
+            return Err(VaelwayError::Config(format!(
+                "ip_list '{name}' exceeds max_entries ({} > {})",
+                cidrs.len(),
+                meta.max_entries
+            )));
+        }
+        if !meta.allow_catch_all && cidrs.iter().any(|net| net.prefix_len() == 0) {
+            return Err(VaelwayError::Config(format!(
+                "ip_list '{name}' contains catch-all /0 CIDR without allow_catch_all = true"
+            )));
+        }
+
+        let compiled = CompiledIpList::new(cidrs);
+        handle.compiled.store(Arc::new(compiled));
+        meta.raw_cidrs = cidrs.to_vec();
+        meta.etag = etag;
+        meta.last_updated_at = Some(updated_at);
+        meta.last_checked_at = Some(updated_at);
+        meta.stale = false;
+        meta.last_error = None;
+        Ok(())
+    }
+
+    /// Records a sync/refresh error on `name` while preserving the existing compiled matcher.
+    pub fn mark_error(&self, name: &str, error: impl Into<String>, checked_at: i64, stale: bool) {
+        let map = self.lists.load();
+        if let Some(handle) = map.get(name) {
+            let mut meta = handle
+                .meta
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            meta.last_checked_at = Some(checked_at);
+            meta.last_error = Some(error.into());
+            meta.stale = stale;
+        }
+    }
+
+    /// Records a successful conditional check (such as HTTP `304 Not Modified`), clearing
+    /// staleness and error state without recompiling.
+    pub fn mark_checked(&self, name: &str, checked_at: i64, etag: Option<String>) {
+        let map = self.lists.load();
+        if let Some(handle) = map.get(name) {
+            let mut meta = handle
+                .meta
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            meta.last_checked_at = Some(checked_at);
+            meta.stale = false;
+            meta.last_error = None;
+            if etag.is_some() {
+                meta.etag = etag;
+            }
+        }
+    }
+
+    /// Removes any lists not present in `active_names`.
+    pub fn remove_missing(&self, active_names: &BTreeSet<String>) {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.lists.load();
+        if current.keys().all(|name| active_names.contains(name)) {
+            return;
+        }
+        let mut next = (**current).clone();
+        next.retain(|name, _| active_names.contains(name));
+        self.lists.store(Arc::new(next));
+    }
+
+    /// Returns status summaries for all registered lists in name order.
+    pub fn statuses(&self) -> Vec<IpListStatus> {
+        self.lists
+            .load()
+            .values()
+            .map(|handle| handle.status())
+            .collect()
+    }
+
+    /// Returns the status summary for `name`, if registered.
+    pub fn status(&self, name: &str) -> Option<IpListStatus> {
+        self.lists.load().get(name).map(|handle| handle.status())
+    }
+
+    /// Returns paginated entries for `name`, or `None` if `name` is not registered.
+    pub fn entries(
+        &self,
+        name: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Option<(usize, Vec<ApiIpEntry>)> {
+        self.lists
+            .load()
+            .get(name)
+            .map(|handle| handle.entries(offset, limit))
+    }
+
+    /// Inserts or replaces an entry in an `Api` IP list and atomically swaps the compiled matcher.
+    pub fn add_api_entry(&self, name: &str, mut entry: ApiIpEntry) -> Result<(), VaelwayError> {
+        let map = self.lists.load();
+        let handle = map
+            .get(name)
+            .ok_or_else(|| VaelwayError::NotFound(format!("ip_list '{name}'")))?;
+
+        let mut meta = handle
+            .meta
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if meta.source != IpListSourceKind::Api {
+            return Err(VaelwayError::Conflict(format!(
+                "ip_list '{name}' has source {:?}, expected api",
+                meta.source
+            )));
+        }
+
+        entry.cidr = normalize_ip_net(entry.cidr);
+        if entry.cidr.prefix_len() == 0 && !meta.allow_catch_all {
+            return Err(VaelwayError::Config(format!(
+                "ip_list '{name}' rejects catch-all /0 CIDR without allow_catch_all = true"
+            )));
+        }
+
+        if !meta.api_entries.contains_key(&entry.cidr) && meta.api_entries.len() >= meta.max_entries
+        {
+            return Err(VaelwayError::Conflict(format!(
+                "ip_list '{name}' reached max_entries ({})",
+                meta.max_entries
+            )));
+        }
+
+        let updated_at = entry.added_at;
+        meta.api_entries.insert(entry.cidr, entry);
+        let cidrs: Vec<IpNet> = meta.api_entries.keys().copied().collect();
+        let compiled = CompiledIpList::new(&cidrs);
+        handle.compiled.store(Arc::new(compiled));
+        meta.last_updated_at = Some(updated_at);
+        meta.last_checked_at = Some(updated_at);
+        meta.stale = false;
+        meta.last_error = None;
+        Ok(())
+    }
+
+    /// Removes `cidr` from an `Api` IP list and recompiles if present.
+    pub fn remove_api_entry(&self, name: &str, cidr: IpNet) -> Result<bool, VaelwayError> {
+        let map = self.lists.load();
+        let handle = map
+            .get(name)
+            .ok_or_else(|| VaelwayError::NotFound(format!("ip_list '{name}'")))?;
+
+        let mut meta = handle
+            .meta
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if meta.source != IpListSourceKind::Api {
+            return Err(VaelwayError::Conflict(format!(
+                "ip_list '{name}' has source {:?}, expected api",
+                meta.source
+            )));
+        }
+
+        let canonical = normalize_ip_net(cidr);
+        let removed = meta.api_entries.remove(&canonical).is_some();
+        if removed {
+            let cidrs: Vec<IpNet> = meta.api_entries.keys().copied().collect();
+            handle.compiled.store(Arc::new(CompiledIpList::new(&cidrs)));
+        }
+        Ok(removed)
+    }
+
+    /// Removes expired entries (`expires_at <= now_unix`) across all `Api` lists and recompiles
+    /// modified lists. Returns the names of lists from which at least one entry was pruned.
+    pub fn prune_expired_api_entries(&self, now_unix: i64) -> Vec<String> {
+        let map = self.lists.load();
+        let mut pruned_lists = Vec::new();
+
+        for (name, handle) in map.iter() {
+            let mut meta = handle
+                .meta
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if meta.source != IpListSourceKind::Api {
+                continue;
+            }
+            let before = meta.api_entries.len();
+            meta.api_entries
+                .retain(|_, entry| entry.expires_at.is_none_or(|exp| exp > now_unix));
+            if meta.api_entries.len() != before {
+                let cidrs: Vec<IpNet> = meta.api_entries.keys().copied().collect();
+                handle.compiled.store(Arc::new(CompiledIpList::new(&cidrs)));
+                meta.last_updated_at = Some(now_unix);
+                pruned_lists.push(name.clone());
+            }
+        }
+
+        pruned_lists
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deny_first_filter_evaluation_and_canonical_matching() {
+        let reg = IpListRegistry::new();
+        reg.upsert_list("allow_feed", IpListSourceKind::Inline, 100, false);
+        reg.upsert_list("deny_feed", IpListSourceKind::Inline, 100, false);
+
+        reg.update_compiled(
+            "allow_feed",
+            &[
+                "10.0.0.0/8".parse().unwrap(),
+                "192.0.2.0/24".parse().unwrap(),
+            ],
+            None,
+            100,
+        )
+        .unwrap();
+        reg.update_compiled("deny_feed", &["192.0.2.50/32".parse().unwrap()], None, 100)
+            .unwrap();
+
+        let filter = IpFilterConfig {
+            allow: vec!["203.0.113.0/24".parse().unwrap()],
+            deny: vec!["10.1.2.3/32".parse().unwrap()],
+            allow_lists: vec!["allow_feed".to_owned()],
+            deny_lists: vec!["deny_feed".to_owned()],
+        };
+
+        // Inline deny beats inline/named allow
+        assert_eq!(
+            reg.matches_filter(&filter, "10.1.2.3".parse().unwrap())
+                .as_deref(),
+            Some("deny")
+        );
+        // Named deny list beats named allow list (even via IPv4-mapped IPv6)
+        assert_eq!(
+            reg.matches_filter(&filter, "::ffff:192.0.2.50".parse().unwrap())
+                .as_deref(),
+            Some("deny_feed")
+        );
+        // Allowed via allow_feed
+        assert_eq!(
+            reg.matches_filter(&filter, "192.0.2.51".parse().unwrap()),
+            None
+        );
+        // Allowed via inline allow
+        assert_eq!(
+            reg.matches_filter(&filter, "203.0.113.9".parse().unwrap()),
+            None
+        );
+        // Unmatched when allow/allow_lists non-empty -> denied
+        assert_eq!(
+            reg.matches_filter(&filter, "198.51.100.1".parse().unwrap())
+                .as_deref(),
+            Some("allow")
+        );
+    }
+
+    #[test]
+    fn api_entries_lifecycle_pagination_and_pruning() {
+        let reg = IpListRegistry::new();
+        reg.upsert_list("bans", IpListSourceKind::Api, 2, false);
+
+        reg.add_api_entry(
+            "bans",
+            ApiIpEntry {
+                cidr: "::ffff:198.51.100.10/128".parse().unwrap(),
+                added_at: 100,
+                expires_at: Some(200),
+                reason: Some("brute force".to_owned()),
+            },
+        )
+        .unwrap();
+        reg.add_api_entry(
+            "bans",
+            ApiIpEntry {
+                cidr: "203.0.113.0/24".parse().unwrap(),
+                added_at: 110,
+                expires_at: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+
+        assert!(reg.contains_in_list("bans", "198.51.100.10".parse().unwrap()));
+        assert!(reg.contains_in_list("bans", "203.0.113.42".parse().unwrap()));
+
+        // Exceeds max_entries = 2
+        assert!(
+            reg.add_api_entry(
+                "bans",
+                ApiIpEntry {
+                    cidr: "192.0.2.1/32".parse().unwrap(),
+                    added_at: 120,
+                    expires_at: None,
+                    reason: None,
+                },
+            )
+            .is_err()
+        );
+
+        let (total, page) = reg.entries("bans", 1, 1).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(page.len(), 1);
+
+        // Prune expired at t=200
+        let pruned = reg.prune_expired_api_entries(200);
+        assert_eq!(pruned, vec!["bans"]);
+        assert!(!reg.contains_in_list("bans", "198.51.100.10".parse().unwrap()));
+        assert!(reg.contains_in_list("bans", "203.0.113.42".parse().unwrap()));
+
+        assert!(
+            reg.remove_api_entry("bans", "203.0.113.0/24".parse().unwrap())
+                .unwrap()
+        );
+        assert!(!reg.contains_in_list("bans", "203.0.113.42".parse().unwrap()));
+    }
+
+    #[test]
+    fn error_and_checked_updates_and_remove_missing() {
+        let reg = IpListRegistry::new();
+        reg.upsert_list("feed", IpListSourceKind::Http, 10, false);
+        reg.update_compiled(
+            "feed",
+            &["192.0.2.0/24".parse().unwrap()],
+            Some("\"v1\"".to_owned()),
+            1000,
+        )
+        .unwrap();
+
+        reg.mark_error("feed", "timeout", 1010, true);
+        let st = reg.status("feed").unwrap();
+        assert!(st.stale);
+        assert_eq!(st.last_error.as_deref(), Some("timeout"));
+        assert!(reg.contains_in_list("feed", "192.0.2.5".parse().unwrap()));
+
+        reg.mark_checked("feed", 1020, Some("\"v2\"".to_owned()));
+        let st = reg.status("feed").unwrap();
+        assert!(!st.stale);
+        assert_eq!(st.last_error, None);
+        assert_eq!(st.etag.as_deref(), Some("\"v2\""));
+
+        reg.upsert_list("other", IpListSourceKind::Inline, 10, false);
+        assert_eq!(reg.statuses().len(), 2);
+
+        let keep = BTreeSet::from(["feed".to_owned()]);
+        reg.remove_missing(&keep);
+        assert_eq!(reg.statuses().len(), 1);
+        assert!(reg.status("other").is_none());
+    }
+}

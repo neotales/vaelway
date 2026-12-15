@@ -29,6 +29,12 @@ pub struct RuntimeSnapshot {
     pub config: VaelwayConfig,
     /// Trusted downstream proxy CIDRs whose forwarding headers are honored.
     pub trusted_proxies: Vec<IpNet>,
+    /// Named IP lists whose entries are treated as trusted downstream proxies.
+    pub trusted_proxies_lists: Vec<String>,
+    /// Global edge IP allow/deny filter.
+    pub global_ip_filter: Option<IpFilterConfig>,
+    /// Evaluate `global_ip_filter` using forwarded client IP when behind a trusted proxy.
+    pub ip_filter_use_forwarded_ip: bool,
     /// Compiled network listeners.
     pub listeners: Vec<CompiledListener>,
     /// Compiled L7 host buckets (`exact`, `wildcards`, `fallback`).
@@ -61,6 +67,9 @@ impl RuntimeSnapshot {
             generation,
             built_at: OffsetDateTime::now_utc(),
             trusted_proxies: config.security.trusted_proxies.clone(),
+            trusted_proxies_lists: config.security.trusted_proxies_lists.clone(),
+            global_ip_filter: config.security.ip_filter.clone(),
+            ip_filter_use_forwarded_ip: config.security.ip_filter_use_forwarded_ip,
             config,
             listeners,
             http_hosts,
@@ -244,6 +253,8 @@ pub struct CompiledTcpService {
     pub require_tls: bool,
     /// Optional TCP connect health probe settings.
     pub health_check: Option<TcpHealthCheckConfig>,
+    /// Optional client CIDR/named-list allow/deny filter evaluated pre-TLS.
+    pub ip_filter: Option<IpFilterConfig>,
     /// TCP connect timeout.
     pub connect_timeout: Duration,
     /// Idle connection timeout.
@@ -506,6 +517,7 @@ fn compile_tcp_services(config: &VaelwayConfig) -> BTreeMap<String, CompiledTcpS
                     upstream_tls: tcp.upstream_tls.clone(),
                     require_tls: tcp.require_tls,
                     health_check: tcp.health_check.clone(),
+                    ip_filter: tcp.ip_filter.clone(),
                     connect_timeout: tcp.connect_timeout.as_duration(),
                     idle_timeout: tcp.idle_timeout.as_duration(),
                 },

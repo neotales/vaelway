@@ -11,6 +11,7 @@ description = "Core types, configuration model, validation, runtime snapshots, a
 workspace = true
 
 [dependencies]
+arc-swap.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 http.workspace = true

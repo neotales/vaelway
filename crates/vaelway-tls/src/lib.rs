@@ -3,6 +3,7 @@
 pub mod acme;
 pub mod dev_ca;
 pub mod dns;
+pub mod http_client;
 pub mod resolver;
 pub mod store;
 

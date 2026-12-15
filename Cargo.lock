@@ -3221,6 +3221,7 @@ dependencies = [
 name = "vaelway-core"
 version = "0.0.0-alpha.1"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "bytes",
  "http",

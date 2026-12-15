@@ -42,6 +42,7 @@ pub fn vaelway_config_json_schema() -> Value {
     insert_defs(&mut defs, schema_defs_tcp());
     insert_defs(&mut defs, schema_defs_tls());
     defs.insert("AcmeDnsConfig".into(), schema_dns());
+    defs.insert("IpListConfig".into(), schema_def_ip_list());
     insert_defs(&mut defs, schema_defs_admin_and_observability());
 
     json!({
@@ -98,6 +99,12 @@ pub fn vaelway_config_json_schema() -> Value {
                 "default": {},
                 "description": "Named L4 TCP and protocol-aware TLS services (Postgres, MySQL, Redis, SNI passthrough).",
                 "additionalProperties": { "$ref": "#/$defs/TcpServiceConfig" }
+            },
+            "ip_lists": {
+                "type": "object",
+                "default": {},
+                "description": "Named IP/CIDR allow/deny feeds (inline, file, HTTP pull, or dynamic API bans).",
+                "additionalProperties": { "$ref": "#/$defs/IpListConfig" }
             },
             "tls": { "$ref": "#/$defs/TlsConfig" },
             "acme": { "$ref": "#/$defs/AcmeConfig" },
@@ -395,7 +402,9 @@ fn schema_defs_resilience_and_security() -> Value {
             "additionalProperties": false,
             "properties": {
                 "allow": { "type": "array", "items": { "type": "string" }, "default": [] },
-                "deny": { "type": "array", "items": { "type": "string" }, "default": [] }
+                "deny": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "allow_lists": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "deny_lists": { "type": "array", "items": { "type": "string" }, "default": [] }
             }
         },
         "SecurityHeadersConfig": {
@@ -416,9 +425,76 @@ fn schema_defs_resilience_and_security() -> Value {
             "additionalProperties": false,
             "properties": {
                 "trusted_proxies": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "trusted_proxies_lists": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "ip_filter": { "oneOf": [{ "$ref": "#/$defs/IpFilterConfig" }, { "type": "null" }], "default": null },
+                "ip_filter_use_forwarded_ip": { "type": "boolean", "default": false },
                 "default_max_body_bytes": { "$ref": "#/$defs/ConfigByteSize", "default": "10mb" }
             }
         }
+    })
+}
+
+fn schema_def_ip_list() -> Value {
+    json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["source"],
+                "properties": {
+                    "source": { "const": "inline" },
+                    "cidrs": { "type": "array", "items": { "type": "string" }, "default": [] },
+                    "allow_catch_all": { "type": "boolean", "default": false }
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["source", "path"],
+                "properties": {
+                    "source": { "const": "file" },
+                    "path": { "type": "string" },
+                    "poll_interval": { "$ref": "#/$defs/ConfigDuration", "default": "5s" },
+                    "max_entries": { "type": "integer", "minimum": 1, "default": 250_000 },
+                    "min_entries": { "type": "integer", "minimum": 0, "default": 0 },
+                    "allow_catch_all": { "type": "boolean", "default": false }
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["source", "url"],
+                "properties": {
+                    "source": { "const": "http" },
+                    "url": { "type": "string" },
+                    "interval": { "$ref": "#/$defs/ConfigDuration", "default": "15m" },
+                    "timeout": { "$ref": "#/$defs/ConfigDuration", "default": "30s" },
+                    "headers": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string", "format": "password" },
+                        "default": {}
+                    },
+                    "allow_insecure_http": { "type": "boolean", "default": false },
+                    "allow_private_ips": { "type": "boolean", "default": false },
+                    "max_bytes": { "$ref": "#/$defs/ConfigByteSize", "default": "8mib" },
+                    "max_entries": { "type": "integer", "minimum": 1, "default": 250_000 },
+                    "min_entries": { "type": "integer", "minimum": 0, "default": 0 },
+                    "max_stale": { "$ref": "#/$defs/ConfigDuration", "default": "1d" },
+                    "allow_catch_all": { "type": "boolean", "default": false }
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["source"],
+                "properties": {
+                    "source": { "const": "api" },
+                    "max_entries": { "type": "integer", "minimum": 1, "default": 50_000 },
+                    "default_ttl": { "oneOf": [{ "$ref": "#/$defs/ConfigDuration" }, { "type": "null" }], "default": null },
+                    "allow_catch_all": { "type": "boolean", "default": false }
+                }
+            }
+        ]
     })
 }
 
@@ -440,6 +516,7 @@ fn schema_defs_tcp() -> Value {
                 "upstream_tls": { "$ref": "#/$defs/UpstreamTlsConfig" },
                 "require_tls": { "type": "boolean", "default": true },
                 "health_check": { "oneOf": [{ "$ref": "#/$defs/TcpHealthCheckConfig" }, { "type": "null" }], "default": null },
+                "ip_filter": { "oneOf": [{ "$ref": "#/$defs/IpFilterConfig" }, { "type": "null" }], "default": null },
                 "connect_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "5s" },
                 "idle_timeout": { "$ref": "#/$defs/ConfigDuration", "default": "5m" }
             }
@@ -641,6 +718,7 @@ fn schema_defs_admin_and_observability() -> Value {
             "properties": {
                 "enabled": {"type": "boolean", "default": false},
                 "trusted_cidrs": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Direct peer CIDRs; /0 is forbidden."},
+                "trusted_lists": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Named IP lists of direct trusted proxy peers."},
                 "user_header": {"type": "string", "minLength": 1, "default": "X-Forwarded-User"},
                 "groups_header": {"type": ["string", "null"], "default": null},
                 "required_groups": {"type": "array", "items": {"type": "string"}, "default": []},
@@ -660,6 +738,7 @@ fn schema_defs_admin_and_observability() -> Value {
                 "bind": { "type": "string", "default": "127.0.0.1:9090" },
                 "bearer_tokens": { "type": "array", "items": { "type": "string", "format": "password" }, "default": [] },
                 "jwt": { "oneOf": [{ "$ref": "#/$defs/JwtAuthConfig" }, { "type": "null" }], "default": null },
+                "ip_filter": { "oneOf": [{ "$ref": "#/$defs/IpFilterConfig" }, { "type": "null" }], "default": null },
                 "allow_insecure_no_auth": { "type": "boolean", "default": false },
                 "metrics_path": { "type": "string", "default": "/metrics" },
                 "audit_log_path": { "type": ["string", "null"], "default": null }

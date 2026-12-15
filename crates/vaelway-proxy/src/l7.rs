@@ -1743,6 +1743,7 @@ mod hardening_tests {
             route.ip_filter = Some(vaelway_core::config::IpFilterConfig {
                 allow: if deny { Vec::new() } else { nets.clone() },
                 deny: if deny { nets } else { Vec::new() },
+                ..vaelway_core::config::IpFilterConfig::default()
             });
             cfg.routes.insert("app".into(), route);
             let snapshot = RuntimeSnapshot::compile("test", 1, cfg, &BTreeMap::new()).unwrap();

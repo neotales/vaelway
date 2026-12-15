@@ -1,0 +1,533 @@
+//! SSRF-safe, bounded outbound HTTP/HTTPS client backed by `rustls` + `ring`.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use reqwest::StatusCode;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::{HeaderName, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH};
+use reqwest::redirect::Policy;
+use vaelway_core::VaelwayError;
+use vaelway_core::config::UpstreamTlsConfig;
+use vaelway_core::types::SecretString;
+
+use crate::resolver::build_upstream_tls_config;
+
+/// Security and resource bounds enforced by [`SafeOutboundClient`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboundPolicy {
+    /// Permit cleartext `http://` URLs (default `false`: `https://` only).
+    pub allow_insecure_http: bool,
+    /// Permit loopback, RFC1918, IPv6 ULA, and CGNAT destinations (default `false`).
+    pub allow_private_ips: bool,
+    /// Permit link-local metadata ranges (`169.254.0.0/16`, `fe80::/10`; default `false`).
+    pub allow_link_local: bool,
+    /// TCP connect timeout.
+    pub connect_timeout: Duration,
+    /// Total request timeout.
+    pub request_timeout: Duration,
+    /// Maximum response body size in bytes.
+    pub max_response_bytes: usize,
+}
+
+impl Default for OutboundPolicy {
+    fn default() -> Self {
+        Self {
+            allow_insecure_http: false,
+            allow_private_ips: false,
+            allow_link_local: false,
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(30),
+            max_response_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+/// Conditional bounded GET response from [`SafeOutboundClient::get_bounded`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoundedFetchResponse {
+    /// Server returned `2xx` with a body within `max_response_bytes`.
+    Modified {
+        /// Response body bytes.
+        body: Vec<u8>,
+        /// Optional `ETag` response header.
+        etag: Option<String>,
+        /// Optional `Last-Modified` response header.
+        last_modified: Option<String>,
+    },
+    /// Server returned `304 Not Modified`.
+    NotModified {
+        /// Optional `ETag` response header.
+        etag: Option<String>,
+        /// Optional `Last-Modified` response header.
+        last_modified: Option<String>,
+    },
+}
+
+/// DNS-pinning resolver that validates every resolved address against [`OutboundPolicy`]
+/// before any TCP connection is established.
+#[derive(Clone, Debug)]
+struct SsrfSafeResolver {
+    policy: OutboundPolicy,
+}
+
+impl Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let policy = self.policy.clone();
+        Box::pin(async move {
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?
+                .collect();
+
+            if resolved.is_empty() {
+                return Err("DNS resolution returned no addresses".into());
+            }
+
+            for addr in &resolved {
+                validate_outbound_ip(&policy, addr.ip())
+                    .map_err(|msg| -> Box<dyn std::error::Error + Send + Sync> { msg.into() })?;
+            }
+
+            let iter: Addrs = Box::new(resolved.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Validates a destination IP address (canonicalizing IPv4-mapped IPv6 first) against `policy`.
+pub fn validate_outbound_ip(policy: &OutboundPolicy, ip: IpAddr) -> Result<(), String> {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() || v4.octets()[0] == 0 {
+                return Err(format!("blocked unspecified IPv4 destination {v4}"));
+            }
+            if v4.is_multicast() {
+                return Err(format!("blocked multicast IPv4 destination {v4}"));
+            }
+            if v4.is_broadcast() {
+                return Err(format!("blocked broadcast IPv4 destination {v4}"));
+            }
+            if v4.is_link_local() && !policy.allow_link_local {
+                return Err(format!("blocked link-local IPv4 destination {v4}"));
+            }
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+            if (v4.is_loopback() || v4.is_private() || is_cgnat) && !policy.allow_private_ips {
+                return Err(format!(
+                    "blocked private/loopback/CGNAT IPv4 destination {v4}"
+                ));
+            }
+            Ok(())
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() {
+                return Err(format!("blocked unspecified IPv6 destination {v6}"));
+            }
+            if v6.is_multicast() {
+                return Err(format!("blocked multicast IPv6 destination {v6}"));
+            }
+            if v6.is_unicast_link_local() && !policy.allow_link_local {
+                return Err(format!("blocked link-local IPv6 destination {v6}"));
+            }
+            if (v6.is_loopback() || v6.is_unique_local()) && !policy.allow_private_ips {
+                return Err(format!("blocked loopback/ULA IPv6 destination {v6}"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// SSRF-hardened, redirect-disabled, size-bounded outbound HTTP/HTTPS client.
+#[derive(Clone, Debug)]
+pub struct SafeOutboundClient {
+    client: reqwest::Client,
+    policy: OutboundPolicy,
+}
+
+impl SafeOutboundClient {
+    /// Builds a [`SafeOutboundClient`] enforcing `policy` with `rustls` + `ring`,
+    /// `Policy::none()` redirects, `no_proxy()`, and [`SsrfSafeResolver`].
+    #[allow(deprecated)]
+    pub fn build(policy: OutboundPolicy) -> Result<Self, VaelwayError> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls_cfg = build_upstream_tls_config(&UpstreamTlsConfig::default())?;
+
+        let client = reqwest::Client::builder()
+            .tls_backend_preconfigured((*tls_cfg).clone())
+            .redirect(Policy::none())
+            .no_proxy()
+            .connect_timeout(policy.connect_timeout)
+            .timeout(policy.request_timeout)
+            .dns_resolver(Arc::new(SsrfSafeResolver {
+                policy: policy.clone(),
+            }))
+            .build()
+            .map_err(|err| VaelwayError::Tls(format!("failed to build outbound client: {err}")))?;
+
+        Ok(Self { client, policy })
+    }
+
+    /// Returns the active [`OutboundPolicy`].
+    pub fn policy(&self) -> &OutboundPolicy {
+        &self.policy
+    }
+
+    /// Performs a conditional `GET` to `url`, validating scheme and IP targets before connecting
+    /// and streaming at most `policy.max_response_bytes`.
+    pub async fn get_bounded(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, SecretString>,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> Result<BoundedFetchResponse, VaelwayError> {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|err| VaelwayError::Config(format!("invalid outbound URL: {err}")))?;
+
+        match parsed.scheme() {
+            "https" => {}
+            "http" if self.policy.allow_insecure_http => {}
+            "http" => {
+                return Err(VaelwayError::Config(
+                    "cleartext http:// URL rejected (allow_insecure_http = false)".to_owned(),
+                ));
+            }
+            other => {
+                return Err(VaelwayError::Config(format!(
+                    "unsupported outbound URL scheme '{other}'"
+                )));
+            }
+        }
+
+        // hyper-util bypasses custom Resolve for IP literals, so validate IP literals up front.
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| VaelwayError::Config("outbound URL is missing a host".to_owned()))?;
+        let bare_host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(ip) = bare_host.parse::<IpAddr>() {
+            validate_outbound_ip(&self.policy, ip).map_err(VaelwayError::Config)?;
+        }
+
+        let mut req = self.client.get(parsed);
+        for (name, secret) in headers {
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                VaelwayError::Config(format!("invalid outbound header name '{name}'"))
+            })?;
+            let header_value = HeaderValue::from_str(secret.expose()).map_err(|_| {
+                VaelwayError::Config(format!("invalid header value for outbound header '{name}'"))
+            })?;
+            req = req.header(header_name, header_value);
+        }
+
+        if let Some(etag) = etag {
+            req = req.header(IF_NONE_MATCH, etag);
+        }
+        if let Some(last_modified) = last_modified {
+            req = req.header(IF_MODIFIED_SINCE, last_modified);
+        }
+
+        let mut response = req
+            .send()
+            .await
+            .map_err(|err| VaelwayError::Runtime(format!("outbound HTTP request failed: {err}")))?;
+
+        let resp_etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let resp_last_modified = response
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+
+        let status = response.status();
+        if status == StatusCode::NOT_MODIFIED {
+            return Ok(BoundedFetchResponse::NotModified {
+                etag: resp_etag,
+                last_modified: resp_last_modified,
+            });
+        }
+        if !status.is_success() {
+            return Err(VaelwayError::Runtime(format!(
+                "outbound HTTP request returned status {status}"
+            )));
+        }
+
+        let max_bytes = self.policy.max_response_bytes;
+        if let Some(content_len) = response.content_length()
+            && content_len > u64::try_from(max_bytes).unwrap_or(u64::MAX)
+        {
+            return Err(VaelwayError::Config(format!(
+                "outbound response Content-Length ({content_len} bytes) exceeds limit ({max_bytes} bytes)"
+            )));
+        }
+
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            VaelwayError::Runtime(format!("failed reading outbound response body: {err}"))
+        })? {
+            if body.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(VaelwayError::Config(format!(
+                    "outbound response body exceeds max_response_bytes ({max_bytes})"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        Ok(BoundedFetchResponse::Modified {
+            body,
+            etag: resp_etag,
+            last_modified: resp_last_modified,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode as AxumStatus};
+    use axum::response::{IntoResponse, Redirect};
+    use axum::routing::get;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn spawn_test_server(app: Router) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    }
+
+    #[test]
+    fn ssrf_ip_validation_blocks_metadata_private_and_mapped_addresses() {
+        let strict = OutboundPolicy::default();
+        for blocked in [
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "127.0.0.1",
+            "::1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "fc00::1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "ff02::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                validate_outbound_ip(&strict, ip).is_err(),
+                "{blocked} must be blocked under default policy"
+            );
+        }
+
+        // Public IPs pass
+        assert!(validate_outbound_ip(&strict, "93.184.216.34".parse().unwrap()).is_ok());
+        assert!(validate_outbound_ip(&strict, "2001:db8::1".parse().unwrap()).is_ok());
+
+        // allow_private_ips permits private/loopback, still blocks link-local metadata
+        let private_ok = OutboundPolicy {
+            allow_private_ips: true,
+            ..OutboundPolicy::default()
+        };
+        assert!(validate_outbound_ip(&private_ok, "127.0.0.1".parse().unwrap()).is_ok());
+        assert!(validate_outbound_ip(&private_ok, "10.0.0.1".parse().unwrap()).is_ok());
+        assert!(validate_outbound_ip(&private_ok, "169.254.169.254".parse().unwrap()).is_err());
+        assert!(
+            validate_outbound_ip(&private_ok, "::ffff:169.254.169.254".parse().unwrap()).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_insecure_http_and_ssrf_urls_before_connect() {
+        let strict_client = SafeOutboundClient::build(OutboundPolicy::default()).unwrap();
+
+        let err = strict_client
+            .get_bounded("http://example.com/list.txt", &BTreeMap::new(), None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("allow_insecure_http"));
+
+        let err = strict_client
+            .get_bounded("file:///etc/passwd", &BTreeMap::new(), None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("scheme"));
+
+        let http_public_client = SafeOutboundClient::build(OutboundPolicy {
+            allow_insecure_http: true,
+            ..OutboundPolicy::default()
+        })
+        .unwrap();
+
+        for target in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://127.0.0.1:1/test",
+            "http://10.0.0.1/test",
+        ] {
+            let err = http_public_client
+                .get_bounded(target, &BTreeMap::new(), None, None)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("blocked"),
+                "expected SSRF block for {target}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn handles_200_etag_304_and_no_redirects() {
+        let app = Router::new()
+            .route(
+                "/feed",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some("\"v1\"")
+                    {
+                        return (
+                            AxumStatus::NOT_MODIFIED,
+                            [(axum::http::header::ETAG, "\"v1\"")],
+                            "",
+                        )
+                            .into_response();
+                    }
+                    (
+                        AxumStatus::OK,
+                        [
+                            (axum::http::header::ETAG, "\"v1\""),
+                            (
+                                axum::http::header::LAST_MODIFIED,
+                                "Wed, 21 Oct 2015 07:28:00 GMT",
+                            ),
+                        ],
+                        "192.0.2.0/24\n",
+                    )
+                        .into_response()
+                }),
+            )
+            .route("/redirect", get(|| async { Redirect::temporary("/feed") }));
+
+        let addr = spawn_test_server(app).await;
+        let client = SafeOutboundClient::build(OutboundPolicy {
+            allow_insecure_http: true,
+            allow_private_ips: true,
+            max_response_bytes: 32,
+            ..OutboundPolicy::default()
+        })
+        .unwrap();
+
+        let res = client
+            .get_bounded(&format!("http://{addr}/feed"), &BTreeMap::new(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            BoundedFetchResponse::Modified {
+                body: b"192.0.2.0/24\n".to_vec(),
+                etag: Some("\"v1\"".to_owned()),
+                last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_owned()),
+            }
+        );
+
+        let res = client
+            .get_bounded(
+                &format!("http://{addr}/feed"),
+                &BTreeMap::new(),
+                Some("\"v1\""),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            BoundedFetchResponse::NotModified {
+                etag: Some("\"v1\"".to_owned()),
+                last_modified: None,
+            }
+        );
+
+        let err = client
+            .get_bounded(
+                &format!("http://{addr}/redirect"),
+                &BTreeMap::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("307"));
+    }
+
+    #[tokio::test]
+    async fn enforces_bounded_body_cap_on_content_length_and_chunked() {
+        let app = Router::new().route("/large-cl", get(|| async { "a".repeat(64) }));
+        let addr = spawn_test_server(app).await;
+        let client = SafeOutboundClient::build(OutboundPolicy {
+            allow_insecure_http: true,
+            allow_private_ips: true,
+            max_response_bytes: 32,
+            ..OutboundPolicy::default()
+        })
+        .unwrap();
+
+        let err = client
+            .get_bounded(
+                &format!("http://{addr}/large-cl"),
+                &BTreeMap::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Content-Length"));
+
+        let chunked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chunked_addr = chunked_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            if let Ok((mut sock, _)) = chunked_listener.accept().await {
+                let mut req_buf = [0_u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let payload = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Transfer-Encoding: chunked\r\n",
+                    "Connection: close\r\n\r\n",
+                    "14\r\naaaaaaaaaaaaaaaaaaaa\r\n",
+                    "14\r\nbbbbbbbbbbbbbbbbbbbb\r\n",
+                    "0\r\n\r\n",
+                );
+                let _ = sock.write_all(payload.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let err = client
+            .get_bounded(
+                &format!("http://{chunked_addr}/large-chunked"),
+                &BTreeMap::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("max_response_bytes"));
+    }
+}

@@ -37,6 +37,8 @@ pub struct VaelwayConfig {
     pub services: BTreeMap<String, ServiceConfig>,
     /// Named L4 TCP / protocol-aware TLS services.
     pub tcp_services: BTreeMap<String, TcpServiceConfig>,
+    /// Named IP/CIDR allow/deny lists (`inline`, `file`, `http`, `api`).
+    pub ip_lists: BTreeMap<String, IpListConfig>,
     /// TLS termination, store, and Dev CA settings.
     pub tls: TlsConfig,
     /// Automatic certificate issuance and renewal via ACME (RFC 8555).
@@ -62,6 +64,7 @@ impl Default for VaelwayConfig {
             routes: BTreeMap::new(),
             services: BTreeMap::new(),
             tcp_services: BTreeMap::new(),
+            ip_lists: BTreeMap::new(),
             tls: TlsConfig::default(),
             acme: AcmeConfig::default(),
             admin: AdminConfig::default(),
@@ -142,6 +145,19 @@ impl VaelwayConfig {
                 );
             }
         }
+        for (list_name, list_cfg) in &mut self.ip_lists {
+            if let IpListConfig::Http { headers, .. } = list_cfg {
+                for (header_name, secret) in headers {
+                    secret_env::resolve(
+                        secret,
+                        &format!("ip_lists.{list_name}.headers.{header_name}"),
+                        true,
+                        &lookup,
+                        &mut issues,
+                    );
+                }
+            }
+        }
         if issues.is_empty() {
             Ok(())
         } else {
@@ -216,6 +232,24 @@ impl VaelwayConfig {
         {
             self.acme.eab_hmac_key.clone_from(&live.acme.eab_hmac_key);
         }
+        for (list_name, list_cfg) in &mut self.ip_lists {
+            if let (
+                IpListConfig::Http { headers, .. },
+                Some(IpListConfig::Http {
+                    headers: live_headers,
+                    ..
+                }),
+            ) = (list_cfg, live.ip_lists.get(list_name))
+            {
+                for (header_name, secret) in headers {
+                    if secret.expose() == REDACTED_SENTINEL
+                        && let Some(original) = live_headers.get(header_name)
+                    {
+                        secret.clone_from(original);
+                    }
+                }
+            }
+        }
     }
 
     /// Serializes the configuration to a JSON value with all [`SecretString`] fields masked.
@@ -245,6 +279,18 @@ impl VaelwayConfig {
                 "redaction marker is not a credential; preserve the live secret or supply a new key",
             ));
         }
+        for (list_name, list_cfg) in &self.ip_lists {
+            if let IpListConfig::Http { headers, .. } = list_cfg {
+                for (header_name, secret) in headers {
+                    if secret.expose() == REDACTED_SENTINEL {
+                        issues.push(ValidationIssue::new(
+                            format!("ip_lists.{list_name}.headers.{header_name}"),
+                            "redaction marker is not a credential; preserve the live secret or supply a new header value",
+                        ));
+                    }
+                }
+            }
+        }
 
         if self.version != 1 {
             issues.push(ValidationIssue::new(
@@ -270,6 +316,8 @@ impl VaelwayConfig {
                 "DNS-01 requires a DNS provider",
             ));
         }
+        validate_ip_lists(&self.ip_lists, &mut issues);
+        validate_ip_list_references(self, &mut issues);
         validate_observability(&self.observability, &mut issues);
 
         if issues.is_empty() {
@@ -916,6 +964,125 @@ impl Default for JwtAuthConfig {
     }
 }
 
+/// Named IP/CIDR allow/deny feed configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum IpListConfig {
+    /// Static networks declared inline in configuration.
+    Inline {
+        /// Accepted networks.
+        #[serde(default)]
+        cidrs: Vec<IpNet>,
+        /// Explicit opt-in allowing catch-all `/0` networks.
+        #[serde(default)]
+        allow_catch_all: bool,
+    },
+    /// Local text or JSON CIDR file polled on disk.
+    File {
+        /// Path to the local CIDR/IP list file.
+        path: PathBuf,
+        /// File polling interval.
+        #[serde(default = "default_ip_list_file_poll")]
+        poll_interval: ConfigDuration,
+        /// Maximum accepted entries.
+        #[serde(default = "default_ip_list_max_entries")]
+        max_entries: usize,
+        /// Minimum required entries.
+        #[serde(default)]
+        min_entries: usize,
+        /// Explicit opt-in allowing catch-all `/0` networks.
+        #[serde(default)]
+        allow_catch_all: bool,
+    },
+    /// Remote HTTP/HTTPS feed with SSRF protection and last-known-good persistence.
+    Http {
+        /// Absolute feed URL (`https://` unless `allow_insecure_http = true`).
+        url: String,
+        /// Refresh interval.
+        #[serde(default = "default_ip_list_http_interval")]
+        interval: ConfigDuration,
+        /// End-to-end request timeout.
+        #[serde(default = "default_ip_list_http_timeout")]
+        timeout: ConfigDuration,
+        /// Optional secret request headers.
+        #[serde(default)]
+        headers: BTreeMap<String, SecretString>,
+        /// Permit cleartext `http://` URLs.
+        #[serde(default)]
+        allow_insecure_http: bool,
+        /// Permit private/loopback/RFC1918/ULA/CGNAT destinations (never link-local metadata).
+        #[serde(default)]
+        allow_private_ips: bool,
+        /// Maximum HTTP response body size.
+        #[serde(default = "default_ip_list_max_bytes")]
+        max_bytes: ConfigByteSize,
+        /// Maximum accepted entries.
+        #[serde(default = "default_ip_list_max_entries")]
+        max_entries: usize,
+        /// Minimum required entries.
+        #[serde(default)]
+        min_entries: usize,
+        /// Maximum age before last-known-good data is marked stale.
+        #[serde(default = "default_ip_list_max_stale")]
+        max_stale: ConfigDuration,
+        /// Explicit opt-in allowing catch-all `/0` networks.
+        #[serde(default)]
+        allow_catch_all: bool,
+    },
+    /// Operator-managed persistent dynamic ban list mutated via the Admin API.
+    Api {
+        /// Maximum live entries.
+        #[serde(default = "default_ip_list_api_max_entries")]
+        max_entries: usize,
+        /// Optional default entry TTL (`None` means permanent unless specified per ban).
+        #[serde(default)]
+        default_ttl: Option<ConfigDuration>,
+        /// Explicit opt-in allowing catch-all `/0` networks.
+        #[serde(default)]
+        allow_catch_all: bool,
+    },
+}
+
+impl IpListConfig {
+    /// Returns the [`crate::ip_lists::IpListSourceKind`] corresponding to this variant.
+    pub const fn source_kind(&self) -> crate::ip_lists::IpListSourceKind {
+        match self {
+            Self::Inline { .. } => crate::ip_lists::IpListSourceKind::Inline,
+            Self::File { .. } => crate::ip_lists::IpListSourceKind::File,
+            Self::Http { .. } => crate::ip_lists::IpListSourceKind::Http,
+            Self::Api { .. } => crate::ip_lists::IpListSourceKind::Api,
+        }
+    }
+}
+
+const fn default_ip_list_file_poll() -> ConfigDuration {
+    ConfigDuration::from_secs(5)
+}
+
+const fn default_ip_list_http_interval() -> ConfigDuration {
+    ConfigDuration::from_secs(900)
+}
+
+const fn default_ip_list_http_timeout() -> ConfigDuration {
+    ConfigDuration::from_secs(30)
+}
+
+const fn default_ip_list_max_entries() -> usize {
+    250_000
+}
+
+const fn default_ip_list_api_max_entries() -> usize {
+    50_000
+}
+
+const fn default_ip_list_max_bytes() -> ConfigByteSize {
+    ConfigByteSize::from_bytes(8 * 1024 * 1024)
+}
+
+const fn default_ip_list_max_stale() -> ConfigDuration {
+    ConfigDuration::from_secs(86_400)
+}
+
 /// Client IP CIDR allow/deny filter.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -924,6 +1091,20 @@ pub struct IpFilterConfig {
     pub allow: Vec<IpNet>,
     /// Denied client CIDRs (evaluated before `allow`).
     pub deny: Vec<IpNet>,
+    /// Named IP lists whose entries are allowed (evaluated with `allow`).
+    pub allow_lists: Vec<String>,
+    /// Named IP lists whose entries are denied (evaluated before `allow` and `allow_lists`).
+    pub deny_lists: Vec<String>,
+}
+
+impl IpFilterConfig {
+    /// Returns `true` if no inline CIDRs or named lists are configured.
+    pub fn is_empty(&self) -> bool {
+        self.allow.is_empty()
+            && self.deny.is_empty()
+            && self.allow_lists.is_empty()
+            && self.deny_lists.is_empty()
+    }
 }
 
 /// HTTP security response headers policy.
@@ -966,6 +1147,12 @@ impl Default for SecurityHeadersConfig {
 pub struct GlobalSecurityConfig {
     /// Trusted downstream proxy CIDRs whose `Forwarded`/`X-Forwarded-*` headers are preserved.
     pub trusted_proxies: Vec<IpNet>,
+    /// Named IP lists whose entries are treated as trusted downstream proxies.
+    pub trusted_proxies_lists: Vec<String>,
+    /// Optional global edge IP allow/deny filter applied across listeners/routes.
+    pub ip_filter: Option<IpFilterConfig>,
+    /// Evaluate global `ip_filter` using forwarded client IP when behind a trusted proxy (`false` = direct peer IP / pre-TLS drop).
+    pub ip_filter_use_forwarded_ip: bool,
     /// Default request body size limit when a route does not override `max_body_bytes`.
     pub default_max_body_bytes: ConfigByteSize,
 }
@@ -974,6 +1161,9 @@ impl Default for GlobalSecurityConfig {
     fn default() -> Self {
         Self {
             trusted_proxies: Vec::new(),
+            trusted_proxies_lists: Vec::new(),
+            ip_filter: None,
+            ip_filter_use_forwarded_ip: false,
             default_max_body_bytes: ConfigByteSize::from_bytes(10_000_000),
         }
     }
@@ -999,6 +1189,8 @@ pub struct TcpServiceConfig {
     pub require_tls: bool,
     /// Optional TCP connect health check configuration.
     pub health_check: Option<TcpHealthCheckConfig>,
+    /// Optional client CIDR/named-list allow/deny filter evaluated pre-TLS.
+    pub ip_filter: Option<IpFilterConfig>,
     /// TCP upstream connect timeout.
     pub connect_timeout: ConfigDuration,
     /// Idle connection timeout.
@@ -1016,6 +1208,7 @@ impl Default for TcpServiceConfig {
             upstream_tls: UpstreamTlsConfig::default(),
             require_tls: true,
             health_check: None,
+            ip_filter: None,
             connect_timeout: ConfigDuration::from_secs(5),
             idle_timeout: ConfigDuration::from_secs(300),
         }
@@ -1286,6 +1479,8 @@ pub struct AdminConfig {
     pub bearer_tokens: Vec<SecretString>,
     /// Optional Ed25519 JWT/JWKS authentication for `/api/v1/*`.
     pub jwt: Option<JwtAuthConfig>,
+    /// Optional client IP allow/deny filter for the Admin listener (startup-only).
+    pub ip_filter: Option<IpFilterConfig>,
     /// Explicit opt-out allowing unauthenticated Admin API on non-loopback addresses.
     pub allow_insecure_no_auth: bool,
     /// Prometheus exposition path.
@@ -1305,6 +1500,7 @@ impl Default for AdminConfig {
             bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090),
             bearer_tokens: Vec::new(),
             jwt: None,
+            ip_filter: None,
             allow_insecure_no_auth: false,
             metrics_path: "/metrics".to_owned(),
             audit_log_path: None,
@@ -1345,6 +1541,8 @@ pub struct TrustedProxyAuthConfig {
     pub enabled: bool,
     /// Allowed direct peer networks; catch-all networks are forbidden.
     pub trusted_cidrs: Vec<IpNet>,
+    /// Named IP lists whose entries are accepted as direct trusted proxy peers.
+    pub trusted_lists: Vec<String>,
     /// Header carrying the authenticated username.
     pub user_header: String,
     /// Optional comma/whitespace-separated group header.
@@ -1362,6 +1560,7 @@ impl Default for TrustedProxyAuthConfig {
         Self {
             enabled: false,
             trusted_cidrs: Vec::new(),
+            trusted_lists: Vec::new(),
             user_header: "X-Forwarded-User".to_owned(),
             groups_header: None,
             required_groups: Vec::new(),
@@ -2274,12 +2473,16 @@ fn validate_admin_sessions(admin: &AdminConfig, issues: &mut Vec<ValidationIssue
     if let Some(proxy) = &admin.trusted_proxy
         && proxy.enabled
     {
-        if proxy.trusted_cidrs.is_empty()
-            || proxy.trusted_cidrs.iter().any(|net| net.prefix_len() == 0)
-        {
+        if proxy.trusted_cidrs.is_empty() && proxy.trusted_lists.is_empty() {
+            issues.push(ValidationIssue::new(
+                "admin.trusted_proxy",
+                "at least one of trusted_cidrs or trusted_lists is required",
+            ));
+        }
+        if proxy.trusted_cidrs.iter().any(|net| net.prefix_len() == 0) {
             issues.push(ValidationIssue::new(
                 "admin.trusted_proxy.trusted_cidrs",
-                "explicit non-catch-all trusted networks are required",
+                "catch-all trusted networks (/0) are forbidden",
             ));
         }
         for (field, name) in [
@@ -2360,6 +2563,244 @@ fn validate_tls_and_acme(tls: &TlsConfig, acme: &AcmeConfig, issues: &mut Vec<Va
                 "acme.check_interval must be > 0",
             ));
         }
+    }
+}
+
+/// Checks whether `name` is a valid, path-safe IP list identifier (`[A-Za-z0-9._-]+`, 1..=64 chars, no `..`).
+pub fn is_valid_ip_list_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn validate_ip_lists(ip_lists: &BTreeMap<String, IpListConfig>, issues: &mut Vec<ValidationIssue>) {
+    for (name, cfg) in ip_lists {
+        if !is_valid_ip_list_name(name) {
+            issues.push(ValidationIssue::new(
+                format!("ip_lists.{name}"),
+                "ip_list name must be 1..=64 chars matching [A-Za-z0-9._-]+ without '..' or path separators",
+            ));
+        }
+        match cfg {
+            IpListConfig::Inline {
+                cidrs,
+                allow_catch_all,
+            } => {
+                if !allow_catch_all && cidrs.iter().any(|net| net.prefix_len() == 0) {
+                    issues.push(ValidationIssue::new(
+                        format!("ip_lists.{name}.cidrs"),
+                        "catch-all /0 CIDR requires allow_catch_all = true",
+                    ));
+                }
+            }
+            IpListConfig::File {
+                path,
+                poll_interval,
+                max_entries,
+                min_entries,
+                ..
+            } => {
+                if path.as_os_str().is_empty() {
+                    issues.push(ValidationIssue::new(
+                        format!("ip_lists.{name}.path"),
+                        "file path cannot be empty",
+                    ));
+                }
+                if poll_interval.0.is_zero() {
+                    issues.push(ValidationIssue::new(
+                        format!("ip_lists.{name}.poll_interval"),
+                        "poll_interval must be > 0",
+                    ));
+                }
+                if *max_entries == 0 {
+                    issues.push(ValidationIssue::new(
+                        format!("ip_lists.{name}.max_entries"),
+                        "max_entries must be > 0",
+                    ));
+                }
+                if *min_entries > *max_entries {
+                    issues.push(ValidationIssue::new(
+                        format!("ip_lists.{name}.min_entries"),
+                        "min_entries cannot exceed max_entries",
+                    ));
+                }
+            }
+            IpListConfig::Http { .. } => {
+                validate_http_ip_list(name, cfg, issues);
+            }
+            IpListConfig::Api { max_entries, .. } => {
+                if *max_entries == 0 {
+                    issues.push(ValidationIssue::new(
+                        format!("ip_lists.{name}.max_entries"),
+                        "max_entries must be > 0",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn validate_http_ip_list(name: &str, cfg: &IpListConfig, issues: &mut Vec<ValidationIssue>) {
+    let IpListConfig::Http {
+        url,
+        interval,
+        timeout,
+        headers,
+        allow_insecure_http,
+        max_bytes,
+        max_entries,
+        min_entries,
+        ..
+    } = cfg
+    else {
+        return;
+    };
+
+    let uri_ok = url.parse::<http::Uri>().is_ok_and(|uri| {
+        let scheme_ok = match uri.scheme_str() {
+            Some("https") => true,
+            Some("http") => *allow_insecure_http,
+            _ => false,
+        };
+        scheme_ok && uri.authority().is_some()
+    });
+    if !uri_ok {
+        issues.push(ValidationIssue::new(
+            format!("ip_lists.{name}.url"),
+            if *allow_insecure_http {
+                "requires an absolute http:// or https:// URL"
+            } else {
+                "requires an absolute https:// URL (set allow_insecure_http = true to allow http://)"
+            },
+        ));
+    }
+    if interval.0.is_zero() {
+        issues.push(ValidationIssue::new(
+            format!("ip_lists.{name}.interval"),
+            "interval must be > 0",
+        ));
+    }
+    if timeout.0.is_zero() {
+        issues.push(ValidationIssue::new(
+            format!("ip_lists.{name}.timeout"),
+            "timeout must be > 0",
+        ));
+    }
+    if max_bytes.as_u64() == 0 {
+        issues.push(ValidationIssue::new(
+            format!("ip_lists.{name}.max_bytes"),
+            "max_bytes must be > 0",
+        ));
+    }
+    if *max_entries == 0 {
+        issues.push(ValidationIssue::new(
+            format!("ip_lists.{name}.max_entries"),
+            "max_entries must be > 0",
+        ));
+    }
+    if *min_entries > *max_entries {
+        issues.push(ValidationIssue::new(
+            format!("ip_lists.{name}.min_entries"),
+            "min_entries cannot exceed max_entries",
+        ));
+    }
+    for (hdr_name, secret) in headers {
+        if http::HeaderName::from_bytes(hdr_name.as_bytes()).is_err()
+            || (secret.expose() != REDACTED_SENTINEL
+                && http::HeaderValue::from_str(secret.expose()).is_err())
+        {
+            issues.push(ValidationIssue::new(
+                format!("ip_lists.{name}.headers.{hdr_name}"),
+                "invalid HTTP header name or value",
+            ));
+        }
+    }
+}
+
+fn check_list_refs(
+    list_names: &[String],
+    ip_lists: &BTreeMap<String, IpListConfig>,
+    path: &str,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    for (idx, list_name) in list_names.iter().enumerate() {
+        if !ip_lists.contains_key(list_name) {
+            issues.push(ValidationIssue::new(
+                format!("{path}[{idx}]"),
+                format!("referenced ip_list '{list_name}' is not defined"),
+            ));
+        }
+    }
+}
+
+fn check_filter_list_refs(
+    filter: Option<&IpFilterConfig>,
+    ip_lists: &BTreeMap<String, IpListConfig>,
+    base_path: &str,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if let Some(filter) = filter {
+        check_list_refs(
+            &filter.allow_lists,
+            ip_lists,
+            &format!("{base_path}.allow_lists"),
+            issues,
+        );
+        check_list_refs(
+            &filter.deny_lists,
+            ip_lists,
+            &format!("{base_path}.deny_lists"),
+            issues,
+        );
+    }
+}
+
+fn validate_ip_list_references(cfg: &VaelwayConfig, issues: &mut Vec<ValidationIssue>) {
+    check_list_refs(
+        &cfg.security.trusted_proxies_lists,
+        &cfg.ip_lists,
+        "security.trusted_proxies_lists",
+        issues,
+    );
+    check_filter_list_refs(
+        cfg.security.ip_filter.as_ref(),
+        &cfg.ip_lists,
+        "security.ip_filter",
+        issues,
+    );
+    for (route_name, route) in &cfg.routes {
+        check_filter_list_refs(
+            route.ip_filter.as_ref(),
+            &cfg.ip_lists,
+            &format!("routes.{route_name}.ip_filter"),
+            issues,
+        );
+    }
+    for (tcp_name, tcp) in &cfg.tcp_services {
+        check_filter_list_refs(
+            tcp.ip_filter.as_ref(),
+            &cfg.ip_lists,
+            &format!("tcp_services.{tcp_name}.ip_filter"),
+            issues,
+        );
+    }
+    check_filter_list_refs(
+        cfg.admin.ip_filter.as_ref(),
+        &cfg.ip_lists,
+        "admin.ip_filter",
+        issues,
+    );
+    if let Some(proxy) = &cfg.admin.trusted_proxy {
+        check_list_refs(
+            &proxy.trusted_lists,
+            &cfg.ip_lists,
+            "admin.trusted_proxy.trusted_lists",
+            issues,
+        );
     }
 }
 
