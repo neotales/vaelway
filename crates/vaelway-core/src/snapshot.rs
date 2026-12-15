@@ -150,6 +150,8 @@ pub struct CompiledRoute {
     pub respond: Option<crate::config::StaticResponseConfig>,
     /// Edge-local redirect.
     pub redirect: Option<crate::config::StaticRedirectConfig>,
+    /// Edge-local static file server.
+    pub file_server: Option<crate::config::FileServerConfig>,
     /// HTTP authentication subrequest.
     pub forward_auth: Option<crate::config::ForwardAuthConfig>,
     /// Optional path rewrite config.
@@ -430,6 +432,7 @@ fn compile_http_hosts(config: &VaelwayConfig) -> Result<CompiledHttpHosts, Vaelw
             service: route.service.clone(),
             respond: route.respond.clone(),
             redirect: route.redirect.clone(),
+            file_server: route.file_server.clone(),
             forward_auth: route.forward_auth.clone(),
             rewrite: route.rewrite.clone(),
             timeouts: route.timeouts.clone(),

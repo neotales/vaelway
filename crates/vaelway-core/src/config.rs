@@ -455,6 +455,8 @@ pub struct HttpRouteConfig {
     pub respond: Option<StaticResponseConfig>,
     /// Edge-local redirect.
     pub redirect: Option<StaticRedirectConfig>,
+    /// Edge-local static file server.
+    pub file_server: Option<FileServerConfig>,
     /// HTTP authentication subrequest policy.
     pub forward_auth: Option<ForwardAuthConfig>,
     /// Optional URL path rewrite rule.
@@ -494,6 +496,7 @@ impl Default for HttpRouteConfig {
             service: String::new(),
             respond: None,
             redirect: None,
+            file_server: None,
             forward_auth: None,
             rewrite: None,
             timeouts: None,
@@ -562,6 +565,47 @@ impl Default for StaticRedirectConfig {
         Self {
             to: String::new(),
             status: 308,
+        }
+    }
+}
+
+/// Edge-local static file server configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent boolean file-server feature flags matching public config schema"
+)]
+pub struct FileServerConfig {
+    /// Root directory to serve files from.
+    pub root: PathBuf,
+    /// Ordered index filenames checked when a request targets a directory.
+    pub index: Vec<String>,
+    /// Relative path inside `root` served with `200 OK` when no matching file exists.
+    pub fallback: Option<String>,
+    /// Serve precompressed `.zst`, `.br`, or `.gz` sidecars when accepted by the client.
+    pub precompressed: bool,
+    /// Directory listing toggle (unsupported in `0.1.0`; must remain `false`).
+    pub browse: bool,
+    /// Emit `ETag` headers and evaluate `If-None-Match` / `If-Range`.
+    pub etag: bool,
+    /// Optional `Cache-Control` header value applied to served file responses.
+    pub cache_control: Option<String>,
+    /// Allow serving files or directories with leading-dot segments.
+    pub hidden_files: bool,
+}
+
+impl Default for FileServerConfig {
+    fn default() -> Self {
+        Self {
+            root: PathBuf::new(),
+            index: vec!["index.html".to_owned()],
+            fallback: None,
+            precompressed: false,
+            browse: false,
+            etag: true,
+            cache_control: None,
+            hidden_files: false,
         }
     }
 }
@@ -2392,6 +2436,66 @@ fn validate_header_values(
     }
 }
 
+fn validate_file_server(
+    base_path: &str,
+    file_server: &FileServerConfig,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if file_server.root.as_os_str().is_empty() || file_server.root.to_string_lossy().contains('\0')
+    {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.root"),
+            "file_server.root must be a non-empty directory path",
+        ));
+    }
+    for (idx, entry) in file_server.index.iter().enumerate() {
+        if entry.is_empty()
+            || entry == "."
+            || entry == ".."
+            || entry.contains('/')
+            || entry.contains('\\')
+            || entry.contains('\0')
+        {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.index[{idx}]"),
+                "index entry must be a single plain filename",
+            ));
+        }
+    }
+    if let Some(fallback) = &file_server.fallback {
+        let valid = !fallback.is_empty()
+            && !fallback.starts_with('/')
+            && !fallback.contains('\\')
+            && !fallback.contains('\0')
+            && !std::path::Path::new(fallback).is_absolute()
+            && fallback
+                .split('/')
+                .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+        if !valid {
+            issues.push(ValidationIssue::new(
+                format!("{base_path}.fallback"),
+                "fallback must be a clean relative file path inside root",
+            ));
+        }
+    }
+    if file_server.browse {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.browse"),
+            "directory browsing is not supported in 0.1.0",
+        ));
+    }
+    if let Some(cache_control) = &file_server.cache_control
+        && (cache_control.contains('\r')
+            || cache_control.contains('\n')
+            || http::HeaderValue::from_str(cache_control).is_err())
+    {
+        issues.push(ValidationIssue::new(
+            format!("{base_path}.cache_control"),
+            "cache_control must be a valid HTTP header value without CR/LF",
+        ));
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "route constraints are reviewed together"
@@ -2408,11 +2512,12 @@ fn validate_routes(
 
         let actions = usize::from(!route.service.is_empty())
             + usize::from(route.respond.is_some())
-            + usize::from(route.redirect.is_some());
+            + usize::from(route.redirect.is_some())
+            + usize::from(route.file_server.is_some());
         if actions != 1 {
             issues.push(ValidationIssue::new(
                 format!("routes.{name}"),
-                "route must specify exactly one action: service, respond, or redirect",
+                "route must specify exactly one action: service, respond, redirect, or file_server",
             ));
         } else if !route.service.is_empty() && !services.contains_key(&route.service) {
             issues.push(ValidationIssue::new(
@@ -2442,6 +2547,9 @@ fn validate_routes(
                 format!("routes.{name}.redirect"),
                 "redirect requires a valid location and 3xx status",
             ));
+        }
+        if let Some(file_server) = &route.file_server {
+            validate_file_server(&format!("routes.{name}.file_server"), file_server, issues);
         }
         if let Some(auth) = &route.forward_auth {
             let valid = auth.url.parse::<http::Uri>().is_ok_and(|uri| {

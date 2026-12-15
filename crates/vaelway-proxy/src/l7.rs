@@ -41,7 +41,7 @@ use crate::health::SelectedUpstream;
 use crate::l4::{connect, io_error};
 use crate::rate_limit::BoundedRateLimitStore;
 
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
 
 fn full(bytes: impl Into<Bytes>) -> ProxyBody {
@@ -1468,6 +1468,18 @@ async fn dispatch_post_cors(
         );
         insert(res.headers_mut(), "location", &config.to);
         return Ok(res);
+    }
+    if let Some(config) = &route.file_server {
+        let Ok(rewritten) = rewrite(route, &path) else {
+            return Ok(response(StatusCode::BAD_REQUEST, "invalid rewritten path"));
+        };
+        return Ok(crate::static_files::serve(
+            config,
+            request.method(),
+            request.headers(),
+            &rewritten,
+        )
+        .await);
     }
     let Some(service) = snapshot.services.get(&route.service) else {
         return Ok(response(

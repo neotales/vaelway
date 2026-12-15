@@ -29,10 +29,10 @@ mod tests {
 
     use crate::config::{
         AcmeConfig, AdminConfig, AutoRollbackConfig, CorsConfig, DashboardConfig,
-        DockerProviderConfig, GlobalSecurityConfig, HttpRouteConfig, IpFilterConfig, IpListConfig,
-        ListenerConfig, ListenerProtocol, ObservabilityConfig, ServiceConfig, SlotConfig,
-        TcpServiceConfig, TlsConfig, TrustedProxyAuthConfig, UpstreamConfig, VaelwayConfig,
-        normalize_http_path,
+        DockerProviderConfig, FileServerConfig, GlobalSecurityConfig, HttpRouteConfig,
+        IpFilterConfig, IpListConfig, ListenerConfig, ListenerProtocol, ObservabilityConfig,
+        ServiceConfig, SlotConfig, StaticRedirectConfig, StaticResponseConfig, TcpServiceConfig,
+        TlsConfig, TrustedProxyAuthConfig, UpstreamConfig, VaelwayConfig, normalize_http_path,
     };
     use crate::error::VaelwayError;
     use crate::schema::vaelway_config_json_schema;
@@ -363,7 +363,7 @@ mod tests {
         }
 
         let defs = schema["$defs"].as_object().unwrap();
-        let struct_checks: [(&str, serde_json::Value); 14] = [
+        let struct_checks: [(&str, serde_json::Value); 15] = [
             (
                 "ListenerConfig",
                 serde_json::to_value(ListenerConfig::default()).unwrap(),
@@ -371,6 +371,10 @@ mod tests {
             (
                 "HttpRouteConfig",
                 serde_json::to_value(HttpRouteConfig::default()).unwrap(),
+            ),
+            (
+                "FileServerConfig",
+                serde_json::to_value(FileServerConfig::default()).unwrap(),
             ),
             (
                 "CorsConfig",
@@ -635,5 +639,146 @@ mod tests {
             ..CorsConfig::default()
         });
         assert!(disabled.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_file_server_route_exclusivity() {
+        let mut cfg = minimal_valid_config();
+        cfg.routes.insert(
+            "static".to_owned(),
+            HttpRouteConfig {
+                paths: vec!["/assets/{*rest}".to_owned()],
+                file_server: Some(FileServerConfig {
+                    root: std::path::PathBuf::from("./public"),
+                    fallback: Some("index.html".to_owned()),
+                    cache_control: Some("public, max-age=3600".to_owned()),
+                    ..FileServerConfig::default()
+                }),
+                ..HttpRouteConfig::default()
+            },
+        );
+        assert!(cfg.validate().is_ok());
+
+        let mut both = minimal_valid_config();
+        both.routes.get_mut("api_route").unwrap().file_server = Some(FileServerConfig {
+            root: std::path::PathBuf::from("./public"),
+            ..FileServerConfig::default()
+        });
+        let issues = both
+            .validate()
+            .expect_err("service + file_server must fail");
+        assert!(issues.iter().any(|i| i.path == "routes.api_route"));
+
+        let mut respond_and_fs = minimal_valid_config();
+        respond_and_fs.routes.insert(
+            "bad".to_owned(),
+            HttpRouteConfig {
+                respond: Some(StaticResponseConfig::default()),
+                file_server: Some(FileServerConfig {
+                    root: std::path::PathBuf::from("./public"),
+                    ..FileServerConfig::default()
+                }),
+                ..HttpRouteConfig::default()
+            },
+        );
+        assert!(respond_and_fs.validate().is_err());
+
+        let mut redirect_and_fs = minimal_valid_config();
+        redirect_and_fs.routes.insert(
+            "bad".to_owned(),
+            HttpRouteConfig {
+                redirect: Some(StaticRedirectConfig {
+                    to: "/ok".to_owned(),
+                    ..StaticRedirectConfig::default()
+                }),
+                file_server: Some(FileServerConfig {
+                    root: std::path::PathBuf::from("./public"),
+                    ..FileServerConfig::default()
+                }),
+                ..HttpRouteConfig::default()
+            },
+        );
+        assert!(redirect_and_fs.validate().is_err());
+
+        let mut none = minimal_valid_config();
+        none.routes
+            .insert("empty".to_owned(), HttpRouteConfig::default());
+        assert!(none.validate().is_err());
+    }
+
+    #[test]
+    fn validate_file_server_field_rules() {
+        let mut bad_fs = minimal_valid_config();
+        bad_fs.routes.insert(
+            "static".to_owned(),
+            HttpRouteConfig {
+                file_server: Some(FileServerConfig {
+                    root: std::path::PathBuf::new(),
+                    index: vec![
+                        String::new(),
+                        "sub/index.html".to_owned(),
+                        "..".to_owned(),
+                        "a\\b".to_owned(),
+                        "bad\0".to_owned(),
+                    ],
+                    fallback: Some("../escape.html".to_owned()),
+                    browse: true,
+                    cache_control: Some("no-cache\r\nX-Injected: 1".to_owned()),
+                    ..FileServerConfig::default()
+                }),
+                ..HttpRouteConfig::default()
+            },
+        );
+        let issues = bad_fs
+            .validate()
+            .expect_err("invalid file_server must fail");
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "routes.static.file_server.root")
+        );
+        for idx in 0..5 {
+            let expected = format!("routes.static.file_server.index[{idx}]");
+            assert!(
+                issues.iter().any(|i| i.path == expected),
+                "missing issue for {expected}: {issues:?}"
+            );
+        }
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "routes.static.file_server.fallback")
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "routes.static.file_server.browse")
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "routes.static.file_server.cache_control")
+        );
+
+        let mut abs_fb = minimal_valid_config();
+        abs_fb.routes.insert(
+            "static".to_owned(),
+            HttpRouteConfig {
+                file_server: Some(FileServerConfig {
+                    root: std::path::PathBuf::from("./public"),
+                    fallback: Some("/index.html".to_owned()),
+                    ..FileServerConfig::default()
+                }),
+                ..HttpRouteConfig::default()
+            },
+        );
+        let issues = abs_fb
+            .validate()
+            .expect_err("absolute fallback must be rejected");
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "routes.static.file_server.fallback")
+        );
     }
 }

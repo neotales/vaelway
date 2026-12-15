@@ -17,10 +17,10 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use vaelway_core::config::{
-    CircuitBreakerConfig, CorsConfig, IpFilterConfig, IpListConfig, JwtAuthConfig,
-    ListenerProtocol, PathRewriteConfig, ProxyProtocolInboundConfig, ProxyProtocolVersion,
-    RateLimitConfig, RetryConfig, SlotConfig, SlotPinningConfig, UpstreamConfig, UpstreamProtocol,
-    UpstreamTlsConfig,
+    CircuitBreakerConfig, CorsConfig, FileServerConfig, HttpRouteConfig, IpFilterConfig,
+    IpListConfig, JwtAuthConfig, ListenerProtocol, PathRewriteConfig, ProxyProtocolInboundConfig,
+    ProxyProtocolVersion, RateLimitConfig, RetryConfig, SecurityHeadersConfig, SlotConfig,
+    SlotPinningConfig, UpstreamConfig, UpstreamProtocol, UpstreamTlsConfig,
 };
 use vaelway_core::ip_lists::IpListSourceKind;
 use vaelway_core::traits::ProxyStatusProvider;
@@ -1539,4 +1539,465 @@ async fn route_cors_non_preflight_applies_to_auth_upstream_and_error_responses()
 
     proxy.shutdown().await;
     backend.abort();
+}
+
+fn file_server_config(
+    paths: Vec<String>,
+    rewrite: Option<PathRewriteConfig>,
+    file_server: FileServerConfig,
+) -> vaelway_core::VaelwayConfig {
+    let mut config = common::config("127.0.0.1:1".parse().unwrap());
+    config.services.clear();
+    config.routes.insert(
+        "app".into(),
+        HttpRouteConfig {
+            paths,
+            rewrite,
+            file_server: Some(file_server),
+            ..HttpRouteConfig::default()
+        },
+    );
+    config
+}
+
+#[tokio::test]
+async fn file_server_serves_mime_rewrite_index_cache_control_and_large_streaming() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "<h1>home</h1>").unwrap();
+    std::fs::write(root.path().join("style.css"), "body{color:#000}").unwrap();
+    std::fs::write(root.path().join("app.js"), "console.log(1);").unwrap();
+    std::fs::write(root.path().join("blob.bin"), [0x00_u8, 0xff, 0x10]).unwrap();
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    std::fs::write(root.path().join("sub/index.html"), "<h2>sub</h2>").unwrap();
+    let large: Vec<u8> = (0..(300 * 1024))
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    std::fs::write(root.path().join("large.wasm"), &large).unwrap();
+
+    let config = file_server_config(
+        vec![
+            "/assets".into(),
+            "/assets/".into(),
+            "/assets/{*rest}".into(),
+        ],
+        Some(PathRewriteConfig {
+            strip_prefix: Some("/assets".into()),
+            ..Default::default()
+        }),
+        FileServerConfig {
+            root: root.path().to_path_buf(),
+            cache_control: Some("public, max-age=3600".into()),
+            ..FileServerConfig::default()
+        },
+    );
+    let proxy = common::Running::new(config).await;
+    let client = reqwest::Client::new();
+
+    for path in ["/assets", "/assets/"] {
+        let home = client.get(proxy.url(path)).send().await.unwrap();
+        assert_eq!(home.status(), StatusCode::OK, "path: {path}");
+        assert_eq!(home.headers()["content-type"], "text/html; charset=utf-8");
+        assert_eq!(home.headers()["cache-control"], "public, max-age=3600");
+        assert_eq!(home.headers()["accept-ranges"], "bytes");
+        assert_eq!(home.text().await.unwrap(), "<h1>home</h1>");
+    }
+
+    let sub = client.get(proxy.url("/assets/sub/")).send().await.unwrap();
+    assert_eq!(sub.status(), StatusCode::OK);
+    assert_eq!(sub.text().await.unwrap(), "<h2>sub</h2>");
+
+    let css = client
+        .get(proxy.url("/assets/style.css"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(css.headers()["content-type"], "text/css; charset=utf-8");
+
+    let js = client
+        .get(proxy.url("/assets/app.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        js.headers()["content-type"],
+        "application/javascript; charset=utf-8"
+    );
+
+    let bin = client
+        .get(proxy.url("/assets/blob.bin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bin.headers()["content-type"], "application/octet-stream");
+
+    let big = client
+        .get(proxy.url("/assets/large.wasm"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(big.status(), StatusCode::OK);
+    assert_eq!(big.headers()["content-type"], "application/wasm");
+    assert_eq!(big.bytes().await.unwrap().as_ref(), large.as_slice());
+
+    proxy.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_server_rejects_escaping_symlinks_and_hidden_dotfiles() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "top-secret").unwrap();
+    std::fs::write(root.path().join("index.html"), "spa-index").unwrap();
+    std::fs::create_dir(root.path().join(".git")).unwrap();
+    std::fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+    std::fs::write(root.path().join(".env"), "KEY=val").unwrap();
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    std::fs::write(root.path().join("sub/.secret"), "hidden").unwrap();
+    std::fs::create_dir(root.path().join(".well-known")).unwrap();
+    std::fs::write(
+        root.path().join(".well-known/security.txt"),
+        "Contact: security@example.com",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.txt"),
+        root.path().join("leak.txt"),
+    )
+    .unwrap();
+
+    let config = file_server_config(
+        vec!["/{*rest}".into()],
+        None,
+        FileServerConfig {
+            root: root.path().to_path_buf(),
+            fallback: Some("index.html".into()),
+            hidden_files: false,
+            ..FileServerConfig::default()
+        },
+    );
+    let proxy = common::Running::new(config.clone()).await;
+    let client = reqwest::Client::new();
+
+    for blocked in [
+        "/leak.txt",
+        "/.git/HEAD",
+        "/.env",
+        "/sub/.secret",
+        "/%2egit/HEAD",
+    ] {
+        let res = client.get(proxy.url(blocked)).send().await.unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "expected 404 for {blocked}"
+        );
+    }
+
+    // With hidden_files = true, dotfiles work while escaping symlinks still 404.
+    let mut visible = config;
+    visible
+        .routes
+        .get_mut("app")
+        .unwrap()
+        .file_server
+        .as_mut()
+        .unwrap()
+        .hidden_files = true;
+    proxy
+        .engine
+        .apply_snapshot(common::snapshot(visible, 2))
+        .unwrap();
+
+    let well_known = client
+        .get(proxy.url("/.well-known/security.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(well_known.status(), StatusCode::OK);
+    assert_eq!(
+        well_known.text().await.unwrap(),
+        "Contact: security@example.com"
+    );
+    let leak = client.get(proxy.url("/leak.txt")).send().await.unwrap();
+    assert_eq!(leak.status(), StatusCode::NOT_FOUND);
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn file_server_precompressed_sidecars_and_conditional_head() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("app.js"), "plain-js").unwrap();
+    std::fs::write(root.path().join("app.js.zst"), b"ZST-BYTES").unwrap();
+    std::fs::write(root.path().join("app.js.br"), b"BR-BYTES").unwrap();
+    std::fs::write(root.path().join("app.js.gz"), b"GZ-BYTES").unwrap();
+
+    let config = file_server_config(
+        vec!["/{*rest}".into()],
+        None,
+        FileServerConfig {
+            root: root.path().to_path_buf(),
+            precompressed: true,
+            cache_control: Some("max-age=60".into()),
+            ..FileServerConfig::default()
+        },
+    );
+    let proxy = common::Running::new(config).await;
+    let client = reqwest::Client::new();
+
+    let zst = client
+        .get(proxy.url("/app.js"))
+        .header("accept-encoding", "gzip, br, zstd")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(zst.status(), StatusCode::OK);
+    assert_eq!(zst.headers()["content-encoding"], "zstd");
+    assert_eq!(
+        zst.headers()["content-type"],
+        "application/javascript; charset=utf-8"
+    );
+    assert_eq!(zst.headers()["vary"], "Accept-Encoding");
+    let etag_zst = zst.headers()["etag"].to_str().unwrap().to_owned();
+    assert!(etag_zst.ends_with("-zst\""), "{etag_zst}");
+    assert_eq!(zst.bytes().await.unwrap().as_ref(), b"ZST-BYTES");
+
+    let br = client
+        .get(proxy.url("/app.js"))
+        .header("accept-encoding", "zstd;q=0, br, gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(br.headers()["content-encoding"], "br");
+    let etag_br = br.headers()["etag"].to_str().unwrap().to_owned();
+    assert!(etag_br.ends_with("-br\""), "{etag_br}");
+    assert_ne!(etag_br, etag_zst);
+    assert_eq!(br.bytes().await.unwrap().as_ref(), b"BR-BYTES");
+
+    let gz = client
+        .get(proxy.url("/app.js"))
+        .header("accept-encoding", "gzip;q=1.0, br;q=0.5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gz.headers()["content-encoding"], "gzip");
+    let etag_gz = gz.headers()["etag"].to_str().unwrap().to_owned();
+    assert!(etag_gz.ends_with("-gz\""), "{etag_gz}");
+    assert_eq!(gz.bytes().await.unwrap().as_ref(), b"GZ-BYTES");
+
+    let plain = client.get(proxy.url("/app.js")).send().await.unwrap();
+    assert!(!plain.headers().contains_key("content-encoding"));
+    assert_eq!(plain.headers()["vary"], "Accept-Encoding");
+    let etag_plain = plain.headers()["etag"].to_str().unwrap().to_owned();
+    let last_modified = plain.headers()["last-modified"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(etag_plain, etag_zst);
+    assert_eq!(plain.text().await.unwrap(), "plain-js");
+
+    // HEAD returns exact Content-Length with empty body.
+    let head = client.head(proxy.url("/app.js")).send().await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()["content-length"], "8");
+    assert_eq!(head.headers()["accept-ranges"], "bytes");
+    assert!(head.bytes().await.unwrap().is_empty());
+
+    // Conditional GET: If-None-Match (strong + weak) and If-Modified-Since -> 304.
+    let not_mod = client
+        .get(proxy.url("/app.js"))
+        .header("if-none-match", format!("W/{etag_plain}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(not_mod.headers()["etag"], etag_plain);
+    assert_eq!(not_mod.headers()["cache-control"], "max-age=60");
+    assert_eq!(not_mod.headers()["vary"], "Accept-Encoding");
+    assert!(not_mod.bytes().await.unwrap().is_empty());
+
+    let ims = client
+        .get(proxy.url("/app.js"))
+        .header("if-modified-since", &last_modified)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ims.status(), StatusCode::NOT_MODIFIED);
+
+    let old_ims = client
+        .get(proxy.url("/app.js"))
+        .header("if-modified-since", "Thu, 01 Jan 1970 00:00:00 GMT")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_ims.status(), StatusCode::OK);
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn file_server_byte_ranges_and_if_range() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("data.txt"), b"0123456789").unwrap();
+
+    let config = file_server_config(
+        vec!["/{*rest}".into()],
+        None,
+        FileServerConfig {
+            root: root.path().to_path_buf(),
+            ..FileServerConfig::default()
+        },
+    );
+    let proxy = common::Running::new(config).await;
+    let client = reqwest::Client::new();
+
+    let full = client.get(proxy.url("/data.txt")).send().await.unwrap();
+    let etag = full.headers()["etag"].to_str().unwrap().to_owned();
+
+    let r1 = client
+        .get(proxy.url("/data.txt"))
+        .header("range", "bytes=0-3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r1.headers()["content-range"], "bytes 0-3/10");
+    assert_eq!(r1.headers()["content-length"], "4");
+    assert_eq!(r1.text().await.unwrap(), "0123");
+
+    let r2 = client
+        .get(proxy.url("/data.txt"))
+        .header("range", "bytes=4-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r2.headers()["content-range"], "bytes 4-9/10");
+    assert_eq!(r2.text().await.unwrap(), "456789");
+
+    let r3 = client
+        .get(proxy.url("/data.txt"))
+        .header("range", "bytes=-4")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r3.headers()["content-range"], "bytes 6-9/10");
+    assert_eq!(r3.text().await.unwrap(), "6789");
+
+    // Multi-range falls back to full 200 OK.
+    let multi = client
+        .get(proxy.url("/data.txt"))
+        .header("range", "bytes=0-1, 4-5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multi.status(), StatusCode::OK);
+    assert_eq!(multi.text().await.unwrap(), "0123456789");
+
+    // Out-of-bounds range returns 416 with Content-Range: bytes */10.
+    let oob = client
+        .get(proxy.url("/data.txt"))
+        .header("range", "bytes=99-105")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(oob.headers()["content-range"], "bytes */10");
+    assert!(oob.bytes().await.unwrap().is_empty());
+
+    // If-Range matching serves 206; mismatched If-Range serves full 200.
+    let ir_match = client
+        .get(proxy.url("/data.txt"))
+        .header("range", "bytes=0-3")
+        .header("if-range", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ir_match.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(ir_match.text().await.unwrap(), "0123");
+
+    let ir_miss = client
+        .get(proxy.url("/data.txt"))
+        .header("range", "bytes=0-3")
+        .header("if-range", "\"stale-etag\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ir_miss.status(), StatusCode::OK);
+    assert_eq!(ir_miss.text().await.unwrap(), "0123456789");
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn file_server_spa_fallback_method_guard_and_cors_preflight() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "<html>spa</html>").unwrap();
+
+    let mut config = file_server_config(
+        vec!["/{*rest}".into()],
+        None,
+        FileServerConfig {
+            root: root.path().to_path_buf(),
+            fallback: Some("index.html".into()),
+            ..FileServerConfig::default()
+        },
+    );
+    let route = config.routes.get_mut("app").unwrap();
+    route.cors = Some(CorsConfig {
+        allow_origins: vec!["https://app.example.com".into()],
+        ..CorsConfig::default()
+    });
+    route.security_headers = Some(SecurityHeadersConfig {
+        x_content_type_options: Some("nosniff".into()),
+        ..SecurityHeadersConfig::default()
+    });
+
+    let proxy = common::Running::new(config).await;
+    let client = reqwest::Client::new();
+
+    let spa = client
+        .get(proxy.url("/app/dashboard/123"))
+        .header("origin", "https://app.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spa.status(), StatusCode::OK);
+    assert_eq!(spa.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(
+        spa.headers()["access-control-allow-origin"],
+        "https://app.example.com"
+    );
+    assert_eq!(spa.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(spa.text().await.unwrap(), "<html>spa</html>");
+
+    let post = client
+        .post(proxy.url("/app/dashboard/123"))
+        .header("origin", "https://app.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(post.headers()["allow"], "GET, HEAD");
+    assert_eq!(
+        post.headers()["access-control-allow-origin"],
+        "https://app.example.com"
+    );
+
+    let preflight = client
+        .request(http::Method::OPTIONS, proxy.url("/app/dashboard/123"))
+        .header("origin", "https://app.example.com")
+        .header("access-control-request-method", "GET")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight.headers()["access-control-allow-origin"],
+        "https://app.example.com"
+    );
+
+    proxy.shutdown().await;
 }

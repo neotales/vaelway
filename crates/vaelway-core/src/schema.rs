@@ -183,14 +183,18 @@ fn schema_defs_scalars_and_listeners() -> Value {
 }
 
 fn schema_defs_routes() -> Value {
-    json!({
+    let mut defs = serde_json::Map::new();
+    defs.insert("FileServerConfig".to_owned(), schema_def_file_server());
+    defs.insert("CorsConfig".to_owned(), schema_def_cors());
+    let rest = json!({
         "HttpRouteConfig": {
             "type": "object",
             "additionalProperties": false,
             "oneOf": [
-                {"required": ["service"], "properties": {"service": {"minLength": 1}, "respond": {"type": "null"}, "redirect": {"type": "null"}}},
-                {"required": ["respond"], "properties": {"service": {"const": ""}, "respond": {"type": "object"}, "redirect": {"type": "null"}}},
-                {"required": ["redirect"], "properties": {"service": {"const": ""}, "respond": {"type": "null"}, "redirect": {"type": "object"}}}
+                {"required": ["service"], "properties": {"service": {"minLength": 1}, "respond": {"type": "null"}, "redirect": {"type": "null"}, "file_server": {"type": "null"}}},
+                {"required": ["respond"], "properties": {"service": {"const": ""}, "respond": {"type": "object"}, "redirect": {"type": "null"}, "file_server": {"type": "null"}}},
+                {"required": ["redirect"], "properties": {"service": {"const": ""}, "respond": {"type": "null"}, "redirect": {"type": "object"}, "file_server": {"type": "null"}}},
+                {"required": ["file_server"], "properties": {"service": {"const": ""}, "respond": {"type": "null"}, "redirect": {"type": "null"}, "file_server": {"type": "object"}}}
             ],
             "properties": {
                 "priority": { "type": "integer", "default": 0, "description": "Higher priority wins when routes tie." },
@@ -205,6 +209,7 @@ fn schema_defs_routes() -> Value {
                 "service": { "type": "string", "description": "Target key in top-level services map." },
                 "respond": {"oneOf": [{"$ref": "#/$defs/StaticResponseConfig"}, {"type": "null"}], "default": null},
                 "redirect": {"oneOf": [{"$ref": "#/$defs/StaticRedirectConfig"}, {"type": "null"}], "default": null},
+                "file_server": {"oneOf": [{"$ref": "#/$defs/FileServerConfig"}, {"type": "null"}], "default": null},
                 "forward_auth": {"oneOf": [{"$ref": "#/$defs/ForwardAuthConfig"}, {"type": "null"}], "default": null},
                 "rewrite": { "oneOf": [{ "$ref": "#/$defs/PathRewriteConfig" }, { "type": "null" }], "default": null },
                 "timeouts": { "oneOf": [{ "$ref": "#/$defs/RouteTimeoutsConfig" }, { "type": "null" }], "default": null },
@@ -259,24 +264,49 @@ fn schema_defs_routes() -> Value {
                 "add": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
                 "remove": { "type": "array", "items": { "type": "string" }, "default": [] }
             }
-        },
-        "CorsConfig": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "enabled": { "type": "boolean", "default": true },
-                "allow_origins": { "type": "array", "items": { "type": "string" }, "default": [] },
-                "allow_methods": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "default": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
-                },
-                "allow_headers": { "type": "array", "items": { "type": "string" }, "default": [] },
-                "expose_headers": { "type": "array", "items": { "type": "string" }, "default": [] },
-                "allow_credentials": { "type": "boolean", "default": false },
-                "max_age": { "oneOf": [{ "$ref": "#/$defs/ConfigDuration" }, { "type": "null" }], "default": null },
-                "allow_private_network": { "type": "boolean", "default": false }
-            }
+        }
+    });
+    if let Value::Object(map) = rest {
+        defs.extend(map);
+    }
+    Value::Object(defs)
+}
+
+fn schema_def_cors() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "allow_origins": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "allow_methods": {
+                "type": "array",
+                "items": { "type": "string" },
+                "default": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+            },
+            "allow_headers": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "expose_headers": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "allow_credentials": { "type": "boolean", "default": false },
+            "max_age": { "oneOf": [{ "$ref": "#/$defs/ConfigDuration" }, { "type": "null" }], "default": null },
+            "allow_private_network": { "type": "boolean", "default": false }
+        }
+    })
+}
+
+fn schema_def_file_server() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["root"],
+        "properties": {
+            "root": { "type": "string", "minLength": 1 },
+            "index": { "type": "array", "items": { "type": "string", "minLength": 1 }, "default": ["index.html"] },
+            "fallback": { "type": ["string", "null"], "default": null },
+            "precompressed": { "type": "boolean", "default": false },
+            "browse": { "type": "boolean", "const": false, "default": false },
+            "etag": { "type": "boolean", "default": true },
+            "cache_control": { "type": ["string", "null"], "default": null },
+            "hidden_files": { "type": "boolean", "default": false }
         }
     })
 }

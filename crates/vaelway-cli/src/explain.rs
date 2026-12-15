@@ -164,13 +164,18 @@ fn explain(config: VaelwayConfig, request: &Explain, origin: &str) -> Result<Val
         report["service"] = json!(route.service);
         report["respond"] = json!(route.respond);
         report["redirect"] = json!(route.redirect);
+        report["file_server"] = json!(route.file_server);
         if let Some(service) = snapshot.services.get(&route.service) {
             report["preserve_host"] = json!(service.preserve_host);
             report["upstream_host"] = json!(service.upstream_host);
             explain_slots(&mut report, service, request, &headers)?;
         } else {
             report["service"] = Value::Null;
-            report["selection_note"] = json!("Edge-local action; no upstream selected.");
+            report["selection_note"] = json!(if route.file_server.is_some() {
+                "Edge-local static file server; no upstream selected."
+            } else {
+                "Edge-local action; no upstream selected."
+            });
         }
     }
     if let Some(client_ip) = request.client_ip {

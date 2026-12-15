@@ -1468,3 +1468,99 @@ fn cli_explain_includes_cors_policy() {
     assert!(stdout.contains("cors:"), "{stdout}");
     assert!(stdout.contains("https://*.example.com"), "{stdout}");
 }
+
+#[test]
+fn cli_explain_and_doctor_support_file_server() {
+    let dir = TempDir::new().unwrap();
+    let static_root = dir.path().join("public");
+    fs::create_dir(&static_root).unwrap();
+    fs::write(static_root.join("index.html"), "<h1>ok</h1>").unwrap();
+    let cfg_path = dir.path().join("static.json");
+
+    let write_cfg = |root: &std::path::Path, fallback: Option<&str>| {
+        fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "state_dir": dir.path().join("state"),
+                "routes": {
+                    "web": {
+                        "hosts": ["static.example.com"],
+                        "paths": ["/{*rest}"],
+                        "file_server": {
+                            "root": root,
+                            "fallback": fallback
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+
+    write_cfg(&static_root, Some("index.html"));
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    let explain = parsed(
+        &cli(
+            dir.path(),
+            &[
+                "explain",
+                "-c",
+                cfg_arg,
+                "--host",
+                "static.example.com",
+                "--path",
+                "/app/settings",
+                "--json",
+            ],
+        ),
+        0,
+    );
+    assert_eq!(explain["matched_route"], "web");
+    assert!(explain["service"].is_null(), "{explain}");
+    assert_eq!(
+        explain["file_server"]["root"],
+        static_root.to_str().unwrap()
+    );
+    assert_eq!(explain["file_server"]["fallback"], "index.html");
+
+    let doctor_ok = parsed(&cli(dir.path(), &["doctor", "-c", cfg_arg, "--json"]), 0);
+    let checks = doctor_ok["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["check"] == "file_server.web.root" && c["status"] == "pass"),
+        "{doctor_ok}"
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["check"] == "file_server.web.fallback" && c["status"] == "pass"),
+        "{doctor_ok}"
+    );
+
+    // Missing fallback fails doctor.
+    write_cfg(&static_root, Some("missing.html"));
+    let doctor_bad_fb = parsed(&cli(dir.path(), &["doctor", "-c", cfg_arg, "--json"]), 1);
+    assert!(
+        doctor_bad_fb["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["check"] == "file_server.web.fallback" && c["status"] == "fail"),
+        "{doctor_bad_fb}"
+    );
+
+    // Missing root fails doctor.
+    write_cfg(&dir.path().join("missing-root"), None);
+    let doctor_bad_root = parsed(&cli(dir.path(), &["doctor", "-c", cfg_arg, "--json"]), 1);
+    assert!(
+        doctor_bad_root["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["check"] == "file_server.web.root" && c["status"] == "fail"),
+        "{doctor_bad_root}"
+    );
+}

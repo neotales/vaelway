@@ -181,6 +181,7 @@ async fn inspect(config: &VaelwayConfig, upstreams: bool, checks: &mut Vec<Value
     if !config.ip_lists.is_empty() {
         inspect_ip_lists(config, checks);
     }
+    inspect_file_servers(config, checks);
     if upstreams {
         let mut addresses = std::collections::BTreeSet::new();
         for service in config.services.values() {
@@ -330,6 +331,65 @@ fn inspect_ip_lists(config: &VaelwayConfig, checks: &mut Vec<Value>) {
                             }
                         }
                     },
+                }
+            }
+        }
+    }
+}
+
+fn inspect_file_servers(config: &VaelwayConfig, checks: &mut Vec<Value>) {
+    for (name, route) in &config.routes {
+        let Some(fs_cfg) = &route.file_server else {
+            continue;
+        };
+        match fs::canonicalize(&fs_cfg.root) {
+            Err(error) => checks.push(check(
+                &format!("file_server.{name}.root"),
+                "fail",
+                format!("cannot resolve {}: {error}", fs_cfg.root.display()),
+                "Create the static root directory and grant Vaelway read/search permission.",
+            )),
+            Ok(root_canon) => {
+                let is_readable_dir = root_canon.is_dir() && fs::read_dir(&root_canon).is_ok();
+                if !is_readable_dir {
+                    checks.push(check(
+                        &format!("file_server.{name}.root"),
+                        "fail",
+                        format!("{} is not a readable directory", fs_cfg.root.display()),
+                        "Ensure file_server.root is an existing directory readable by Vaelway.",
+                    ));
+                    continue;
+                }
+                checks.push(check(
+                    &format!("file_server.{name}.root"),
+                    "pass",
+                    format!("{} (readable directory)", root_canon.display()),
+                    "",
+                ));
+                if let Some(fallback) = &fs_cfg.fallback {
+                    let fb_cand = root_canon.join(fallback);
+                    let fb_ok = fs::canonicalize(&fb_cand).is_ok_and(|fb_canon| {
+                        fb_canon.starts_with(&root_canon)
+                            && fb_canon.is_file()
+                            && fs::File::open(&fb_canon).is_ok()
+                    });
+                    checks.push(check(
+                        &format!("file_server.{name}.fallback"),
+                        if fb_ok { "pass" } else { "fail" },
+                        if fb_ok {
+                            format!("{fallback} (readable inside root)")
+                        } else {
+                            format!(
+                                "fallback '{fallback}' in {} is missing, escapes root, or is unreadable",
+                                fs_cfg.root.display()
+                            )
+                        },
+                        if fb_ok {
+                            ""
+                        } else {
+                            "Ensure file_server.fallback points to a readable file inside file_server.root."
+                        },
+                    ));
                 }
             }
         }

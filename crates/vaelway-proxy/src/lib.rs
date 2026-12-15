@@ -7,6 +7,7 @@ pub mod health;
 pub mod l4;
 pub mod l7;
 pub mod proxy_protocol;
+mod static_files;
 
 pub use engine::ProxyEngine;
 pub use health::{HealthRegistry, SelectedUpstream, UpstreamPoolState};
