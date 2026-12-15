@@ -131,3 +131,83 @@ fn admin_hash_and_session_references_are_resolved_once_and_synced() {
         ConfigLoader::load(&options.with_env_overrides(Vec::<(String, String)>::new())).is_err()
     );
 }
+
+#[test]
+fn http_ip_list_headers_use_secret_only_single_pass_substitution_and_sync_patch() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.ucl");
+    fs::write(
+        &path,
+        r#"ip_lists "corp.feed" {
+            source = "http";
+            url = "https://feeds.example.com/ips.txt";
+            headers {
+                Authorization = "Bearer ${FEED_TOKEN}";
+                "X-Literal" = "prefix$foo";
+            }
+        }"#,
+    )
+    .unwrap();
+    let base_options = LoadOptions::for_file(&path).with_env_prefix(None);
+
+    let missing_err = ConfigLoader::load(
+        &base_options
+            .clone()
+            .with_env_overrides([("FEED_TOKEN_OTHER", "unused")]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(missing_err.contains("FEED_TOKEN"), "{missing_err}");
+    assert!(
+        missing_err.contains("ip_lists.corp.feed.headers.Authorization"),
+        "{missing_err}"
+    );
+
+    let missing_explicit = {
+        let p = dir.path().join("missing.ucl");
+        fs::write(
+            &p,
+            r#"ip_lists "feed" {
+                source = "http";
+                url = "https://feeds.example.com/ips.txt";
+                headers { Authorization = "${MISSING_FEED_TOKEN}"; }
+            }"#,
+        )
+        .unwrap();
+        p
+    };
+    let err = ConfigLoader::load(
+        &LoadOptions::for_file(&missing_explicit)
+            .with_env_prefix(None)
+            .with_env_overrides(Vec::<(String, String)>::new()),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("MISSING_FEED_TOKEN"), "{err}");
+    assert!(err.contains("ip_lists.feed.headers.Authorization"), "{err}");
+
+    let loaded = ConfigLoader::load(
+        &base_options.with_env_overrides([("FEED_TOKEN", "tok$raw${NO_DOUBLE_EXPAND}")]),
+    )
+    .unwrap();
+    let vaelway_core::config::IpListConfig::Http { headers, .. } =
+        loaded.config.ip_lists.get("corp.feed").unwrap()
+    else {
+        panic!("expected http ip_list");
+    };
+    assert_eq!(
+        headers["Authorization"].expose(),
+        "Bearer tok$raw${NO_DOUBLE_EXPAND}"
+    );
+    assert_eq!(headers["X-Literal"].expose(), "prefix$foo");
+
+    let fragment = loaded.to_config_patch("file", 100).fragment;
+    assert_eq!(
+        fragment["ip_lists"]["corp.feed"]["headers"]["Authorization"],
+        "Bearer tok$raw${NO_DOUBLE_EXPAND}"
+    );
+    assert_eq!(
+        fragment["ip_lists"]["corp.feed"]["headers"]["X-Literal"],
+        "prefix$foo"
+    );
+}

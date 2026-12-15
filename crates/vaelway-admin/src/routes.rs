@@ -419,6 +419,7 @@ async fn add_ip_list_entry(
         }
         let cidr = vaelway_core::ip_matcher::parse_ip_entry(&body.cidr, true)
             .map_err(ApiError::bad_request)?;
+        let cidr = vaelway_core::ip_matcher::normalize_ip_net(cidr);
         let ttl = match body.ttl {
             Some(ttl) => Some(ttl),
             None => match state.runtime.current_config().await.ip_lists.get(&name) {

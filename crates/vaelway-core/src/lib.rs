@@ -524,4 +524,31 @@ mod tests {
                 .any(|i| i.path == "routes.api_route.ip_filter.allow_lists[0]")
         );
     }
+
+    #[test]
+    fn ip_lists_reject_mapped_catch_all_and_zero_api_default_ttl() {
+        let mut cfg = VaelwayConfig::default();
+        cfg.ip_lists.insert(
+            "mapped_all".to_owned(),
+            IpListConfig::Inline {
+                cidrs: vec!["::ffff:0.0.0.0/96".parse().unwrap()],
+                allow_catch_all: false,
+            },
+        );
+        cfg.ip_lists.insert(
+            "api_zero_ttl".to_owned(),
+            IpListConfig::Api {
+                max_entries: 10,
+                default_ttl: Some(ConfigDuration::from_secs(0)),
+                allow_catch_all: false,
+            },
+        );
+        let issues = cfg.validate().expect_err("expected validation errors");
+        assert!(issues.iter().any(|i| i.path == "ip_lists.mapped_all.cidrs"));
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "ip_lists.api_zero_ttl.default_ttl")
+        );
+    }
 }

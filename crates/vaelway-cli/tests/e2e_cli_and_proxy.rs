@@ -1343,3 +1343,63 @@ async fn cli_ip_list_subcommands_against_live_runtime() {
 
     running.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_live_explain_succeeds_with_redacted_http_ip_list_headers() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = TempDir::new().unwrap();
+
+    let mut cfg = VaelwayConfig {
+        state_dir: dir.path().join("state"),
+        ..Default::default()
+    };
+    cfg.tls.store = CertStoreConfig::Memory;
+    cfg.listeners.insert(
+        "http".into(),
+        ListenerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        },
+    );
+    cfg.admin.enabled = true;
+    cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
+    cfg.admin
+        .bearer_tokens
+        .push(vaelway_core::types::SecretString::new(TOKEN));
+
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert(
+        "Authorization".to_owned(),
+        vaelway_core::types::SecretString::new("Bearer top-secret-feed-token"),
+    );
+    cfg.ip_lists.insert(
+        "remote_feed".into(),
+        vaelway_core::config::IpListConfig::Http {
+            url: "https://feeds.example.invalid/list.txt".to_owned(),
+            interval: vaelway_core::types::ConfigDuration::from_secs(3600),
+            timeout: vaelway_core::types::ConfigDuration::from_secs(1),
+            headers,
+            allow_insecure_http: false,
+            allow_private_ips: false,
+            max_bytes: vaelway_core::types::ConfigByteSize::from_bytes(1024 * 1024),
+            max_entries: 100,
+            min_entries: 1,
+            max_stale: vaelway_core::types::ConfigDuration::from_secs(3600),
+            allow_catch_all: false,
+        },
+    );
+
+    let running = VaelwayRuntime::start(RuntimeOptions {
+        initial_config: Some(cfg),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let base = format!("http://{}", running.admin_addr().unwrap());
+
+    let explanation = remote(dir.path(), &base, &["explain"]).await;
+    assert_eq!(explanation["ok"], true, "{explanation}");
+    assert_eq!(explanation["source"], "live", "{explanation}");
+
+    running.shutdown().await.unwrap();
+}

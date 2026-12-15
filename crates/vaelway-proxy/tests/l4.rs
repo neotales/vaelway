@@ -663,3 +663,52 @@ async fn tcp_service_sni_ip_filter_drops_before_tls_handshake() {
     backend_a.abort();
     backend_b.abort();
 }
+
+#[tokio::test]
+async fn tcp_global_ip_filter_enforces_peer_ip_even_with_use_forwarded_ip_enabled() {
+    let (address, backend) = echo_backend(false, b"PONG").await;
+    let mut cfg = config(address, TcpTlsMode::RawTls);
+    cfg.ip_lists.insert(
+        "global_deny".into(),
+        IpListConfig::Inline {
+            cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_catch_all: false,
+        },
+    );
+    cfg.security.ip_filter = Some(IpFilterConfig {
+        deny_lists: vec!["global_deny".into()],
+        ..IpFilterConfig::default()
+    });
+    cfg.security.ip_filter_use_forwarded_ip = true;
+
+    let proxy = common::Running::new(cfg).await;
+    proxy
+        .engine
+        .ip_lists()
+        .upsert_list("global_deny", IpListSourceKind::Inline, 10, false);
+    proxy
+        .engine
+        .ip_lists()
+        .update_compiled("global_deny", &["127.0.0.1/32".parse().unwrap()], None, 1)
+        .unwrap();
+
+    let mut raw = TcpStream::connect(proxy.address).await.unwrap();
+    let _ = raw
+        .write_all(&[0x16, 0x03, 0x01, 0x00, 0x05, 1, 0, 0, 1, 0])
+        .await;
+    let mut buf = [0_u8; 64];
+    match tokio::time::timeout(Duration::from_secs(2), raw.read(&mut buf))
+        .await
+        .unwrap()
+    {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!("expected immediate pre-TLS drop, got {other:?}"),
+    }
+    proxy.shutdown().await;
+    backend.abort();
+}

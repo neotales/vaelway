@@ -258,7 +258,7 @@ impl ProxyEngine {
                         }
                     };
                     let _ = stream.set_nodelay(true);
-                    if self.pre_tls_denied(peer) {
+                    if self.pre_tls_denied(peer, state.config.protocol) {
                         drop(stream);
                         continue;
                     }
@@ -375,9 +375,11 @@ impl ProxyEngine {
         }
     }
 
-    fn pre_tls_denied(&self, peer: std::net::SocketAddr) -> bool {
+    fn pre_tls_denied(&self, peer: std::net::SocketAddr, protocol: ListenerProtocol) -> bool {
         let active = self.active.load();
-        if !active.snapshot.ip_filter_use_forwarded_ip
+        let evaluate_on_peer =
+            protocol == ListenerProtocol::Tcp || !active.snapshot.ip_filter_use_forwarded_ip;
+        if evaluate_on_peer
             && let Some(filter) = &active.snapshot.global_ip_filter
             && let Some(list) = self.ip_lists.matches_filter(filter, peer.ip())
         {

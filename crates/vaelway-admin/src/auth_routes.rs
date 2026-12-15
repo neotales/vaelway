@@ -109,7 +109,7 @@ pub(crate) async fn login(
         || (peer.is_some_and(|ip| {
             ip.is_loopback()
                 || state.config.trusted_proxy.as_ref().is_some_and(|p| {
-                    p.enabled && p.trusted_cidrs.iter().any(|net| net.contains(&ip))
+                    p.enabled && crate::auth::is_trusted_admin_proxy_peer(&state, p, ip)
                 })
         }) && headers
             .get("x-forwarded-proto")

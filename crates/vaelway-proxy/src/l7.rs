@@ -248,7 +248,10 @@ fn is_trusted_hop(
     trusted_lists: &[String],
     ip_lists: &IpListRegistry,
 ) -> bool {
-    trusted.iter().any(|net| net.contains(&ip)) || ip_lists.matches_any_list(trusted_lists, ip)
+    trusted
+        .iter()
+        .any(|net| vaelway_core::ip_matcher::ip_matches_net(net, ip))
+        || ip_lists.matches_any_list(trusted_lists, ip)
 }
 
 fn resolve_client_ip(

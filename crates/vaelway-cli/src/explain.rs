@@ -35,6 +35,11 @@ pub(crate) async fn run(args: &Cli, request: &Explain) -> Result<Value> {
         config.admin.enabled = false;
         config.admin.bearer_tokens.clear();
         config.acme.eab_hmac_key = None;
+        for list_cfg in config.ip_lists.values_mut() {
+            if let IpListConfig::Http { headers, .. } = list_cfg {
+                headers.clear();
+            }
+        }
         // GET /config retains file weights. Overlay the authoritative deployment ledger.
         let deployments: Vec<vaelway_core::traits::ServiceDeploymentView> =
             serde_json::from_value(client.get(&["deployments"], &[]).await?)?;

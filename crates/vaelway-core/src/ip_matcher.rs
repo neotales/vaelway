@@ -5,6 +5,9 @@ use std::net::IpAddr;
 
 use ipnet::IpNet;
 
+const IPV4_MAPPED_START: u128 = 0x0000_ffff_0000_0000;
+const IPV4_MAPPED_END: u128 = 0x0000_ffff_ffff_ffff;
+
 /// Immutable compiled IP matcher. Construction coalesces overlapping and adjacent networks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompiledIpList {
@@ -33,7 +36,18 @@ impl CompiledIpList {
                             .unwrap_or(0);
                         ipv4.push((start, start | mask));
                     } else {
-                        ipv6.push((u128::from(net.network()), u128::from(net.broadcast())));
+                        let start = u128::from(net.network());
+                        let end = u128::from(net.broadcast());
+                        if start <= IPV4_MAPPED_END && end >= IPV4_MAPPED_START {
+                            let lo = start.max(IPV4_MAPPED_START) - IPV4_MAPPED_START;
+                            let hi = end.min(IPV4_MAPPED_END) - IPV4_MAPPED_START;
+                            if let (Ok(v4_start), Ok(v4_end)) =
+                                (u32::try_from(lo), u32::try_from(hi))
+                            {
+                                ipv4.push((v4_start, v4_end));
+                            }
+                        }
+                        ipv6.push((start, end));
                     }
                 }
             }
@@ -129,11 +143,12 @@ pub fn parse_ip_entry(input: &str, allow_catch_all: bool) -> Result<IpNet, Strin
     if trimmed.is_empty() {
         return Err("empty IP address or CIDR".to_owned());
     }
-    let net = trimmed
-        .parse::<IpNet>()
-        .or_else(|_| trimmed.parse::<IpAddr>().map(IpNet::from))
-        .map_err(|_| format!("invalid IP address or CIDR: {trimmed}"))?
-        .trunc();
+    let net = normalize_ip_net(
+        trimmed
+            .parse::<IpNet>()
+            .or_else(|_| trimmed.parse::<IpAddr>().map(IpNet::from))
+            .map_err(|_| format!("invalid IP address or CIDR: {trimmed}"))?,
+    );
     if net.prefix_len() == 0 && !allow_catch_all {
         return Err("catch-all network (/0) requires allow_catch_all = true".to_owned());
     }
@@ -270,5 +285,36 @@ mod tests {
         assert!(parse_ip_list_text("192.0.2.1\n192.0.2.2", 1, false).is_err());
         assert!(parse_ip_list_text("[\"192.0.2.1\", \"192.0.2.2\"]", 1, false).is_err());
         assert!(parse_ip_list_text("[\"\"]", 10, false).is_err());
+    }
+
+    #[test]
+    fn parse_ip_entry_normalizes_and_rejects_mapped_catch_all() {
+        assert!(parse_ip_entry("::ffff:0.0.0.0/96", false).is_err());
+        assert_eq!(
+            parse_ip_entry("::ffff:0.0.0.0/96", true).unwrap(),
+            "0.0.0.0/0".parse::<IpNet>().unwrap()
+        );
+        assert_eq!(
+            parse_ip_entry("::ffff:192.0.2.9/120", false).unwrap(),
+            "192.0.2.0/24".parse::<IpNet>().unwrap()
+        );
+    }
+
+    #[test]
+    fn wide_ipv6_spanning_mapped_range_matches_ipv4_consistently() {
+        let all = CompiledIpList::new(&["::/0".parse().unwrap()]);
+        assert!(all.contains("192.0.2.1".parse().unwrap()));
+        assert!(all.contains("::ffff:192.0.2.1".parse().unwrap()));
+        assert!(all.contains("2001:db8::1".parse().unwrap()));
+
+        let wide_80 = CompiledIpList::new(&["::/80".parse().unwrap()]);
+        assert!(wide_80.contains("198.51.100.42".parse().unwrap()));
+        assert!(wide_80.contains("::ffff:198.51.100.42".parse().unwrap()));
+        assert!(wide_80.contains("::1".parse().unwrap()));
+        assert!(!wide_80.contains("2001:db8::1".parse().unwrap()));
+
+        let v6_only = CompiledIpList::new(&["2001:db8::/32".parse().unwrap()]);
+        assert!(!v6_only.contains("192.0.2.1".parse().unwrap()));
+        assert!(v6_only.contains("2001:db8::42".parse().unwrap()));
     }
 }

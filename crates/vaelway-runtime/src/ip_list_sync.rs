@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use vaelway_admin::IpListAdminOps;
 use vaelway_core::VaelwayConfig;
-use vaelway_core::config::IpListConfig;
+use vaelway_core::config::{IpListConfig, is_valid_ip_list_name};
 use vaelway_core::error::VaelwayError;
 use vaelway_core::ip_lists::{
     ApiBanFile, ApiIpEntry, IpListRegistry, IpListSourceKind, IpListStatus, LkgFeedFile,
@@ -90,6 +90,13 @@ impl IpListController {
 
     /// Reconciles configured `ip_lists` at startup or after a hot-reload.
     pub async fn sync_config(&self, config: &VaelwayConfig) -> Result<(), VaelwayError> {
+        for name in config.ip_lists.keys() {
+            if !is_valid_ip_list_name(name) {
+                return Err(VaelwayError::Config(format!(
+                    "invalid ip_list name '{name}': must be 1..=64 chars matching [A-Za-z0-9._-]+ without '..' or path separators"
+                )));
+            }
+        }
         tokio::fs::create_dir_all(&self.dir).await?;
         let active_names: BTreeSet<String> = config.ip_lists.keys().cloned().collect();
 
@@ -188,20 +195,20 @@ impl IpListController {
                 allow_catch_all,
                 ..
             } => {
-                let spec = HttpSpec {
-                    name: name.to_owned(),
-                    url,
-                    timeout: timeout.as_duration(),
-                    headers,
+                let spec = build_http_spec(
+                    name,
+                    &url,
+                    timeout.as_duration(),
+                    &headers,
                     allow_insecure_http,
                     allow_private_ips,
                     max_bytes,
                     max_entries,
                     min_entries,
-                    max_stale_secs: duration_to_i64(max_stale.as_duration()),
+                    duration_to_i64(max_stale.as_duration()),
                     allow_catch_all,
-                    lkg_path: self.lkg_path(name),
-                };
+                    self.lkg_path(name)?,
+                );
                 let meta = meta.unwrap_or_else(|| Arc::new(Mutex::new(HttpSyncMeta::default())));
                 refresh_http_once(&spec, &self.registry, &lock, &meta).await;
             }
@@ -232,12 +239,21 @@ impl IpListController {
         join_workers(tasks).await;
     }
 
-    fn lkg_path(&self, name: &str) -> PathBuf {
-        self.dir.join(format!("{name}.lkg.json"))
+    fn validated_list_path(&self, name: &str, suffix: &str) -> Result<PathBuf, VaelwayError> {
+        if !is_valid_ip_list_name(name) {
+            return Err(VaelwayError::Config(format!(
+                "invalid ip_list name '{name}': must be 1..=64 chars matching [A-Za-z0-9._-]+ without '..' or path separators"
+            )));
+        }
+        Ok(self.dir.join(format!("{name}.{suffix}")))
     }
 
-    fn api_path(&self, name: &str) -> PathBuf {
-        self.dir.join(format!("{name}.api.json"))
+    fn lkg_path(&self, name: &str) -> Result<PathBuf, VaelwayError> {
+        self.validated_list_path(name, "lkg.json")
+    }
+
+    fn api_path(&self, name: &str) -> Result<PathBuf, VaelwayError> {
+        self.validated_list_path(name, "api.json")
     }
 
     async fn sync_list_entry(
@@ -294,7 +310,7 @@ impl IpListController {
                 state.workers.insert(name.to_owned(), worker);
             }
             IpListConfig::Http { .. } => {
-                self.sync_http_entry(state, name, list_cfg, lock).await;
+                self.sync_http_entry(state, name, list_cfg, lock).await?;
             }
             IpListConfig::Api {
                 max_entries,
@@ -312,7 +328,7 @@ impl IpListController {
                     *allow_catch_all,
                 );
                 if !already_api {
-                    let api_path = self.api_path(name);
+                    let api_path = self.api_path(name)?;
                     load_api_into_registry(name, &api_path, &self.registry, &lock).await;
                 }
                 let count = self
@@ -331,7 +347,7 @@ impl IpListController {
         name: &str,
         list_cfg: &IpListConfig,
         lock: Arc<Mutex<()>>,
-    ) {
+    ) -> Result<(), VaelwayError> {
         let IpListConfig::Http {
             url,
             interval,
@@ -346,8 +362,13 @@ impl IpListController {
             allow_catch_all,
         } = list_cfg
         else {
-            return;
+            return Ok(());
         };
+        let lkg_path = self.lkg_path(name)?;
+        let url_changed = matches!(
+            state.configs.get(name),
+            Some(IpListConfig::Http { url: prev_url, .. }) if prev_url != url
+        );
         self.registry
             .upsert_list(name, IpListSourceKind::Http, *max_entries, *allow_catch_all);
         let meta = state
@@ -355,10 +376,13 @@ impl IpListController {
             .entry(name.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(HttpSyncMeta::default())))
             .clone();
-        let lkg_path = self.lkg_path(name);
+        if url_changed {
+            *meta.lock().await = HttpSyncMeta::default();
+        }
         let max_stale_secs = duration_to_i64(max_stale.as_duration());
         load_lkg_into_registry(
             name,
+            url,
             &lkg_path,
             *max_entries,
             *allow_catch_all,
@@ -367,20 +391,20 @@ impl IpListController {
             &meta,
         )
         .await;
-        let spec = HttpSpec {
-            name: name.to_owned(),
-            url: url.clone(),
-            timeout: timeout.as_duration(),
-            headers: headers.clone(),
-            allow_insecure_http: *allow_insecure_http,
-            allow_private_ips: *allow_private_ips,
-            max_bytes: *max_bytes,
-            max_entries: *max_entries,
-            min_entries: *min_entries,
+        let spec = build_http_spec(
+            name,
+            url,
+            timeout.as_duration(),
+            headers,
+            *allow_insecure_http,
+            *allow_private_ips,
+            *max_bytes,
+            *max_entries,
+            *min_entries,
             max_stale_secs,
-            allow_catch_all: *allow_catch_all,
+            *allow_catch_all,
             lkg_path,
-        };
+        );
         let worker = spawn_http_worker(
             list_cfg.clone(),
             spec,
@@ -390,6 +414,7 @@ impl IpListController {
             meta,
         );
         state.workers.insert(name.to_owned(), worker);
+        Ok(())
     }
 
     async fn stop_changed_workers(
@@ -423,7 +448,7 @@ impl IpListController {
             version: 1,
             entries,
         };
-        let path = self.api_path(name);
+        let path = self.api_path(name)?;
         let count = file.entries.len();
         write_atomic_json_async(path, file).await?;
         set_list_metrics(name, count, false);
@@ -446,6 +471,9 @@ impl IpListController {
                     () = tokio::time::sleep(Duration::from_secs(1)) => {
                         let pruned = registry.prune_expired_api_entries(now_unix());
                         for name in pruned {
+                            if !is_valid_ip_list_name(&name) {
+                                continue;
+                            }
                             let lock = lock_for_map(&list_locks, &name);
                             let _guard = lock.lock().await;
                             if let Some((_, entries)) = registry.entries(&name, 0, usize::MAX) {
@@ -550,8 +578,24 @@ struct FileSpec {
 struct HttpSpec {
     name: String,
     url: String,
-    timeout: Duration,
     headers: BTreeMap<String, SecretString>,
+    max_entries: usize,
+    min_entries: usize,
+    max_stale_secs: i64,
+    allow_catch_all: bool,
+    lkg_path: PathBuf,
+    client: Result<SafeOutboundClient, String>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal constructor mapping IpListConfig::Http fields to HttpSpec"
+)]
+fn build_http_spec(
+    name: &str,
+    url: &str,
+    timeout: Duration,
+    headers: &BTreeMap<String, SecretString>,
     allow_insecure_http: bool,
     allow_private_ips: bool,
     max_bytes: ConfigByteSize,
@@ -560,6 +604,27 @@ struct HttpSpec {
     max_stale_secs: i64,
     allow_catch_all: bool,
     lkg_path: PathBuf,
+) -> HttpSpec {
+    let policy = OutboundPolicy {
+        allow_insecure_http,
+        allow_private_ips,
+        allow_link_local: false,
+        connect_timeout: Duration::from_secs(10).min(timeout),
+        request_timeout: timeout,
+        max_response_bytes: usize::try_from(max_bytes.as_u64()).unwrap_or(usize::MAX),
+    };
+    let client = SafeOutboundClient::build(policy).map_err(|e| e.to_string());
+    HttpSpec {
+        name: name.to_owned(),
+        url: url.to_owned(),
+        headers: headers.clone(),
+        max_entries,
+        min_entries,
+        max_stale_secs,
+        allow_catch_all,
+        lkg_path,
+        client,
+    }
 }
 
 type FileSignature = (Option<SystemTime>, u64);
@@ -668,7 +733,14 @@ fn spawn_http_worker(
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let interval = interval.max(Duration::from_millis(100));
     let task = tokio::spawn(async move {
-        refresh_http_once(&spec, &registry, &lock, &meta).await;
+        if *stop_rx.borrow() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => return,
+            () = refresh_http_once(&spec, &registry, &lock, &meta) => {}
+        }
         loop {
             if *stop_rx.borrow() {
                 break;
@@ -677,7 +749,11 @@ fn spawn_http_worker(
                 biased;
                 _ = stop_rx.changed() => break,
                 () = tokio::time::sleep(interval) => {
-                    refresh_http_once(&spec, &registry, &lock, &meta).await;
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => break,
+                        () = refresh_http_once(&spec, &registry, &lock, &meta) => {}
+                    }
                 }
             }
         }
@@ -689,8 +765,13 @@ fn spawn_http_worker(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal LKG loader separating path, policy bounds, and sync state"
+)]
 async fn load_lkg_into_registry(
     name: &str,
+    expected_url: &str,
     path: &Path,
     max_entries: usize,
     allow_catch_all: bool,
@@ -708,11 +789,25 @@ async fn load_lkg_into_registry(
             return;
         }
     };
+    if lkg
+        .url
+        .as_deref()
+        .is_some_and(|cached_url| cached_url != expected_url)
+    {
+        tracing::warn!(list = %name, "ignoring LKG IP list cached for a different URL");
+        *meta.lock().await = HttpSyncMeta::default();
+        return;
+    }
     if lkg.cidrs.len() > max_entries {
         tracing::warn!(list = %name, "ignoring LKG IP list exceeding max_entries");
         return;
     }
-    if !allow_catch_all && lkg.cidrs.iter().any(|net| net.prefix_len() == 0) {
+    if !allow_catch_all
+        && lkg
+            .cidrs
+            .iter()
+            .any(|net| normalize_ip_net(*net).prefix_len() == 0)
+    {
         tracing::warn!(list = %name, "ignoring LKG IP list containing /0 catch-all");
         return;
     }
@@ -773,15 +868,7 @@ async fn fetch_and_apply_http(
     cur_etag: Option<String>,
     cur_lm: Option<String>,
 ) -> Result<usize, String> {
-    let policy = OutboundPolicy {
-        allow_insecure_http: spec.allow_insecure_http,
-        allow_private_ips: spec.allow_private_ips,
-        allow_link_local: false,
-        connect_timeout: Duration::from_secs(10).min(spec.timeout),
-        request_timeout: spec.timeout,
-        max_response_bytes: usize::try_from(spec.max_bytes.as_u64()).unwrap_or(usize::MAX),
-    };
-    let client = SafeOutboundClient::build(policy).map_err(|e| e.to_string())?;
+    let client = spec.client.as_ref().map_err(Clone::clone)?;
     let response = client
         .get_bounded(
             &spec.url,
@@ -810,6 +897,7 @@ async fn fetch_and_apply_http(
                 let cidrs: Vec<IpNet> = entries.into_iter().map(|e| e.cidr).collect();
                 let lkg = LkgFeedFile {
                     version: 1,
+                    url: Some(spec.url.clone()),
                     etag: next_etag,
                     last_modified: next_lm,
                     fetched_at: now,
@@ -842,6 +930,7 @@ async fn fetch_and_apply_http(
                 .map_err(|e| e.to_string())?;
             let lkg = LkgFeedFile {
                 version: 1,
+                url: Some(spec.url.clone()),
                 etag: etag.clone(),
                 last_modified: last_modified.clone(),
                 fetched_at: now,
@@ -903,8 +992,15 @@ async fn load_api_into_registry(
 }
 
 async fn join_workers(tasks: Vec<JoinHandle<()>>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     for mut task in tasks {
-        match tokio::time::timeout(Duration::from_secs(5), &mut task).await {
+        if task.is_finished() {
+            if let Err(err) = task.await {
+                tracing::warn!(%err, "ip_list worker failed");
+            }
+            continue;
+        }
+        match tokio::time::timeout_at(deadline, &mut task).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => tracing::warn!(%err, "ip_list worker failed"),
             Err(_) => {
@@ -993,4 +1089,122 @@ fn lock_for_map(
         .entry(name.to_owned())
         .or_insert_with(|| Arc::new(Mutex::new(())))
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn load_lkg_rejects_mapped_catch_all_and_mismatched_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = IpListRegistry::new();
+        registry.upsert_list("feed", IpListSourceKind::Http, 10, false);
+        let meta = Mutex::new(HttpSyncMeta {
+            etag: Some("\"old-etag\"".to_owned()),
+            last_modified: Some("Wed, 01 Jan 2025 00:00:00 GMT".to_owned()),
+            fetched_at: Some(100),
+        });
+
+        let mapped_path = dir.path().join("mapped.lkg.json");
+        let mapped_lkg = LkgFeedFile {
+            version: 1,
+            url: Some("https://feeds.example.com/list.txt".to_owned()),
+            etag: Some("\"v1\"".to_owned()),
+            last_modified: None,
+            fetched_at: now_unix(),
+            cidrs: vec!["::ffff:0.0.0.0/96".parse().unwrap()],
+        };
+        write_atomic_json(&mapped_path, &mapped_lkg).unwrap();
+        load_lkg_into_registry(
+            "feed",
+            "https://feeds.example.com/list.txt",
+            &mapped_path,
+            10,
+            false,
+            3600,
+            &registry,
+            &meta,
+        )
+        .await;
+        assert_eq!(registry.status("feed").unwrap().entries, 0);
+
+        let valid_path = dir.path().join("other-url.lkg.json");
+        let other_url_lkg = LkgFeedFile {
+            version: 1,
+            url: Some("https://feeds.example.com/old.txt".to_owned()),
+            etag: Some("\"old\"".to_owned()),
+            last_modified: Some("Thu, 02 Jan 2025 00:00:00 GMT".to_owned()),
+            fetched_at: now_unix(),
+            cidrs: vec!["192.0.2.0/24".parse().unwrap()],
+        };
+        write_atomic_json(&valid_path, &other_url_lkg).unwrap();
+        load_lkg_into_registry(
+            "feed",
+            "https://feeds.example.com/new.txt",
+            &valid_path,
+            10,
+            false,
+            3600,
+            &registry,
+            &meta,
+        )
+        .await;
+        assert_eq!(registry.status("feed").unwrap().entries, 0);
+        let meta_guard = meta.lock().await;
+        assert_eq!(meta_guard.etag, None);
+        assert_eq!(meta_guard.last_modified, None);
+        assert_eq!(meta_guard.fetched_at, None);
+    }
+
+    #[tokio::test]
+    async fn sync_config_rejects_invalid_ip_list_name_and_stalled_http_shutdown_is_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = IpListController::new(dir.path());
+        let mut bad_cfg = VaelwayConfig::default();
+        bad_cfg.ip_lists.insert(
+            "../escape".to_owned(),
+            IpListConfig::Api {
+                max_entries: 10,
+                default_ttl: None,
+                allow_catch_all: false,
+            },
+        );
+        assert!(controller.sync_config(&bad_cfg).await.is_err());
+
+        // Hanging HTTP listener that accepts connections and never sends a response.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let mut cfg = VaelwayConfig::default();
+        cfg.ip_lists.insert(
+            "stalled".to_owned(),
+            IpListConfig::Http {
+                url: format!("http://{addr}/slow.txt"),
+                interval: ConfigDuration::from_secs(60),
+                timeout: ConfigDuration::from_secs(30),
+                headers: BTreeMap::new(),
+                allow_insecure_http: true,
+                allow_private_ips: true,
+                max_bytes: ConfigByteSize::from_bytes(1024 * 1024),
+                max_entries: 100,
+                min_entries: 1,
+                max_stale: ConfigDuration::from_secs(3600),
+                allow_catch_all: false,
+            },
+        );
+        controller.sync_config(&cfg).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(1), controller.shutdown())
+            .await
+            .expect("shutdown must cancel stalled HTTP worker immediately");
+        accept_task.abort();
+    }
 }

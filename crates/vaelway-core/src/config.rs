@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::VaelwayError;
 pub use crate::error::ValidationIssue;
+use crate::ip_matcher::normalize_ip_net;
 use crate::types::{ConfigByteSize, ConfigDuration, REDACTED_SENTINEL, SecretString};
 
 #[path = "dns_config.rs"]
@@ -2590,7 +2591,11 @@ fn validate_ip_lists(ip_lists: &BTreeMap<String, IpListConfig>, issues: &mut Vec
                 cidrs,
                 allow_catch_all,
             } => {
-                if !allow_catch_all && cidrs.iter().any(|net| net.prefix_len() == 0) {
+                if !allow_catch_all
+                    && cidrs
+                        .iter()
+                        .any(|net| normalize_ip_net(*net).prefix_len() == 0)
+                {
                     issues.push(ValidationIssue::new(
                         format!("ip_lists.{name}.cidrs"),
                         "catch-all /0 CIDR requires allow_catch_all = true",
@@ -2632,11 +2637,21 @@ fn validate_ip_lists(ip_lists: &BTreeMap<String, IpListConfig>, issues: &mut Vec
             IpListConfig::Http { .. } => {
                 validate_http_ip_list(name, cfg, issues);
             }
-            IpListConfig::Api { max_entries, .. } => {
+            IpListConfig::Api {
+                max_entries,
+                default_ttl,
+                ..
+            } => {
                 if *max_entries == 0 {
                     issues.push(ValidationIssue::new(
                         format!("ip_lists.{name}.max_entries"),
                         "max_entries must be > 0",
+                    ));
+                }
+                if default_ttl.is_some_and(|ttl| ttl.0.is_zero()) {
+                    issues.push(ValidationIssue::new(
+                        format!("ip_lists.{name}.default_ttl"),
+                        "default_ttl must be > 0",
                     ));
                 }
             }

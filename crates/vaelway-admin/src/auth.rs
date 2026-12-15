@@ -3,7 +3,7 @@
 //! Supports permitted no-auth mode, constant-time bearer / `API` key comparison,
 //! `Ed25519` `JWT` verification, signed local sessions, and trusted identity proxies.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
-use vaelway_core::config::{AdminConfig, JwtAuthConfig};
+use vaelway_core::config::{AdminConfig, JwtAuthConfig, TrustedProxyAuthConfig};
 use vaelway_core::error::VaelwayError;
 use vaelway_core::ip_matcher::ip_matches_net;
 use vaelway_observability::TraceContext;
@@ -310,6 +310,19 @@ pub(crate) fn normalize_metrics_path(raw: &str) -> String {
     }
 }
 
+/// Returns `true` when `ip` matches either inline `trusted_cidrs` or a named `trusted_lists` entry.
+pub(crate) fn is_trusted_admin_proxy_peer(
+    state: &AdminState,
+    proxy: &TrustedProxyAuthConfig,
+    ip: IpAddr,
+) -> bool {
+    proxy
+        .trusted_cidrs
+        .iter()
+        .any(|net| ip_matches_net(net, ip))
+        || state.ip_lists.matches_any_list(&proxy.trusted_lists, ip)
+}
+
 fn is_mutating(method: &Method) -> bool {
     matches!(
         *method,
@@ -353,13 +366,7 @@ pub(crate) fn authenticate_request(
     }
     if let Some(proxy) = &state.config.trusted_proxy
         && proxy.enabled
-        && peer.is_some_and(|ip| {
-            proxy
-                .trusted_cidrs
-                .iter()
-                .any(|net| ip_matches_net(net, ip))
-                || state.ip_lists.matches_any_list(&proxy.trusted_lists, ip)
-        })
+        && peer.is_some_and(|ip| is_trusted_admin_proxy_peer(state, proxy, ip))
     {
         if let Some(name) = &proxy.shared_secret_header {
             let supplied = headers

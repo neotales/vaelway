@@ -68,6 +68,9 @@ pub struct ApiIpEntry {
 pub struct LkgFeedFile {
     /// Schema format version (`1`).
     pub version: u32,
+    /// Optional source URL that produced this snapshot (for cache invalidation on URL change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     /// Optional HTTP `ETag` validator from the last successful fetch.
     pub etag: Option<String>,
     /// Optional HTTP `Last-Modified` header from the last successful fetch.
@@ -371,7 +374,11 @@ impl IpListRegistry {
                 meta.max_entries
             )));
         }
-        if !meta.allow_catch_all && cidrs.iter().any(|net| net.prefix_len() == 0) {
+        if !meta.allow_catch_all
+            && cidrs
+                .iter()
+                .any(|net| normalize_ip_net(*net).prefix_len() == 0)
+        {
             return Err(VaelwayError::Config(format!(
                 "ip_list '{name}' contains catch-all /0 CIDR without allow_catch_all = true"
             )));
@@ -726,5 +733,44 @@ mod tests {
         reg.remove_missing(&keep);
         assert_eq!(reg.statuses().len(), 1);
         assert!(reg.status("other").is_none());
+    }
+
+    #[test]
+    fn update_compiled_rejects_mapped_catch_all_unless_allowed() {
+        let reg = IpListRegistry::new();
+        reg.upsert_list("strict", IpListSourceKind::Inline, 10, false);
+        let mapped_all: IpNet = "::ffff:0.0.0.0/96".parse().unwrap();
+        assert!(
+            reg.update_compiled("strict", &[mapped_all], None, 1)
+                .is_err()
+        );
+
+        reg.upsert_list("permissive", IpListSourceKind::Inline, 10, true);
+        reg.update_compiled("permissive", &[mapped_all], None, 1)
+            .unwrap();
+        assert!(reg.contains_in_list("permissive", "192.0.2.5".parse().unwrap()));
+    }
+
+    #[test]
+    fn lkg_feed_file_deserializes_with_or_without_url() {
+        let legacy = r#"{"version":1,"etag":"\"v1\"","last_modified":null,"fetched_at":10,"cidrs":["192.0.2.0/24"]}"#;
+        let parsed: LkgFeedFile = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.url, None);
+        assert_eq!(parsed.cidrs.len(), 1);
+
+        let with_url = LkgFeedFile {
+            version: 1,
+            url: Some("https://feeds.example/list.txt".to_owned()),
+            etag: None,
+            last_modified: None,
+            fetched_at: 20,
+            cidrs: parsed.cidrs,
+        };
+        let roundtrip: LkgFeedFile =
+            serde_json::from_slice(&serde_json::to_vec(&with_url).unwrap()).unwrap();
+        assert_eq!(
+            roundtrip.url.as_deref(),
+            Some("https://feeds.example/list.txt")
+        );
     }
 }

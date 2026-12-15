@@ -2096,3 +2096,63 @@ async fn admin_ip_filter_and_trusted_proxy_lists_and_ip_list_endpoints() {
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn login_sets_secure_cookie_via_trusted_proxy_lists() {
+    use std::net::SocketAddr;
+
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt as _;
+    use vaelway_admin::external::vaelway_core::config::TrustedProxyAuthConfig;
+    use vaelway_admin::external::vaelway_core::ip_lists::IpListSourceKind;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut admin = password_admin();
+    admin.trusted_proxy = Some(TrustedProxyAuthConfig {
+        enabled: true,
+        trusted_cidrs: Vec::new(),
+        trusted_lists: vec!["proxies".to_owned()],
+        ..TrustedProxyAuthConfig::default()
+    });
+    let harness = Harness::start(false, admin, DashboardConfig::default()).await;
+    harness
+        .state
+        .ip_lists
+        .upsert_list("proxies", IpListSourceKind::Inline, 10, false);
+    harness
+        .state
+        .ip_lists
+        .update_compiled("proxies", &["10.10.0.0/16".parse().unwrap()], None, 1)
+        .unwrap();
+
+    let router = vaelway_admin::build_router(harness.state.clone());
+    let login_from = |peer: &str| {
+        let router = router.clone();
+        let peer: SocketAddr = peer.parse().unwrap();
+        async move {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header("content-type", "application/json")
+                .header("x-forwarded-proto", "https")
+                .body(Body::from(
+                    r#"{"username":"admin","password":"correct-password"}"#,
+                ))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = router.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.headers()["set-cookie"].to_str().unwrap().to_owned()
+        }
+    };
+
+    let trusted_cookie = login_from("10.10.1.5:5000").await;
+    assert!(trusted_cookie.starts_with("vaelway_session="));
+    assert!(trusted_cookie.contains("; Secure"), "{trusted_cookie}");
+
+    let untrusted_cookie = login_from("198.51.100.5:5000").await;
+    assert!(untrusted_cookie.starts_with("vaelway_session="));
+    assert!(!untrusted_cookie.contains("; Secure"), "{untrusted_cookie}");
+
+    harness.shutdown().await;
+}

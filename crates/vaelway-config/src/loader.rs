@@ -12,6 +12,7 @@ use neotales_config::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use vaelway_core::config::IpListConfig;
 use vaelway_core::traits::ConfigPatch;
 use vaelway_core::{VaelwayConfig, VaelwayError};
 
@@ -298,7 +299,7 @@ impl ConfigLoader {
 
         let env_map = build_env_snapshot(options);
         if options.interpolate_env {
-            expand_value_recursive(&mut value, &env_map, "")?;
+            expand_value_recursive(&mut value, &env_map, &[])?;
         }
 
         let hydrated = Builder::new().memory("merged", value.clone()).build()?;
@@ -488,34 +489,53 @@ fn sync_secret_values(value: &mut Value, config: &mut VaelwayConfig) {
             );
         }
     }
+    if let Value::Map(root) = value
+        && let Some(Value::Map(ip_lists)) = root.get_mut("ip_lists")
+    {
+        for (name, list_cfg) in &config.ip_lists {
+            if let IpListConfig::Http { headers, .. } = list_cfg
+                && let Some(Value::Map(list_map)) = ip_lists.get_mut(name)
+                && let Some(Value::Map(header_map)) = list_map.get_mut("headers")
+            {
+                for (header_name, secret) in headers {
+                    header_map.insert(
+                        header_name.clone(),
+                        Value::String(secret.expose().to_owned()),
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn expand_value_recursive(
     value: &mut Value,
     env_map: &BTreeMap<String, String>,
-    path: &str,
+    path: &[&str],
 ) -> Result<(), ConfigLoadError> {
-    if path == "admin.bearer_tokens"
-        || path == "admin.users.password_hash"
-        || path == "admin.session_secret"
-        || path == "admin.trusted_proxy.shared_secret"
-        || path == "acme.eab_hmac_key"
-        || path.starts_with("acme.dns.")
-            && matches!(
-                path.rsplit('.').next(),
-                Some(
-                    "api_token"
-                        | "api_key"
-                        | "secret_api_key"
-                        | "access_key_id"
-                        | "secret_access_key"
-                        | "session_token"
-                        | "client_secret"
-                        | "access_token"
-                        | "service_account_json"
-                )
+    if matches!(
+        path,
+        ["admin", "bearer_tokens" | "session_secret"]
+            | ["admin", "users", "password_hash"]
+            | ["admin", "trusted_proxy", "shared_secret"]
+            | ["acme", "eab_hmac_key"]
+            | ["ip_lists", _, "headers", ..]
+    ) || matches!(
+        path,
+        ["acme", "dns", field]
+            if matches!(
+                *field,
+                "api_token"
+                    | "api_key"
+                    | "secret_api_key"
+                    | "access_key_id"
+                    | "secret_access_key"
+                    | "session_token"
+                    | "client_secret"
+                    | "access_token"
+                    | "service_account_json"
             )
-    {
+    ) {
         return Ok(());
     }
     match value {
@@ -532,11 +552,9 @@ fn expand_value_recursive(
         }
         Value::Map(map) => {
             for (key, child) in map {
-                let child_path = if path.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{path}.{key}")
-                };
+                let mut child_path = Vec::with_capacity(path.len() + 1);
+                child_path.extend_from_slice(path);
+                child_path.push(key.as_str());
                 expand_value_recursive(child, env_map, &child_path)?;
             }
         }
