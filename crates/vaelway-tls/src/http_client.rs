@@ -53,6 +53,8 @@ impl Default for OutboundPolicy {
 pub enum BoundedFetchResponse {
     /// Server returned `2xx` with a body within `max_response_bytes`.
     Modified {
+        /// HTTP status code returned by the server (a 2xx other than 304).
+        status: u16,
         /// Response body bytes.
         body: Vec<u8>,
         /// Optional `ETag` response header.
@@ -399,6 +401,7 @@ impl SafeOutboundClient {
         let body = self.read_bounded(response).await?;
 
         Ok(BoundedFetchResponse::Modified {
+            status: status.as_u16(),
             body,
             etag: resp_etag,
             last_modified: resp_last_modified,
@@ -556,6 +559,7 @@ mod tests {
         assert_eq!(
             res,
             BoundedFetchResponse::Modified {
+                status: 200,
                 body: b"192.0.2.0/24\n".to_vec(),
                 etag: Some("\"v1\"".to_owned()),
                 last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_owned()),

@@ -890,6 +890,122 @@ async fn on_demand_tls_ask_approves_and_denies_handshakes() {
     ask_server.abort();
 }
 
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one live engine exercises the ALPN bypass denial"
+)]
+async fn on_demand_acme_alpn_plus_h2_cannot_bypass_ask_with_fallback() {
+    common::ring();
+    let dev_ca = Arc::new(
+        vaelway_tls::DevCa::generate(&vaelway_core::config::DevCaConfig::default()).unwrap(),
+    );
+    let ask_count = Arc::new(AtomicUsize::new(0));
+    let ask_counter = ask_count.clone();
+    let ask_app = axum::Router::new().route(
+        "/ask",
+        axum::routing::get(move || {
+            let counter = ask_counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::FORBIDDEN
+            }
+        }),
+    );
+    let ask_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ask_addr = ask_listener.local_addr().unwrap();
+    let ask_server = tokio::spawn(async move {
+        axum::serve(ask_listener, ask_app).await.unwrap();
+    });
+
+    let (backend_addr, backend) = common::backend().await;
+    let mut config = common::config(backend_addr);
+    {
+        let listener = config.listeners.get_mut("test").unwrap();
+        listener.protocol = ListenerProtocol::Https;
+        listener.tls = true;
+        listener.h2c = false;
+        listener.http2 = true;
+    }
+    config.tls.fallback_self_signed = true;
+    config.acme.enabled = true;
+    config.acme.email = Some("admin@example.com".into());
+    config.acme.agree_tos = true;
+
+    let resolver = Arc::new(vaelway_tls::DynamicCertResolver::new_ring());
+    let fallback = vaelway_tls::DevCa::generate_self_signed(&["localhost".into()], 1).unwrap();
+    resolver.set_fallback_from_stored(&fallback).unwrap();
+    let store: Arc<dyn vaelway_core::traits::CertificateStore> =
+        Arc::new(vaelway_tls::MemoryCertificateStore::new());
+    let ctrl = Arc::new(vaelway_tls::OnDemandController::new(
+        resolver.clone(),
+        store,
+    ));
+    ctrl.configure(
+        vaelway_core::config::OnDemandTlsConfig {
+            enabled: true,
+            ask_url: Some(format!("http://{ask_addr}/ask")),
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        Arc::new(vaelway_tls::DevCaOnDemandIssuer::new(dev_ca)),
+        None,
+        true,
+    )
+    .unwrap();
+
+    let snapshot = common::snapshot(config, 1);
+    let health = Arc::new(vaelway_proxy::HealthRegistry::new(snapshot.clone()));
+    let engine = Arc::new(
+        vaelway_proxy::ProxyEngine::new(
+            snapshot,
+            resolver,
+            health,
+            Arc::new(vaelway_deploy::SlotOutcomeRecorder::new()),
+            Arc::new(vaelway_tls::AcmeChallengeRegistry::new()),
+            Arc::new(vaelway_observability::AccessLogger::noop()),
+            Arc::new(vaelway_observability::OtlpSpanExporter::disabled()),
+        )
+        .unwrap()
+        .with_on_demand(ctrl),
+    );
+    let (stop, receiver) = tokio::sync::watch::channel(false);
+    let listeners = engine.start_listeners(receiver).await.unwrap();
+    let proxy_addr = listeners[0].bind;
+
+    // ALPN ["acme-tls/1", "h2"] is NOT sole-ALPN ACME: the ask hook must
+    // run and deny, even though a fallback cert is installed.
+    let client_cfg = vaelway_tls::build_upstream_tls_config_with_alpn(
+        &UpstreamTlsConfig {
+            insecure_skip_verify: true,
+            ..Default::default()
+        },
+        vec![b"acme-tls/1".to_vec(), b"h2".to_vec()],
+    )
+    .unwrap();
+    let connector = tokio_rustls::TlsConnector::from(client_cfg);
+    let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    let denied = connector
+        .connect(
+            rustls_pki_types::ServerName::try_from("denied.example.com".to_owned()).unwrap(),
+            tcp,
+        )
+        .await;
+    assert!(
+        denied.is_err(),
+        "acme-tls/1+h2 must not bypass ask via fallback cert"
+    );
+    assert!(ask_count.load(Ordering::SeqCst) >= 1, "ask hook must run");
+
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), engine.wait_for_shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    backend.abort();
+    ask_server.abort();
+}
+
 #[test]
 fn routing_priority_methods_headers_and_host_precedence() {
     let mut config = common::config("127.0.0.1:1".parse().unwrap());

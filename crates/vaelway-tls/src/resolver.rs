@@ -32,6 +32,15 @@ pub type PrewarmHook = Arc<dyn Fn(String) + Send + Sync>;
 /// ALPN protocol identifier for ACME TLS-ALPN-01 (RFC 8737).
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
+/// Returns `true` when `acme-tls/1` is the *sole* offered ALPN (RFC 8737 §3).
+///
+/// A client offering `["acme-tls/1", "h2"]` is not a TLS-ALPN-01 challenge
+/// client and must not bypass ordinary certificate resolution/issuance.
+#[must_use]
+pub fn is_sole_acme_tls_alpn<'a>(mut alpns: impl Iterator<Item = &'a [u8]>) -> bool {
+    alpns.next() == Some(ACME_TLS_ALPN) && alpns.next().is_none()
+}
+
 #[derive(Clone, Default)]
 struct CertTable {
     exact: HashMap<String, Arc<CertifiedKey>>,
@@ -43,7 +52,7 @@ struct CertTable {
 /// Lock-free [`ResolvesServerCert`] implementation backed by [`ArcSwap`].
 ///
 /// Resolution priority on TLS `ClientHello`:
-/// 1. If offered ALPN includes `acme-tls/1`, look up `server_name` strictly in `alpn_challenges`
+/// 1. If `acme-tls/1` is the sole offered ALPN, look up `server_name` strictly in `alpn_challenges`
 ///    (never falls back to regular certificates).
 /// 2. Exact lowercase SNI hostname match.
 /// 3. Single-label RFC 6125 wildcard match (`*.example.com` matches `a.example.com`, not `a.b.example.com`).
@@ -450,9 +459,7 @@ impl DynamicCertResolver {
 impl ResolvesServerCert for DynamicCertResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let table = self.table.load();
-        let is_acme_tls = client_hello
-            .alpn()
-            .is_some_and(|mut alpns| alpns.next() == Some(ACME_TLS_ALPN) && alpns.next().is_none());
+        let is_acme_tls = client_hello.alpn().is_some_and(is_sole_acme_tls_alpn);
         let sni = client_hello.server_name().map(str::to_ascii_lowercase);
 
         if is_acme_tls {

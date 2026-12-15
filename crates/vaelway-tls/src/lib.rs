@@ -22,7 +22,7 @@ pub use on_demand::{
 pub use resolver::{
     ACME_TLS_ALPN, DynamicCertResolver, build_upstream_tls_config,
     build_upstream_tls_config_with_alpn, build_upstream_tls_config_with_provider,
-    certified_key_from_pem,
+    certified_key_from_pem, is_sole_acme_tls_alpn,
 };
 pub use store::{
     AgeEncryptionConfig, FileCertificateStore, MemoryCertificateStore, VaelguardStoreStub,

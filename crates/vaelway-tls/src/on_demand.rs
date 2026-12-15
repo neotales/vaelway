@@ -121,7 +121,7 @@ pub fn normalize_on_demand_sni(sni: &str) -> Option<String> {
     if sni.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
-    let normalized = sni.trim_end_matches('.').to_ascii_lowercase();
+    let normalized = sni.strip_suffix('.').unwrap_or(sni).to_ascii_lowercase();
     if normalized.is_empty() {
         return None;
     }
@@ -154,6 +154,7 @@ pub fn is_valid_on_demand_sni(sni: &str, allow_local: bool) -> bool {
     }
     if !allow_local
         && (name == "localhost"
+            || name.ends_with(".localhost")
             || name.ends_with(".local")
             || name.ends_with(".internal")
             || name.ends_with(".arpa"))
@@ -169,7 +170,9 @@ pub fn is_valid_on_demand_sni(sni: &str, allow_local: bool) -> bool {
 /// suffix entry (with at least one label before the suffix).
 #[must_use]
 pub fn domain_matches_suffixes(domain: &str, suffixes: &[String]) -> bool {
+    let domain = domain.to_ascii_lowercase();
     suffixes.iter().any(|entry| {
+        let entry = entry.to_ascii_lowercase();
         if let Some(suffix) = entry.strip_prefix('.') {
             domain.len() > suffix.len() + 1 && domain.ends_with(entry.as_str())
         } else {
@@ -188,6 +191,7 @@ pub struct ActiveOnDemand {
     pub allow_local: bool,
     ask_client: Option<SafeOutboundClient>,
     semaphore: Arc<Semaphore>,
+    prewarm_semaphore: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for ActiveOnDemand {
@@ -295,12 +299,31 @@ impl OnDemandController {
             None
         };
         let semaphore = Arc::new(Semaphore::new(config.max_concurrent_issuances.max(1)));
+        let prewarm_permits = config
+            .max_concurrent_issuances
+            .saturating_mul(2)
+            .clamp(4, 32);
+        let prewarm_semaphore = Arc::new(Semaphore::new(prewarm_permits));
+        // A changed ask hook or suffix guard must not leave stale denials
+        // from the previous generation negative-cached.
+        let previous = self.active.load_full();
+        let stale = match &*previous {
+            Some(old) => {
+                old.config.ask_url != config.ask_url
+                    || old.config.allowed_domain_suffixes != config.allowed_domain_suffixes
+            }
+            None => true,
+        };
+        if stale {
+            lock(&self.negative_cache).clear();
+        }
         self.active.store(Arc::new(Some(Arc::new(ActiveOnDemand {
             config,
             issuer,
             allow_local,
             ask_client,
             semaphore,
+            prewarm_semaphore,
         }))));
         Ok(())
     }
@@ -461,6 +484,14 @@ impl OnDemandController {
             Self::record_outcome("hit");
             return Ok(());
         }
+        // Acquire the issuance semaphore before scanning the store so
+        // concurrent leaders cannot pile up disk listings.
+        let remaining = budget.saturating_sub(started.elapsed());
+        let _permit =
+            tokio::time::timeout(remaining, Arc::clone(&active.semaphore).acquire_owned())
+                .await
+                .map_err(|_| OnDemandError::Timeout)?
+                .map_err(|_| OnDemandError::Failed("on-demand semaphore closed".into()))?;
         let stored = self
             .store
             .list()
@@ -471,16 +502,7 @@ impl OnDemandController {
             Self::record_outcome("cap_reached");
             return Err(OnDemandError::CapReached);
         }
-        if !self.check_rate(cfg.rate_limit_per_minute) {
-            Self::record_outcome("rate_limited");
-            return Err(OnDemandError::RateLimited);
-        }
         let remaining = budget.saturating_sub(started.elapsed());
-        let _permit =
-            tokio::time::timeout(remaining, Arc::clone(&active.semaphore).acquire_owned())
-                .await
-                .map_err(|_| OnDemandError::Timeout)?
-                .map_err(|_| OnDemandError::Failed("on-demand semaphore closed".into()))?;
 
         if let Some(base) = &cfg.ask_url {
             let Some(client) = &active.ask_client else {
@@ -496,7 +518,13 @@ impl OnDemandController {
             )
             .await;
             match response {
-                Ok(Ok(BoundedFetchResponse::Modified { .. })) => {}
+                Ok(Ok(BoundedFetchResponse::Modified { status: 200, .. })) => {}
+                Ok(Ok(BoundedFetchResponse::Modified { .. })) => {
+                    // Only HTTP 200 OK approves issuance; 201/202/204/etc. deny.
+                    self.negative_insert(domain, cfg.negative_cache_ttl.as_duration());
+                    Self::record_outcome("ask_denied");
+                    return Err(OnDemandError::Denied);
+                }
                 Ok(Ok(BoundedFetchResponse::NotModified { .. })) => {
                     self.negative_insert(domain, cfg.negative_cache_ttl.as_duration());
                     Self::record_outcome("ask_denied");
@@ -521,6 +549,13 @@ impl OnDemandController {
             }
         }
 
+        // Burn issuance quota only after the ask hook approves, so denied
+        // ask bursts do not consume the per-minute issuance budget.
+        if !self.check_rate(cfg.rate_limit_per_minute) {
+            Self::record_outcome("rate_limited");
+            return Err(OnDemandError::RateLimited);
+        }
+
         let remaining = budget.saturating_sub(started.elapsed());
         let cert = tokio::time::timeout(remaining, active.issuer.issue_domain(domain))
             .await
@@ -541,13 +576,50 @@ impl OnDemandController {
     }
 
     /// Non-blocking bounded prewarm for cold SNIs (e.g. HTTP/3 fallback).
+    ///
+    /// Never panics outside a Tokio runtime and never spawns when disabled,
+    /// invalid, negative-cached, disallowed by suffix, already in flight,
+    /// already warm, or when the dedicated prewarm semaphore is exhausted.
+    /// The acquired permit is moved into the spawned task so it stays held
+    /// until `ensure_cert_for_sni` completes.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "public hook API takes the owned SNI string from the resolver"
+    )]
     pub fn try_prewarm(self: &Arc<Self>, sni: String) {
-        if self.resolver.has_cert_for_sni(&sni) || lock(&self.in_flight).contains_key(&sni) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Some(active) = self.active_generation() else {
+            return;
+        };
+        let Some(domain) = normalize_on_demand_sni(&sni) else {
+            return;
+        };
+        if !is_valid_on_demand_sni(&domain, active.allow_local) {
             return;
         }
+        if self.resolver.has_cert_for_sni(&domain) {
+            return;
+        }
+        if self.negative_hit(&domain) {
+            return;
+        }
+        if !active.config.allowed_domain_suffixes.is_empty()
+            && !domain_matches_suffixes(&domain, &active.config.allowed_domain_suffixes)
+        {
+            return;
+        }
+        if lock(&self.in_flight).contains_key(&domain) {
+            return;
+        }
+        let Ok(permit) = active.prewarm_semaphore.clone().try_acquire_owned() else {
+            return;
+        };
         let ctrl = Arc::clone(self);
-        tokio::spawn(async move {
-            let _ = ctrl.ensure_cert_for_sni(&sni).await;
+        handle.spawn(async move {
+            let _permit = permit;
+            let _ = ctrl.ensure_cert_for_sni(&domain).await;
         });
     }
 }
@@ -688,6 +760,8 @@ mod tests {
             "app.local",
             "app.internal",
             "a..example.com",
+            "example.com..",
+            "app.localhost",
             "-bad.example.com",
             "bad-.example.com",
             "singlelabel",
@@ -703,6 +777,16 @@ mod tests {
         assert!(is_valid_on_demand_sni("Tenant.Example.COM.", false));
         assert!(is_valid_on_demand_sni("app.local", true));
         assert!(is_valid_on_demand_sni("localhost", true));
+        assert!(is_valid_on_demand_sni("app.localhost", true));
+        // Only one trailing dot is stripped.
+        assert_eq!(
+            normalize_on_demand_sni("Example.COM."),
+            Some("example.com".to_owned())
+        );
+        assert_eq!(
+            normalize_on_demand_sni("example.com.."),
+            Some("example.com.".to_owned())
+        );
     }
 
     #[test]
@@ -721,6 +805,10 @@ mod tests {
             &suffixes
         ));
         assert!(domain_matches_suffixes("app.example.com", &suffixes));
+        // Case-insensitive on both domain and suffix entries.
+        let mixed = vec![".CUSTOMERS.example.com".to_owned()];
+        assert!(domain_matches_suffixes("A.Customers.Example.COM", &mixed));
+        assert!(!domain_matches_suffixes("A.Other.Example.COM", &mixed));
     }
 
     #[tokio::test]
@@ -816,6 +904,104 @@ mod tests {
             ctrl.ensure_cert_for_sni("evilcustomers.example.com").await,
             Err(OnDemandError::Denied)
         );
+    }
+
+    #[tokio::test]
+    async fn ask_204_is_denied_and_negative_cached() {
+        let (url, ask_count, server) = spawn_ask(204, Duration::ZERO).await;
+        let issued = Arc::new(AtomicUsize::new(0));
+        let (ctrl, _, _) = setup(ask_cfg(url), issued.clone(), Duration::ZERO);
+        assert_eq!(
+            ctrl.ensure_cert_for_sni("tenant.example.com").await,
+            Err(OnDemandError::Denied)
+        );
+        assert_eq!(
+            ctrl.ensure_cert_for_sni("tenant.example.com").await,
+            Err(OnDemandError::Denied)
+        );
+        assert_eq!(ask_count.load(Ordering::SeqCst), 1);
+        assert_eq!(issued.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn configure_with_changed_ask_clears_negative_cache() {
+        let (url403, _count403, server403) = spawn_ask(403, Duration::ZERO).await;
+        let (url200, count200, server200) = spawn_ask(200, Duration::ZERO).await;
+        let issued = Arc::new(AtomicUsize::new(0));
+        let (ctrl, _, _) = setup(ask_cfg(url403), issued.clone(), Duration::ZERO);
+        assert_eq!(
+            ctrl.ensure_cert_for_sni("tenant.example.com").await,
+            Err(OnDemandError::Denied)
+        );
+        // Reconfigure with a different ask URL: stale denial must be gone.
+        let dev_ca = Arc::new(DevCa::generate(&DevCaConfig::default()).unwrap());
+        let counting_issuer: Arc<dyn OnDemandIssuer> = Arc::new(CountingIssuer {
+            dev_ca,
+            count: issued.clone(),
+            delay: Duration::ZERO,
+        });
+        ctrl.configure(ask_cfg(url200), counting_issuer, None, true)
+            .unwrap();
+        assert_eq!(ctrl.ensure_cert_for_sni("tenant.example.com").await, Ok(()));
+        assert_eq!(count200.load(Ordering::SeqCst), 1);
+        assert_eq!(issued.load(Ordering::SeqCst), 1);
+        server403.abort();
+        server200.abort();
+    }
+
+    #[tokio::test]
+    async fn try_prewarm_bounds_and_guards() {
+        // Disabled: no spawn, no issuance, no panic.
+        let issued_disabled = Arc::new(AtomicUsize::new(0));
+        let resolver = Arc::new(DynamicCertResolver::new_ring());
+        let store = Arc::new(MemoryCertificateStore::new());
+        let ctrl_disabled = Arc::new(OnDemandController::new(resolver, store));
+        ctrl_disabled.try_prewarm("tenant.example.com".to_owned());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(issued_disabled.load(Ordering::SeqCst), 0);
+
+        // Enabled with suffix guard: invalid / disallowed / negative-cached
+        // SNIs must not spawn.
+        let issued = Arc::new(AtomicUsize::new(0));
+        let cfg = OnDemandTlsConfig {
+            enabled: true,
+            allowed_domain_suffixes: vec![".example.com".into()],
+            max_concurrent_issuances: 2,
+            rate_limit_per_minute: 100,
+            ..Default::default()
+        };
+        let (ctrl, _, _) = setup(cfg.clone(), issued.clone(), Duration::from_millis(300));
+        ctrl.negative_insert("cached.example.com", Duration::from_secs(60));
+        ctrl.try_prewarm("bad_host.example.com".to_owned());
+        ctrl.try_prewarm("other.org".to_owned());
+        ctrl.try_prewarm("cached.example.com".to_owned());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(issued.load(Ordering::SeqCst), 0);
+
+        // Burst of distinct valid SNIs: prewarm permits clamp to >=4 and
+        // <= 2*max_concurrent (=4 here), so at most 4 issuances start.
+        for i in 0..20 {
+            ctrl.try_prewarm(format!("t{i}.example.com"));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = issued.load(Ordering::SeqCst);
+        assert!(
+            started <= 4,
+            "prewarm burst must be bounded, started {started}"
+        );
+        assert!(started >= 1, "prewarmed issuances should have started");
+        // Let spawned prewarms finish so the runtime shuts down cleanly.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(issued.load(Ordering::SeqCst) <= 4);
+    }
+
+    #[test]
+    fn try_prewarm_outside_runtime_does_not_panic() {
+        let resolver = Arc::new(DynamicCertResolver::new_ring());
+        let store = Arc::new(MemoryCertificateStore::new());
+        let ctrl = Arc::new(OnDemandController::new(resolver, store));
+        ctrl.try_prewarm("tenant.example.com".to_owned());
     }
 
     #[tokio::test]

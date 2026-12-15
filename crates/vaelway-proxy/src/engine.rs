@@ -32,6 +32,8 @@ use crate::l7::{CompiledRouter, Middleware};
 struct ListenerState {
     config: CompiledListener,
     bind: std::net::SocketAddr,
+    /// Precomputed `Alt-Svc` value for this listener (once at startup).
+    alt_svc: Option<String>,
     active: AtomicU64,
     listening: std::sync::atomic::AtomicBool,
 }
@@ -176,19 +178,6 @@ impl ProxyEngine {
             .clone()
     }
 
-    /// `Alt-Svc` advertisement for an HTTPS TCP listener with HTTP/3 enabled.
-    pub(crate) fn alt_svc_for(&self, listener: &CompiledListener) -> Option<String> {
-        let http3 = listener
-            .http3
-            .as_ref()
-            .filter(|h| h.enabled && h.advertise_alt_svc)?;
-        let udp_port = self.listener_udp_addrs().get(&listener.name).map_or_else(
-            || http3.udp_bind.unwrap_or(listener.bind).port(),
-            std::net::SocketAddr::port,
-        );
-        Some(format!("h3=\":{udp_port}\"; ma={}", http3.alt_svc_max_age))
-    }
-
     /// Returns the attached on-demand TLS controller, if any.
     #[must_use]
     pub fn on_demand_controller(&self) -> Option<Arc<OnDemandController>> {
@@ -268,12 +257,6 @@ impl ProxyEngine {
         let mut bound = Vec::new();
         for config in &snapshot.listeners {
             let listener = TcpListener::bind(config.bind).await?;
-            let state = Arc::new(ListenerState {
-                config: config.clone(),
-                bind: listener.local_addr()?,
-                active: AtomicU64::new(0),
-                listening: std::sync::atomic::AtomicBool::new(true),
-            });
             if config.tls || config.protocol == ListenerProtocol::Https {
                 server_tls(&self.resolver, &snapshot, config)?;
             }
@@ -289,6 +272,24 @@ impl ProxyEngine {
                 )?;
                 http3_endpoint = Some((endpoint, udp_addr));
             }
+            // Precompute Alt-Svc once per listener from the actual UDP bind.
+            let alt_svc = config.http3.as_ref().and_then(|http3| {
+                if !http3.enabled || !http3.advertise_alt_svc {
+                    return None;
+                }
+                let udp_port = http3_endpoint.as_ref().map_or_else(
+                    || http3.udp_bind.unwrap_or(config.bind).port(),
+                    |(_, addr)| addr.port(),
+                );
+                Some(format!("h3=\":{udp_port}\"; ma={}", http3.alt_svc_max_age))
+            });
+            let state = Arc::new(ListenerState {
+                config: config.clone(),
+                bind: listener.local_addr()?,
+                alt_svc,
+                active: AtomicU64::new(0),
+                listening: std::sync::atomic::AtomicBool::new(true),
+            });
             bound.push((listener, state, http3_endpoint));
         }
         let mut statuses = Vec::new();
@@ -321,7 +322,7 @@ impl ProxyEngine {
                 let config = state.config.clone();
                 let shutdown = shutdown.clone();
                 let worker = tokio::spawn(async move {
-                    crate::h3::serve(engine, endpoint, config, shutdown).await;
+                    crate::h3::serve(engine, endpoint, udp_addr, config, shutdown).await;
                 });
                 self.workers
                     .lock()
@@ -443,12 +444,15 @@ impl ProxyEngine {
         let upgraded = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let io = crate::framing::FramingStream::new(io, upgraded.clone());
         let engine = self;
+        let alt_svc = state.alt_svc.clone();
         let service = service_fn(move |request| {
             let engine = engine.clone();
             let config = config.clone();
+            let alt_svc = alt_svc.clone();
             let upgraded = upgraded.clone();
             async move {
-                let response = crate::l7::handle(engine, request, peer, local_dst, config).await?;
+                let response =
+                    crate::l7::handle(engine, request, peer, local_dst, config, alt_svc).await?;
                 if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
                     upgraded.store(true, Ordering::Release);
                 }
@@ -565,9 +569,7 @@ impl ProxyEngine {
             }
         };
         let hello = start.client_hello();
-        let is_acme = hello
-            .alpn()
-            .is_some_and(|mut alpns| alpns.any(|alpn| alpn == vaelway_tls::ACME_TLS_ALPN));
+        let is_acme = hello.alpn().is_some_and(vaelway_tls::is_sole_acme_tls_alpn);
         let sni = hello.server_name().map(ToOwned::to_owned);
         if !is_acme
             && let Some(sni) = sni.as_deref()
@@ -902,6 +904,7 @@ mod hardening_tests {
         let state = Arc::new(ListenerState {
             config: snapshot.listeners[0].clone(),
             bind: "127.0.0.1:0".parse().unwrap(),
+            alt_svc: None,
             active: AtomicU64::new(0),
             listening: std::sync::atomic::AtomicBool::new(true),
         });

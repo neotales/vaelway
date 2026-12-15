@@ -200,16 +200,34 @@ async fn inspect(config: &VaelwayConfig, upstreams: bool, checks: &mut Vec<Value
             let ready = listener.protocol == vaelway_core::config::ListenerProtocol::Https
                 && listener.tls
                 && !listener.proxy_protocol.enabled;
-            checks.push(check(
-                &format!("http3.{name}"),
-                if ready { "pass" } else { "fail" },
-                format!("UDP bind {udp_bind} (HTTPS+TLS {})", if ready { "configured" } else { "incomplete" }),
-                if ready {
-                    ""
-                } else {
-                    "HTTP/3 requires protocol = https, tls = true, and proxy_protocol disabled; check the UDP bind syntax."
-                },
-            ));
+            match std::net::UdpSocket::bind(udp_bind) {
+                Ok(_probe) if ready => checks.push(check(
+                    &format!("http3.{name}"),
+                    "pass",
+                    format!("UDP bind {udp_bind} (HTTPS+TLS configured, UDP available)"),
+                    "",
+                )),
+                Ok(_probe) => checks.push(check(
+                    &format!("http3.{name}"),
+                    "fail",
+                    format!("UDP bind {udp_bind} (HTTPS+TLS incomplete)"),
+                    "HTTP/3 requires protocol = https, tls = true, and proxy_protocol disabled; check the UDP bind syntax.",
+                )),
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    checks.push(check(
+                        &format!("http3.{name}"),
+                        "warn",
+                        format!("UDP bind {udp_bind} in use (possibly running Vaelway)"),
+                        "If Vaelway is running, check vaelway status; otherwise stop the conflicting process or change the UDP bind address.",
+                    ));
+                }
+                Err(error) => checks.push(check(
+                    &format!("http3.{name}"),
+                    "fail",
+                    format!("UDP bind {udp_bind} unavailable: {error}"),
+                    "Choose an available local UDP bind address/port and check bind permissions.",
+                )),
+            }
         }
     }
     for (name, address) in addresses {

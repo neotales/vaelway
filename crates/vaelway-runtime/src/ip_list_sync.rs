@@ -914,6 +914,7 @@ async fn fetch_and_apply_http(
             body,
             etag,
             last_modified,
+            ..
         } => {
             let text = std::str::from_utf8(&body)
                 .map_err(|e| format!("response is not valid UTF-8: {e}"))?;

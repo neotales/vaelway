@@ -99,6 +99,7 @@ fn h3_body(recv: H3RecvStream) -> ProxyBody {
 pub(crate) async fn serve(
     engine: Arc<ProxyEngine>,
     endpoint: quinn::Endpoint,
+    local_dst: SocketAddr,
     config: CompiledListener,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -143,8 +144,14 @@ pub(crate) async fn serve(
                             let _permit = permit;
                             match connecting.await {
                                 Ok(conn) => {
-                                    handle_connection(engine, conn, conn_config, shutdown_conn)
-                                        .await;
+                                    handle_connection(
+                                        engine,
+                                        conn,
+                                        local_dst,
+                                        conn_config,
+                                        shutdown_conn,
+                                    )
+                                    .await;
                                 }
                                 Err(error) => {
                                     tracing::debug!(%error, "HTTP/3 handshake failed");
@@ -184,13 +191,11 @@ pub(crate) async fn serve(
 async fn handle_connection(
     engine: Arc<ProxyEngine>,
     conn: quinn::Connection,
+    local_dst: SocketAddr,
     config: CompiledListener,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let peer = conn.remote_address();
-    let local_dst = conn
-        .local_ip()
-        .map_or(config.bind, |ip| SocketAddr::new(ip, config.bind.port()));
     let h3_conn = match h3::server::builder()
         .build(h3_quinn::Connection::new(conn))
         .await
@@ -218,13 +223,20 @@ async fn handle_connection(
             accepted = h3_conn.accept() => {
                 match accepted {
                     Ok(Some(resolver)) => {
-                        let request_and_stream = resolver.resolve_request().await;
-                        match request_and_stream {
-                            Ok((request, stream)) => {
-                                let (send_stream, recv_stream) = stream.split();
-                                let engine = engine.clone();
-                                let req_config = config.clone();
-                                requests.spawn(async move {
+                        // Resolve inside the spawned task (bounded by
+                        // read_timeout) so one stalled stream never
+                        // head-of-line blocks sibling streams or GOAWAY.
+                        let engine = engine.clone();
+                        let req_config = config.clone();
+                        let listener_name = config.name.clone();
+                        let read_timeout = config.read_timeout;
+                        requests.spawn(async move {
+                            let request_and_stream =
+                                tokio::time::timeout(read_timeout, resolver.resolve_request())
+                                    .await;
+                            match request_and_stream {
+                                Ok(Ok((request, stream))) => {
+                                    let (send_stream, recv_stream) = stream.split();
                                     serve_request(
                                         engine,
                                         req_config,
@@ -235,12 +247,15 @@ async fn handle_connection(
                                         recv_stream,
                                     )
                                     .await;
-                                });
+                                }
+                                Ok(Err(error)) => {
+                                    tracing::debug!(listener = %listener_name, peer = %peer, %error, "HTTP/3 request resolve failed");
+                                }
+                                Err(_) => {
+                                    tracing::debug!(listener = %listener_name, peer = %peer, "HTTP/3 request resolve timed out");
+                                }
                             }
-                            Err(error) => {
-                                tracing::debug!(listener = %config.name, peer = %peer, %error, "HTTP/3 request resolve failed");
-                            }
-                        }
+                        });
                     }
                     Ok(None) => break,
                     Err(error) => {
@@ -322,7 +337,10 @@ async fn serve_request(
             },
             Err(error) => {
                 tracing::debug!(%error, "HTTP/3 response body failed");
-                break;
+                // Reset the stream instead of a clean FIN so the client
+                // observes a stream error for a truncated body.
+                send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                return;
             }
         }
     }

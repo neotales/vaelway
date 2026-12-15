@@ -158,6 +158,10 @@ fn base_config(
 }
 
 async fn start(config: VaelwayConfig) -> Harness {
+    start_with_access(config, AccessLogger::noop()).await
+}
+
+async fn start_with_access(config: VaelwayConfig, access: AccessLogger) -> Harness {
     common::ring();
     let resolver = Arc::new(DynamicCertResolver::new_ring());
     let certificate = vaelway_tls::DevCa::generate_self_signed(&["localhost".into()], 1).unwrap();
@@ -174,7 +178,7 @@ async fn start(config: VaelwayConfig) -> Harness {
             health,
             Arc::new(SlotOutcomeRecorder::new()),
             Arc::new(AcmeChallengeRegistry::new()),
-            Arc::new(AccessLogger::noop()),
+            Arc::new(access),
             Arc::new(OtlpSpanExporter::disabled()),
         )
         .unwrap(),
@@ -212,6 +216,17 @@ async fn connect_h3(
     quinn::Endpoint,
     h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
 ) {
+    let (endpoint, _conn, sender) = connect_h3_conn(udp_addr).await;
+    (endpoint, sender)
+}
+
+async fn connect_h3_conn(
+    udp_addr: SocketAddr,
+) -> (
+    quinn::Endpoint,
+    quinn::Connection,
+    h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+) {
     let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let conn = endpoint
         .connect_with(quic_client_config(), udp_addr, "localhost")
@@ -219,13 +234,13 @@ async fn connect_h3(
         .await
         .unwrap();
     let (mut h3_conn, sender) = h3::client::builder()
-        .build(h3_quinn::Connection::new(conn))
+        .build(h3_quinn::Connection::new(conn.clone()))
         .await
         .unwrap();
     tokio::spawn(async move {
         let _ = h3_conn.wait_idle().await;
     });
-    (endpoint, sender)
+    (endpoint, conn, sender)
 }
 
 async fn h3_request(
@@ -449,5 +464,155 @@ async fn http3_graceful_goaway_drain_completes_in_flight() {
         !matches!(result, Ok(Ok(_))),
         "new QUIC connection must be rejected after shutdown"
     );
+    backend_task.abort();
+}
+
+#[tokio::test]
+async fn http3_stalled_stream_does_not_block_sibling_request() {
+    let (backend_addr, backend_task) = common::backend().await;
+    let harness = start(base_config(backend_addr, None, false)).await;
+    let (_endpoint, conn, mut sender) = connect_h3_conn(harness.udp_addr).await;
+
+    // Open a raw bidi stream and send a partial HEADERS frame
+    // (type 0x01, length 5, only 2 payload bytes) then stall.
+    let (mut raw_send, _raw_recv) = conn.open_bi().await.unwrap();
+    raw_send.write_all(&[0x01, 0x05, b'a', b'b']).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // A normal GET on the same connection must complete promptly.
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        h3_request(&mut sender, "GET", "/echo", &[], &[]),
+    )
+    .await;
+    let (status, _headers, body) =
+        result.expect("sibling HTTP/3 request blocked by stalled stream");
+    assert_eq!(status, StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["path"], "/echo");
+
+    drop(raw_send);
+    harness.shutdown().await;
+    backend_task.abort();
+}
+
+#[tokio::test]
+async fn http3_upstream_proxied_access_log_records_http3_protocol() {
+    let (backend_addr, backend_task) = common::backend().await;
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("access.log");
+    let access = AccessLogger::from_config(&vaelway_core::config::FileLogConfig {
+        enabled: true,
+        path: log_path.clone(),
+        format: vaelway_core::config::LogFormat::Json,
+        rotation: vaelway_core::config::LogRotation::Never,
+    })
+    .unwrap();
+    let harness = start_with_access(base_config(backend_addr, None, false), access).await;
+    let (_endpoint, mut sender) = connect_h3(harness.udp_addr).await;
+    let (status, _headers, _body) = h3_request(&mut sender, "GET", "/echo", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Poll the access log file until the entry appears (non-blocking writer).
+    let mut protocol = None;
+    for _ in 0..50 {
+        let mut text = String::new();
+        if let Ok(entries) = std::fs::read_dir(dir.path()) {
+            for entry in entries.flatten() {
+                if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                    text.push_str(&content);
+                }
+            }
+        }
+        for line in text.lines() {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
+                && value["path"] == "/echo"
+            {
+                protocol = value["protocol"].as_str().map(str::to_owned);
+            }
+        }
+        if protocol.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        protocol.as_deref(),
+        Some("HTTP/3"),
+        "upstream-proxied HTTP/3 access log must record HTTP/3"
+    );
+
+    harness.shutdown().await;
+    backend_task.abort();
+}
+
+#[tokio::test]
+async fn http3_upstream_body_reset_yields_stream_error_not_clean_eof() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    // Backend sends headers + partial body claiming 100 bytes, then drops.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = listener.local_addr().unwrap();
+    let backend_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0_u8; 8192];
+        let mut received = Vec::new();
+        loop {
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+            if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npartial")
+            .await
+            .unwrap();
+        let _ = stream.shutdown().await;
+        drop(stream);
+    });
+    let harness = start(base_config(backend_addr, None, false)).await;
+    let (_endpoint, mut sender) = connect_h3(harness.udp_addr).await;
+
+    let mut stream = sender
+        .send_request(
+            Request::builder()
+                .method("GET")
+                .uri("https://localhost/echo")
+                .version(http::Version::HTTP_3)
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // The reset may surface at recv_response (if it beats header delivery)
+    // or at recv_data; either is a stream error, never a clean EOF.
+    let response = tokio::time::timeout(Duration::from_secs(3), stream.recv_response())
+        .await
+        .expect("timed out waiting for response/reset");
+    let outcome = match response {
+        Err(_error) => Ok(true),
+        Ok(response) => {
+            assert_eq!(response.status(), StatusCode::OK);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match stream.recv_data().await {
+                        Ok(Some(_chunk)) => {}
+                        Ok(None) => return false,
+                        Err(_error) => return true,
+                    }
+                }
+            })
+            .await
+        }
+    };
+    assert!(
+        outcome.expect("timed out waiting for stream reset"),
+        "truncated upstream body must reset the HTTP/3 stream"
+    );
+
+    harness.shutdown().await;
     backend_task.abort();
 }

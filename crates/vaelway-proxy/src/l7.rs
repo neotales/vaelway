@@ -64,6 +64,8 @@ fn recorded(mut response: Response<ProxyBody>) -> Response<ProxyBody> {
 }
 #[derive(Clone, Debug)]
 struct ApplyCors;
+#[derive(Clone, Debug)]
+struct AltSvcApplied;
 fn header(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
@@ -985,6 +987,10 @@ pub(crate) struct L7Context {
 }
 
 fn apply_alt_svc(response: &mut Response<ProxyBody>, alt_svc: Option<&str>) {
+    // Never advertise Alt-Svc on a 101 Switching Protocols upgrade.
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return;
+    }
     if let Some(value) = alt_svc
         && !response.headers().contains_key("alt-svc")
     {
@@ -1004,11 +1010,11 @@ pub(crate) async fn handle(
     peer: SocketAddr,
     local_dst: SocketAddr,
     listener: CompiledListener,
+    alt_svc: Option<String>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let upgrade = hyper::upgrade::on(&mut request);
     let mut request = request.map(|body| body.map_err(BoxError::from).boxed());
     request.extensions_mut().insert(upgrade);
-    let alt_svc = engine.alt_svc_for(&listener);
     let ctx = L7Context {
         peer,
         local_dst,
@@ -1078,6 +1084,8 @@ pub(crate) async fn handle_proxy_body(
         generation,
         started,
         wall,
+        &protocol,
+        ctx.alt_svc.as_deref(),
     )
     .await?;
     let preflight = response
@@ -1085,6 +1093,10 @@ pub(crate) async fn handle_proxy_body(
         .remove::<crate::cors::PreflightRequest>();
     let apply_cors = response.extensions_mut().remove::<ApplyCors>().is_some();
     let already_recorded = response.extensions_mut().remove::<Recorded>().is_some();
+    let mut alt_svc_applied = response
+        .extensions_mut()
+        .remove::<AltSvcApplied>()
+        .is_some();
     if !already_recorded && let Some(route) = &route {
         // Step 4k: dynamic compression after target dispatch/hop stripping,
         // before response headers, CORS, and the wire-counting ObservedBody.
@@ -1092,6 +1104,10 @@ pub(crate) async fn handle_proxy_body(
         // own recorded response before its ObservedBody wrap.)
         let compression = route.compression.as_ref().or(snapshot_compression.as_ref());
         crate::compress::apply(&mut response, &method, &compress_req_headers, compression);
+        // Apply Alt-Svc before route response_headers so a configured
+        // `response_headers.remove = ["alt-svc"]` can strip it cleanly.
+        apply_alt_svc(&mut response, ctx.alt_svc.as_deref());
+        alt_svc_applied = true;
         response_headers(&mut response, route, listener.tls);
     }
     if let Some(route) = &route
@@ -1107,9 +1123,18 @@ pub(crate) async fn handle_proxy_body(
             );
         }
     }
-    apply_alt_svc(&mut response, ctx.alt_svc.as_deref());
     if already_recorded {
+        // Upstream paths apply Alt-Svc before their own response_headers
+        // (see AltSvcApplied); recorded error paths that never did still
+        // advertise it here. Paths that applied it must not re-add a
+        // header the route deliberately removed.
+        if !alt_svc_applied {
+            apply_alt_svc(&mut response, ctx.alt_svc.as_deref());
+        }
         return Ok(response);
+    }
+    if !alt_svc_applied {
+        apply_alt_svc(&mut response, ctx.alt_svc.as_deref());
     }
     let trace = TraceContext::from_headers(
         header(&headers, "traceparent").as_deref(),
@@ -1222,6 +1247,8 @@ async fn dispatch(
     generation: Arc<ActiveGeneration>,
     started: Instant,
     wall: SystemTime,
+    protocol: &str,
+    alt_svc: Option<&str>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let router = &generation.router;
     let snapshot = &generation.snapshot;
@@ -1417,6 +1444,8 @@ async fn dispatch(
         content_length,
         started,
         wall,
+        protocol,
+        alt_svc,
     )
     .await?;
     res.extensions_mut().insert(ApplyCors);
@@ -1443,6 +1472,8 @@ async fn dispatch_post_cors(
     content_length: Option<u64>,
     started: Instant,
     wall: SystemTime,
+    protocol: &str,
+    alt_svc: Option<&str>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let snapshot = &generation.snapshot;
     let tls = listener.tls;
@@ -1564,7 +1595,7 @@ async fn dispatch_post_cors(
             trace_id: trace.map(|t| t.trace_id),
             tls_version: None,
             user_agent: header(request.headers(), "user-agent"),
-            protocol: format!("{:?}", request.version()),
+            protocol: protocol.to_owned(),
         },
         started,
         wall,
@@ -1802,6 +1833,9 @@ async fn dispatch_post_cors(
             drop(completion);
         });
         let mut res = res.map(|body| body.map_err(BoxError::from).boxed());
+        // Alt-Svc before response_headers (apply_alt_svc skips 101).
+        apply_alt_svc(&mut res, alt_svc);
+        res.extensions_mut().insert(AltSvcApplied);
         response_headers(&mut res, route, tls);
         return Ok(recorded(res));
     }
@@ -1816,6 +1850,9 @@ async fn dispatch_post_cors(
         &compress_req_headers,
         compression,
     );
+    // Apply Alt-Svc before response_headers so `remove = ["alt-svc"]` works.
+    apply_alt_svc(&mut res, alt_svc);
+    res.extensions_mut().insert(AltSvcApplied);
     response_headers(&mut res, route, tls);
     let res = res.map(|inner| {
         ObservedBody {
