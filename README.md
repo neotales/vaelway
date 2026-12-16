@@ -63,7 +63,7 @@ Options override environment variables; environment overrides defaults:
 | `VAELWAY_VERSION` | `-v`, `--version` | `-Version` | `latest.txt` at vaelway.com, then GitHub `dev` |
 | `VAELWAY_INSTALL_DIR` (fallback `VAEL_INSTALL_DIR`) | `-d`, `--install-dir` | `-InstallDir` | `~/.vael` |
 | `VAELWAY_NO_MODIFY_PATH` | `--no-modify-path` | `-NoModifyPath` | false |
-| `VAELWAY_RELEASE_BASE` | `--release-base` | `-ReleaseBase` | `https://github.com/neotales/vaelway/releases/download` |
+| `VAELWAY_RELEASE_BASE` | `--release-base` | `-ReleaseBase` | `https://github.com/vaelworks/vaelway/releases/download` |
 | `VAELWAY_LATEST_URL` | `--latest-url` | `-LatestUrl` | overrides the default pointer URLs |
 | `VAELWAY_TARGET` | `--target` | `-Target` | detected normalized slug; Rust triples also accepted |
 | `VAELWAY_LIBC` | `--libc gnu\|musl` | `-Libc gnu\|musl` | detected Linux libc |

@@ -16,7 +16,7 @@
 
 [Unit]
 Description=Vaelway reverse proxy and edge server
-Documentation=https://github.com/neotales/vaelway
+Documentation=https://github.com/vaelworks/vaelway
 After=network-online.target
 Wants=network-online.target
 

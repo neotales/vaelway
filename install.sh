@@ -10,7 +10,7 @@ die() { printf 'vaelway: %s\n' "$*" >&2; exit 1; }
 truthy() { case "$1" in 1|true|yes) return 0 ;; *) return 1 ;; esac; }
 VERSION=${VAELWAY_VERSION-}
 INSTALL_DIR=${VAELWAY_INSTALL_DIR-${VAEL_INSTALL_DIR-${HOME:?HOME is required}/.vael}}
-RELEASE_BASE=${VAELWAY_RELEASE_BASE-https://github.com/neotales/vaelway/releases/download}
+RELEASE_BASE=${VAELWAY_RELEASE_BASE-https://github.com/vaelworks/vaelway/releases/download}
 LATEST_URL=${VAELWAY_LATEST_URL-}
 TARGET=${VAELWAY_TARGET-}
 LIBC=${VAELWAY_LIBC-}
@@ -104,7 +104,7 @@ cleanup() { rm -rf -- "$TMP_ROOT"; if [[ -n $PARTIAL ]]; then rm -f -- "$PARTIAL
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 if [[ -z $VERSION ]]; then
-  urls=(https://vaelway.com/latest.txt https://raw.githubusercontent.com/neotales/vaelway/dev/latest.txt)
+  urls=(https://vaelway.com/latest.txt https://raw.githubusercontent.com/vaelworks/vaelway/dev/latest.txt)
   if [[ -n $LATEST_URL ]]; then urls=("$LATEST_URL"); fi
   for url in "${urls[@]}"; do
     if download "$url" "$TMP_ROOT/latest.txt" 128; then

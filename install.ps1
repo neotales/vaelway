@@ -35,7 +35,7 @@ Environment: VAELWAY_VERSION, VAELWAY_INSTALL_DIR (fallback VAEL_INSTALL_DIR),
 VAELWAY_RELEASE_BASE, VAELWAY_LATEST_URL, VAELWAY_TARGET, VAELWAY_LIBC,
 VAELWAY_NO_MODIFY_PATH and VAELWAY_QUIET (1/true/yes).
 Defaults: latest.txt at https://vaelway.com then GitHub dev; ~/.vael;
-https://github.com/neotales/vaelway/releases/download; detected native target.
+https://github.com/vaelworks/vaelway/releases/download; detected native target.
 Parameters override environment. Unix profiles are never edited.
 Targets accept normalized slugs or Rust triples; libc defaults to detection on Linux.
 VAELWAY_ALLOW_INSECURE_LOCALHOST=1 permits HTTP loopback mock tests only.
@@ -61,7 +61,7 @@ VAELWAY_ALLOW_INSECURE_LOCALHOST=1 permits HTTP loopback mock tests only.
         $InstallDir = $env:VAEL_INSTALL_DIR
     }
     if ([string]::IsNullOrEmpty($InstallDir)) { $InstallDir = Join-Path $HOME '.vael' }
-    if ([string]::IsNullOrEmpty($ReleaseBase)) { $ReleaseBase = 'https://github.com/neotales/vaelway/releases/download' }
+    if ([string]::IsNullOrEmpty($ReleaseBase)) { $ReleaseBase = 'https://github.com/vaelworks/vaelway/releases/download' }
     $maxBytes = [long]268435456
     function Write-Log([string]$Message) { if (-not $Quiet) { Write-Host "vaelway: $Message" } }
     function Assert-Url([string]$Url) {
@@ -348,7 +348,7 @@ VAELWAY_ALLOW_INSECURE_LOCALHOST=1 permits HTTP loopback mock tests only.
     [void][IO.Directory]::CreateDirectory($tempRoot)
     if (-not $onWindows) { Invoke-Tool chmod @('0700', $tempRoot) }
     if (-not $Version) {
-        $urls = @('https://vaelway.com/latest.txt', 'https://raw.githubusercontent.com/neotales/vaelway/dev/latest.txt')
+        $urls = @('https://vaelway.com/latest.txt', 'https://raw.githubusercontent.com/vaelworks/vaelway/dev/latest.txt')
         if ($LatestUrl) { $urls = @($LatestUrl) }
         foreach ($url in $urls) {
             $pointer = Join-Path $tempRoot ([guid]::NewGuid().ToString('n') + '.txt')
