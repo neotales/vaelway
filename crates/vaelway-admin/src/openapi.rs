@@ -31,6 +31,7 @@ pub const DOCUMENTED_PATHS: &[&str] = &[
     "/api/v1/tcp-services",
     "/api/v1/ip-lists",
     "/api/v1/ip-lists/{name}/entries",
+    "/api/v1/ip-lists/{name}/entries/{cidr}",
     "/api/v1/ip-lists/{name}/refresh",
     "/api/v1/deployments",
     "/api/v1/deployments/{service}/stage",
@@ -532,7 +533,7 @@ fn insert_ip_list_paths(paths: &mut Map<String, Value>) {
                 "parameters": [
                     { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } },
                     { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "default": 0 } },
-                    { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 100 } }
+                    { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 } }
                 ],
                 "responses": ok_only("Paginated IP list entries.", json!({"$ref": "#/components/schemas/IpListEntriesResponse"}))
             },
@@ -579,6 +580,23 @@ fn insert_ip_list_paths(paths: &mut Map<String, Value>) {
                     { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }
                 ],
                 "responses": ok_only("Updated IP list status.", json!({"$ref": "#/components/schemas/IpListStatus"}))
+            }
+        }),
+    );
+    paths.insert(
+        "/api/v1/ip-lists/{name}/entries/{cidr}".to_owned(),
+        json!({
+            "delete": {
+                "operationId": "deleteIpListEntryByPath",
+                "tags": ["ip_lists"],
+                "summary": "Remove an API ban by CIDR path.",
+                "description": "Accepts a raw CIDR suffix or a URL-encoded CIDR segment. Prefer DELETE /api/v1/ip-lists/{name}/entries?cidr=... to avoid encoded slash handling by intermediaries.",
+                "security": security(),
+                "parameters": [
+                    { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "cidr", "in": "path", "required": true, "schema": { "type": "string" } }
+                ],
+                "responses": ok_only("Entry removed.", json!({"$ref": "#/components/schemas/IpListUnbanResult"}))
             }
         }),
     );

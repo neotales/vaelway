@@ -29,7 +29,7 @@ pub struct OutboundPolicy {
     /// Total request timeout.
     pub request_timeout: Duration,
     /// Maximum response body size in bytes.
-    pub max_response_bytes: usize,
+    pub max_response_bytes: u64,
     /// Optional custom CA PEM bundle file trusted in addition to webpki/native roots.
     pub custom_ca_pem: Option<std::path::PathBuf>,
 }
@@ -268,7 +268,7 @@ impl SafeOutboundClient {
     async fn read_bounded(&self, mut response: reqwest::Response) -> Result<Vec<u8>, VaelwayError> {
         let max_bytes = self.policy.max_response_bytes;
         if let Some(content_len) = response.content_length()
-            && content_len > u64::try_from(max_bytes).unwrap_or(u64::MAX)
+            && content_len > max_bytes
         {
             return Err(VaelwayError::Config(format!(
                 "outbound response Content-Length ({content_len} bytes) exceeds limit ({max_bytes} bytes)"
@@ -281,7 +281,10 @@ impl SafeOutboundClient {
                 err.without_url()
             ))
         })? {
-            if body.len().saturating_add(chunk.len()) > max_bytes {
+            let next_len = body.len().checked_add(chunk.len()).ok_or_else(|| {
+                VaelwayError::Config("outbound response body exceeds addressable memory".to_owned())
+            })?;
+            if u64::try_from(next_len).unwrap_or(u64::MAX) > max_bytes {
                 return Err(VaelwayError::Config(format!(
                     "outbound response body exceeds max_response_bytes ({max_bytes})"
                 )));
@@ -467,6 +470,17 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    // Wire-size contract: limits exceeding a 32-bit address space must not truncate.
+    #[test]
+    fn response_limit_retains_u64_wire_size() {
+        let limit = u64::from(u32::MAX) + 1;
+        let policy = OutboundPolicy {
+            max_response_bytes: limit,
+            ..OutboundPolicy::default()
+        };
+        assert_eq!(policy.max_response_bytes, limit);
+    }
 
     async fn spawn_test_server(app: Router) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

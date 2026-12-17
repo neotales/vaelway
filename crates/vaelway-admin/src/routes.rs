@@ -8,7 +8,7 @@ use axum::Router;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -85,6 +85,10 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
                 .delete(delete_ip_list_entry),
         )
         .route("/api/v1/ip-lists/{name}/refresh", post(refresh_ip_list))
+        .route(
+            "/api/v1/ip-lists/{name}/entries/{*cidr}",
+            delete(delete_ip_list_entry_path),
+        )
         .route("/api/v1/deployments", get(list_deployments))
         .route("/api/v1/deployments/{service}/stage", post(stage_slot))
         .route("/api/v1/deployments/{service}/shift", post(shift_weights))
@@ -464,6 +468,20 @@ async fn add_ip_list_entry(
     )
     .await
     .map(|body| (StatusCode::CREATED, body))
+}
+
+async fn delete_ip_list_entry_path(
+    State(state): State<Arc<AdminState>>,
+    Extension(meta): Extension<RequestMeta>,
+    Path((name, cidr)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    delete_ip_list_entry(
+        State(state),
+        Extension(meta),
+        Path(name),
+        Query(IpListUnbanQuery { cidr }),
+    )
+    .await
 }
 
 async fn delete_ip_list_entry(

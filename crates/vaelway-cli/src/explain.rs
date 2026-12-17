@@ -306,7 +306,9 @@ fn load_offline_list_entry(
             }
         }
         IpListConfig::Http {
+            url,
             max_entries,
+            min_entries,
             allow_catch_all,
             ..
         } => {
@@ -315,7 +317,14 @@ fn load_offline_list_entry(
             match std::fs::read(&lkg_path) {
                 Ok(bytes) => match serde_json::from_slice::<LkgFeedFile>(&bytes) {
                     Ok(lkg) => {
-                        if let Err(err) =
+                        if lkg.url.as_ref().is_some_and(|cached_url| cached_url != url) {
+                            warnings
+                                .push(format!("ip_lists.{name}: LKG belongs to a different URL"));
+                        } else if lkg.cidrs.len() < *min_entries {
+                            warnings.push(format!(
+                                "ip_lists.{name}: LKG below min_entries ({min_entries})"
+                            ));
+                        } else if let Err(err) =
                             registry.update_compiled(name, &lkg.cidrs, lkg.etag, lkg.fetched_at)
                         {
                             warnings.push(format!("ip_lists.{name}: {err}"));

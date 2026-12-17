@@ -227,7 +227,9 @@ pub(crate) async fn enforce(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_owned();
-    if !vaelway_core::config::normalize_http_path_strict(&path).is_ok_and(|p| p == path) {
+    if !(vaelway_core::config::normalize_http_path_strict(&path).is_ok_and(|p| p == path)
+        || request.method() == axum::http::Method::DELETE && is_ip_list_cidr_path(&path))
+    {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     }
     if let Some(filter) = &state.config.ip_filter {
@@ -297,6 +299,27 @@ pub(crate) async fn enforce(
             failure.into_api_error().into_response()
         }
     }
+}
+
+// Only this protected endpoint treats an encoded slash as CIDR data. Validate the
+// entire suffix before relaxing the general ambiguous-path guard; never permit an
+// encoded separator in the route prefix or list identifier, or double decoding.
+fn is_ip_list_cidr_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/ip-lists/") else {
+        return false;
+    };
+    let Some((name, suffix)) = rest.split_once("/entries/") else {
+        return false;
+    };
+    if !vaelway_core::config::is_valid_ip_list_name(name) || suffix.len() > 128 {
+        return false;
+    }
+    let cidr = suffix
+        .replace("%2F", "/")
+        .replace("%2f", "/")
+        .replace("%3A", ":")
+        .replace("%3a", ":");
+    vaelway_core::ip_matcher::parse_ip_entry(&cidr, true).is_ok()
 }
 
 fn is_public_path(state: &AdminState, path: &str) -> bool {

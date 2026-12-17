@@ -2234,6 +2234,101 @@ async fn admin_ip_filter_and_trusted_proxy_lists_and_ip_list_endpoints() {
 }
 
 #[tokio::test]
+async fn ip_list_unban_accepts_query_raw_and_encoded_cidr_paths() {
+    use vaelway_admin::external::vaelway_core::ip_lists::IpListSourceKind;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut admin = proxy_admin();
+    admin.trusted_proxy.as_mut().unwrap().trusted_cidrs = vec!["10.10.0.0/16".parse().unwrap()];
+    let harness = Harness::start(false, admin, DashboardConfig::default()).await;
+    harness
+        .state
+        .ip_lists
+        .upsert_list("bans", IpListSourceKind::Api, 10, false);
+    let router = vaelway_admin::build_router(harness.state.clone());
+    for (cidr, suffix) in [
+        ("192.0.2.0/24", "/192.0.2.0/24"),
+        ("192.0.2.0/24", "/192.0.2.0%2F24"),
+        ("2001:db8::/32", "/2001%3Adb8%3A%3A%2F32"),
+        ("2001:db8::/32", "/2001%3adb8%3a%3a%2f32"),
+        ("2001:db8::/32", "?cidr=2001%3Adb8%3A%3A%2F32"),
+    ] {
+        let body = serde_json::json!({"cidr": cidr}).to_string();
+        assert_eq!(
+            send_proxy_req(
+                &router,
+                "POST",
+                "/api/v1/ip-lists/bans/entries",
+                "10.10.1.5:5000",
+                true,
+                &body,
+            )
+            .await,
+            201,
+        );
+        let path = format!("/api/v1/ip-lists/bans/entries{suffix}");
+        assert_eq!(
+            send_proxy_req(&router, "DELETE", &path, "10.10.1.5:5000", true, "").await,
+            200,
+            "{path}",
+        );
+        assert_eq!(
+            send_proxy_req(&router, "DELETE", &path, "10.10.1.5:5000", true, "").await,
+            404,
+            "{path}",
+        );
+    }
+    assert_eq!(
+        send_proxy_req(
+            &router,
+            "DELETE",
+            "/api/v1/ip-lists/bans/entries/not-an-ip",
+            "10.10.1.5:5000",
+            true,
+            "",
+        )
+        .await,
+        400,
+    );
+    for suffix in [
+        "192.0.2.0%2F24/../config",
+        "192.0.2.0%252F24",
+        "..%2Fconfig",
+    ] {
+        let path = format!("/api/v1/ip-lists/bans/entries/{suffix}");
+        assert_eq!(
+            send_proxy_req(&router, "DELETE", &path, "10.10.1.5:5000", true, "").await,
+            400,
+            "{path}",
+        );
+    }
+    assert_eq!(
+        send_proxy_req(
+            &router,
+            "GET",
+            "/api/v1/ip-lists/bans/entries/192.0.2.0%2F24",
+            "10.10.1.5:5000",
+            true,
+            "",
+        )
+        .await,
+        400,
+    );
+    assert_eq!(
+        send_proxy_req(
+            &router,
+            "DELETE",
+            "/api/v1/ip-lists/bans/entries/192.0.2.0%2F24",
+            "198.51.100.1:5000",
+            true,
+            "",
+        )
+        .await,
+        401,
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn login_sets_secure_cookie_via_trusted_proxy_lists() {
     use std::net::SocketAddr;
 

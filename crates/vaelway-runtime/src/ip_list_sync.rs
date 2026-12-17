@@ -388,6 +388,7 @@ impl IpListController {
             url,
             &lkg_path,
             *max_entries,
+            *min_entries,
             *allow_catch_all,
             max_stale_secs,
             &self.registry,
@@ -614,7 +615,7 @@ fn build_http_spec(
         allow_link_local: false,
         connect_timeout: Duration::from_secs(10).min(timeout),
         request_timeout: timeout,
-        max_response_bytes: usize::try_from(max_bytes.as_u64()).unwrap_or(usize::MAX),
+        max_response_bytes: max_bytes.as_u64(),
         custom_ca_pem: None,
     };
     let client = SafeOutboundClient::build(policy).map_err(|e| e.to_string());
@@ -752,7 +753,7 @@ fn spawn_http_worker(
             tokio::select! {
                 biased;
                 _ = stop_rx.changed() => break,
-                () = tokio::time::sleep(interval) => {
+                () = tokio::time::sleep(http_poll_delay(interval, &spec.name, SystemTime::now())) => {
                     tokio::select! {
                         biased;
                         _ = stop_rx.changed() => break,
@@ -769,6 +770,26 @@ fn spawn_http_worker(
     }
 }
 
+// Scheduling jitter is not a security primitive. Mixing the feed name with the current
+// subsecond time spreads synchronized pollers without adding a randomness dependency.
+fn http_poll_delay(interval: Duration, name: &str, now: SystemTime) -> Duration {
+    let seed = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let hash = name.bytes().fold(seed, |hash, byte| {
+        hash.wrapping_mul(1_099_511_628_211)
+            .wrapping_add(u128::from(byte))
+    });
+    let jitter_cap = interval / 10;
+    let jitter_nanos = hash % jitter_cap.as_nanos().saturating_add(1);
+    let jitter = Duration::new(
+        u64::try_from(jitter_nanos / 1_000_000_000).unwrap_or(u64::MAX),
+        u32::try_from(jitter_nanos % 1_000_000_000).expect("subsecond nanoseconds fit u32"),
+    );
+    interval.saturating_add(jitter)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal LKG loader separating path, policy bounds, and sync state"
@@ -778,6 +799,7 @@ async fn load_lkg_into_registry(
     expected_url: &str,
     path: &Path,
     max_entries: usize,
+    min_entries: usize,
     allow_catch_all: bool,
     max_stale_secs: i64,
     registry: &IpListRegistry,
@@ -802,8 +824,8 @@ async fn load_lkg_into_registry(
         *meta.lock().await = HttpSyncMeta::default();
         return;
     }
-    if lkg.cidrs.len() > max_entries {
-        tracing::warn!(list = %name, "ignoring LKG IP list exceeding max_entries");
+    if lkg.cidrs.len() > max_entries || lkg.cidrs.len() < min_entries {
+        tracing::warn!(list = %name, "ignoring LKG IP list outside configured entry bounds");
         return;
     }
     if !allow_catch_all && lkg.cidrs.iter().any(|net| is_catch_all_net(*net)) {
@@ -1120,6 +1142,59 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
+    // Private scheduling calculation: deterministic inputs verify the jitter bounds.
+    #[test]
+    fn http_poll_jitter_is_bounded_and_varies_between_feeds() {
+        let interval = Duration::from_mins(15);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(123);
+        let first = http_poll_delay(interval, "first", now);
+        let second = http_poll_delay(interval, "second", now);
+        for delay in [first, second] {
+            assert!(delay >= interval);
+            assert!(delay <= interval + interval / 10);
+        }
+        assert_ne!(first, second);
+        assert_eq!(http_poll_delay(Duration::ZERO, "zero", now), Duration::ZERO);
+    }
+
+    // Private cache loader: a newly tightened min_entries must also apply on restart.
+    #[tokio::test]
+    async fn load_lkg_enforces_min_entries_without_replacing_active_matcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed.lkg.json");
+        let registry = IpListRegistry::new();
+        registry.upsert_list("feed", IpListSourceKind::Http, 10, false);
+        let previous = "198.51.100.0/24".parse().unwrap();
+        registry
+            .update_compiled("feed", &[previous], None, 123)
+            .unwrap();
+        let lkg = LkgFeedFile {
+            version: 1,
+            url: Some("https://example.com/feed".into()),
+            etag: Some("\"undersized\"".into()),
+            last_modified: None,
+            fetched_at: now_unix(),
+            cidrs: vec!["192.0.2.0/24".parse().unwrap()],
+        };
+        write_atomic_json(&path, &lkg).unwrap();
+        let meta = Mutex::new(HttpSyncMeta::default());
+        load_lkg_into_registry(
+            "feed",
+            "https://example.com/feed",
+            &path,
+            10,
+            2,
+            false,
+            3600,
+            &registry,
+            &meta,
+        )
+        .await;
+        assert!(registry.contains_in_list("feed", "198.51.100.1".parse().unwrap()));
+        assert!(!registry.contains_in_list("feed", "192.0.2.1".parse().unwrap()));
+        assert_eq!(meta.lock().await.etag, None);
+    }
+
     #[tokio::test]
     async fn load_lkg_rejects_mapped_catch_all_and_mismatched_url() {
         let dir = tempfile::tempdir().unwrap();
@@ -1146,6 +1221,7 @@ mod tests {
             "https://feeds.example.com/list.txt",
             &mapped_path,
             10,
+            0,
             false,
             3600,
             &registry,
@@ -1169,6 +1245,7 @@ mod tests {
             "https://feeds.example.com/new.txt",
             &valid_path,
             10,
+            0,
             false,
             3600,
             &registry,

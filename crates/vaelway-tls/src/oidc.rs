@@ -490,7 +490,7 @@ async fn fetch_discovery(config: &OidcConfig) -> Result<OidcDiscoveryDocument, O
         allow_link_local: false,
         connect_timeout: std::time::Duration::from_secs(5),
         request_timeout: std::time::Duration::from_secs(10),
-        max_response_bytes: MAX_DISCOVERY_BYTES,
+        max_response_bytes: MAX_DISCOVERY_BYTES as u64,
         custom_ca_pem: None,
     };
     let client = SafeOutboundClient::build(policy)

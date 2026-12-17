@@ -420,7 +420,7 @@ async fn fetch_remote_jwks(config: &JwtAuthConfig, url: &str) -> Result<String, 
         allow_link_local: false,
         connect_timeout: std::time::Duration::from_secs(3),
         request_timeout: std::time::Duration::from_secs(5),
-        max_response_bytes: MAX_JWKS_BYTES,
+        max_response_bytes: MAX_JWKS_BYTES as u64,
         custom_ca_pem: None,
     };
     let client = SafeOutboundClient::build(policy)

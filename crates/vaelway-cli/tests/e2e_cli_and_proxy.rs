@@ -1296,6 +1296,47 @@ fn cli_explain_client_ip_evaluates_all_list_sources() {
 }
 
 #[test]
+fn cli_explain_rejects_undersized_or_wrong_url_lkg() {
+    for (cached_url, min_entries, warning) in [
+        ("https://lists.example.org/bans.txt", 2, "below min_entries"),
+        ("https://lists.example.org/old.txt", 0, "different URL"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let (cfg_path, _) = write_ip_list_cli_fixture(dir.path());
+        let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+        cfg["ip_lists"]["remote_bans"]["min_entries"] = serde_json::json!(min_entries);
+        fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let lkg_path = dir.path().join("state/ip_lists/remote_bans.lkg.json");
+        let mut lkg: Value = serde_json::from_slice(&fs::read(&lkg_path).unwrap()).unwrap();
+        lkg["url"] = serde_json::json!(cached_url);
+        fs::write(lkg_path, serde_json::to_vec(&lkg).unwrap()).unwrap();
+        let report = parsed(
+            &cli(
+                dir.path(),
+                &[
+                    "explain",
+                    "-c",
+                    cfg_path.to_str().unwrap(),
+                    "--host",
+                    "app.example.com",
+                    "--client-ip",
+                    "203.0.113.5",
+                    "--json",
+                ],
+            ),
+            0,
+        );
+        assert_eq!(report["ip_filter"]["global"]["allowed"], true);
+        assert!(
+            report["ip_filter"]["warnings"]
+                .to_string()
+                .contains(warning),
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn cli_doctor_checks_file_and_lkg_ip_lists() {
     let dir = TempDir::new().unwrap();
     let (cfg_path, allow_file) = write_ip_list_cli_fixture(dir.path());
